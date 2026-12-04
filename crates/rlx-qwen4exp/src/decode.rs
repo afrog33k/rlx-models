@@ -603,6 +603,20 @@ pub fn build_qwen4exp_step_flow_opts(
 }
 
 /// Host-side decode state: what gets fed in and read back each step.
+/// Saved host-side recurrent and KV cache state of a [`DecodeSession`], used to
+/// rewind rejected speculative tokens back to a verified prefix position.
+#[derive(Clone)]
+pub struct DecodeSnapshot {
+    pos: usize,
+    gdn: Vec<(Vec<f32>, Vec<f32>)>,
+    attn: Vec<(Vec<f32>, Vec<f32>)>,
+    ple: Vec<Vec<f32>>,
+    mask_prefix: Vec<f32>,
+    history: Vec<u32>,
+}
+
+/// Host-side recurrent and cache state across one decoding session.
+#[derive(Clone)]
 pub struct DecodeSession {
     pub layout: DecodeLayout,
     cap: usize,
@@ -901,6 +915,58 @@ impl DecodeSession {
         }
         self.pos += real;
         Ok(&packed[..self.layout.head_width])
+    }
+
+    /// Capture the session's mutable state (`pos`, GDN conv+scan, attention KV,
+    /// PLE conv, mask, n-gram history) for speculative-decode rollback.
+    ///
+    /// Refuses [`ScanState::InPlace`] where the GDN scan state lives in an
+    /// opaque device param that the host session does not mirror.
+    pub fn snapshot(&self) -> Result<DecodeSnapshot> {
+        if self.gdn.iter().any(|(_, s)| s.is_empty()) {
+            bail!(
+                "qwen4exp: DecodeSession::snapshot requires ScanState::Portable \
+                 (cannot snapshot on-device scan state)"
+            );
+        }
+        if self.layout.resident_kv {
+            bail!(
+                "qwen4exp: DecodeSession::snapshot requires host-tracked KV \
+                 (resident GPU KV handles cannot be rewound via DecodeSession alone)"
+            );
+        }
+        Ok(DecodeSnapshot {
+            pos: self.pos,
+            gdn: self.gdn.clone(),
+            attn: self.attn.clone(),
+            ple: self.ple.clone(),
+            mask_prefix: self.mask[..self.cap].to_vec(),
+            history: self.history.clone(),
+        })
+    }
+
+    /// Rewind this session to `snap`, restoring `pos`, recurrent states, KV
+    /// cache, validity mask and n-gram history without reallocating buffers.
+    pub fn rollback(&mut self, snap: &DecodeSnapshot) {
+        self.pos = snap.pos;
+        for (dst, src) in self.gdn.iter_mut().zip(&snap.gdn) {
+            dst.0.clone_from(&src.0);
+            dst.1.clone_from(&src.1);
+        }
+        for (dst, src) in self.attn.iter_mut().zip(&snap.attn) {
+            dst.0.clone_from(&src.0);
+            dst.1.clone_from(&src.1);
+        }
+        for (dst, src) in self.ple.iter_mut().zip(&snap.ple) {
+            dst.clone_from(src);
+        }
+        self.mask[..self.cap].copy_from_slice(&snap.mask_prefix);
+        for m in self.mask[self.cap..].iter_mut() {
+            *m = 1.0;
+        }
+        self.pad.fill(1.0);
+        self.shift = [0.0];
+        self.history.clone_from(&snap.history);
     }
 }
 

@@ -342,3 +342,44 @@ pub fn build_qwen4exp_head_flow_with(
 
     flow.output("logits").build_with(weights, None)
 }
+
+/// Outcome of verifying `drafted` (`K` tokens) against trunk verify logits
+/// `[y0, d_1, ..., d_K]` (`(K + 1) * vocab`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GreedyVerifyOutcome {
+    /// Number of drafted tokens accepted in `0..=drafted.len()`.
+    pub accepted: usize,
+    /// Exact greedy token after `[y0, d_1..=d_accepted]` (becomes next `y0`).
+    pub bonus: u32,
+}
+
+/// Compare greedy trunk predictions `verify_logits[i * vocab .. (i + 1) * vocab]`
+/// against `drafted[i]` for `i = 0..K` and return `(accepted, bonus)`.
+pub fn verify_greedy_draft(
+    drafted: &[u32],
+    verify_logits: &[f32],
+    vocab: usize,
+) -> Result<GreedyVerifyOutcome> {
+    if verify_logits.len() < (drafted.len() + 1) * vocab {
+        bail!(
+            "qwen4exp: verify logits length {} < expected {}",
+            verify_logits.len(),
+            (drafted.len() + 1) * vocab
+        );
+    }
+    let argmax_row = |row: &[f32]| -> u32 { rlx_runtime::search::argmax_u32(row) };
+    let mut accepted = 0usize;
+    for &draft_tok in drafted {
+        let row = &verify_logits[accepted * vocab..(accepted + 1) * vocab];
+        let target = argmax_row(row);
+        if target != draft_tok {
+            return Ok(GreedyVerifyOutcome {
+                accepted,
+                bonus: target,
+            });
+        }
+        accepted += 1;
+    }
+    let bonus = argmax_row(&verify_logits[accepted * vocab..(accepted + 1) * vocab]);
+    Ok(GreedyVerifyOutcome { accepted, bonus })
+}

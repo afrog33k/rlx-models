@@ -246,3 +246,225 @@ fn the_draft_block_runs_and_chains() {
         .expect("mtp step 2");
     assert!(step2.iter().all(|v| v.is_finite()));
 }
+
+/// Forced draft rejections across a GDN + PLE + QSA + MTP trunk must roll back
+/// `DecodeSession` cleanly so every emitted token and logit matches sequential
+/// `T=1` decode within f32 noise (`< 1e-4`).
+#[test]
+fn speculative_forced_rejection_rollback_matches_t1_decode() {
+    use rlx_qwen4exp::decode::{
+        DecodeNames, DecodeSession, ScanState, build_qwen4exp_step_flow_with,
+    };
+    use rlx_qwen4exp::mtp::verify_greedy_draft;
+    use rlx_qwen4exp::rope::{mrope_tables, text_section_pos};
+    use rlx_qwen4exp::{ROPE_COS_INPUT, ROPE_SIN_INPUT};
+
+    let cfg = cfg_with_mtp();
+    let mut cfg_trunk = cfg.clone();
+    cfg_trunk.with_mtp = false;
+    let cap = 32usize;
+    let hc_dim = cfg.hc_dim();
+    let vocab = cfg.vocab_size;
+    let hash = rlx_qwen4exp::PleHash::derive(&cfg, 0);
+    let names = DecodeNames::new(&cfg_trunk);
+
+    let compile_step = |chunk: usize| {
+        let mut w = weights(&cfg);
+        let (built, layout) = build_qwen4exp_step_flow_with(
+            &cfg_trunk,
+            &mut WeightMapSource(&mut w),
+            cap,
+            chunk,
+            OutputKind::HcResidual,
+            ScanState::Portable,
+            false,
+        )
+        .expect("build step");
+        (compile_built(built, dev()).expect("compile step"), layout)
+    };
+    let (mut trunk_1, layout_1) = compile_step(1);
+    let (mut trunk_2, layout_2) = compile_step(2);
+    let mut head_1 = {
+        let mut w = weights(&cfg);
+        let built =
+            build_qwen4exp_head_flow_with(&cfg_trunk, &mut WeightMapSource(&mut w), 1).expect("h1");
+        compile_built(built, dev()).expect("compile h1")
+    };
+    let mut head_2 = {
+        let mut w = weights(&cfg);
+        let built =
+            build_qwen4exp_head_flow_with(&cfg_trunk, &mut WeightMapSource(&mut w), 2).expect("h2");
+        compile_built(built, dev()).expect("compile h2")
+    };
+    let mut mtp_1 = {
+        let mut w = weights(&cfg);
+        let built = build_qwen4exp_mtp_flow_with(
+            &cfg,
+            &mut WeightMapSource(&mut w),
+            1,
+            OutputKind::Logits,
+        )
+        .expect("mtp1");
+        compile_built(built, dev()).expect("compile mtp1")
+    };
+
+    let run_step = |graph: &mut rlx_runtime::CompiledGraph,
+                    session: &mut DecodeSession,
+                    toks: &[u32]|
+     -> Vec<f32> {
+        let chunk = session.chunk();
+        let real = toks.len();
+        let mut padded = Vec::with_capacity(chunk);
+        let mut ids = Vec::with_capacity(chunk);
+        for i in 0..chunk {
+            let t = if i < real {
+                toks[i]
+            } else {
+                cfg_trunk.ple_eos_token_id
+            };
+            padded.push(t);
+            ids.push(t as f32);
+        }
+        let positions: Vec<[usize; 4]> = (0..chunk)
+            .map(|i| text_section_pos(session.position() + i))
+            .collect();
+        let (cos, sin) = mrope_tables(&cfg_trunk, chunk, Some(&positions));
+        let ple_emb = ngram_embeddings(
+            &hash,
+            &padded,
+            session.ngram_history(),
+            cfg_trunk.ple_head_dim,
+            |r| {
+                Ok((0..cfg_trunk.ple_head_dim)
+                    .map(|j| (((r as usize + j) % 83) as f32 - 41.0) * 0.003)
+                    .collect())
+            },
+        )
+        .expect("ple");
+        let ple_name = ple_embed_input(0);
+        session.set_real_len(real).expect("real_len");
+        let mut inputs: Vec<(&str, &[f32])> = vec![
+            ("input_ids", &ids),
+            (ROPE_COS_INPUT, &cos),
+            (ROPE_SIN_INPUT, &sin),
+            (&ple_name, &ple_emb),
+        ];
+        inputs.extend(session.inputs(&cfg_trunk, &names));
+        let packed = graph.run(&inputs).pop().expect("output");
+        session.commit(&packed).expect("commit").to_vec()
+    };
+
+    let prompt = [3u32, 11];
+    let n_decode = 14usize;
+
+    // 1. Sequential T=1 reference.
+    let mut ref_sess = DecodeSession::new(&cfg_trunk, layout_1.clone(), cap);
+    let mut ref_hc = Vec::new();
+    for &t in &prompt {
+        ref_hc = run_step(&mut trunk_1, &mut ref_sess, &[t]);
+        ref_sess.push_token(t);
+    }
+    let mut ref_logits = head_1
+        .run(&[(HC_RESIDUAL_INPUT, ref_hc.as_slice())])
+        .pop()
+        .expect("head");
+    let mut ref_tokens = Vec::with_capacity(n_decode);
+    let mut ref_all_logits = Vec::with_capacity(n_decode);
+    for _ in 0..n_decode {
+        let next = rlx_runtime::search::argmax_u32(&ref_logits);
+        ref_tokens.push(next);
+        ref_all_logits.push(ref_logits);
+        let hc = run_step(&mut trunk_1, &mut ref_sess, &[next]);
+        ref_sess.push_token(next);
+        ref_logits = head_1
+            .run(&[(HC_RESIDUAL_INPUT, hc.as_slice())])
+            .pop()
+            .expect("head");
+    }
+
+    // 2. Speculative K=1 loop with >= 2 forced draft rejections.
+    let mut spec_sess = DecodeSession::new(&cfg_trunk, layout_1.clone(), cap);
+    let mut hc_cur = Vec::new();
+    for &t in &prompt {
+        hc_cur = run_step(&mut trunk_1, &mut spec_sess, &[t]);
+        spec_sess.push_token(t);
+    }
+    let init_logits = head_1
+        .run(&[(HC_RESIDUAL_INPUT, hc_cur.as_slice())])
+        .pop()
+        .expect("head");
+    let mut y0 = rlx_runtime::search::argmax_u32(&init_logits);
+
+    let mut spec_tokens = Vec::with_capacity(n_decode);
+    let mut spec_logits = Vec::with_capacity(n_decode);
+    spec_tokens.push(y0);
+    spec_logits.push(init_logits);
+
+    let mut rejections = 0usize;
+    let mut round = 0usize;
+    while spec_tokens.len() < n_decode {
+        let y0_f = [y0 as f32];
+        let mtp_logits = mtp_1
+            .run(&[
+                ("input_ids", &y0_f),
+                (HC_RESIDUAL_INPUT, hc_cur.as_slice()),
+            ])
+            .pop()
+            .expect("mtp");
+        let mut d1 = rlx_runtime::search::argmax_u32(&mtp_logits);
+        // Force guaranteed rejections on two rounds to exercise rollback + replay.
+        if round == 1 || round == 3 {
+            d1 = (d1 + 1) % (vocab as u32);
+        }
+        round += 1;
+
+        let snap = spec_sess.snapshot().expect("snapshot");
+        spec_sess.set_chunk(layout_2.clone(), 2).expect("chunk 2");
+        let hc_2 = run_step(&mut trunk_2, &mut spec_sess, &[y0, d1]);
+        let logits_2 = head_2
+            .run(&[(HC_RESIDUAL_INPUT, hc_2.as_slice())])
+            .pop()
+            .expect("head 2");
+        let outcome = verify_greedy_draft(&[d1], &logits_2, vocab).expect("verify");
+
+        if outcome.accepted == 1 {
+            spec_sess.push_token(y0);
+            spec_sess.push_token(d1);
+            spec_sess.set_chunk(layout_1.clone(), 1).expect("chunk 1");
+            hc_cur = hc_2[hc_dim..2 * hc_dim].to_vec();
+            spec_logits.push(logits_2[..vocab].to_vec());
+            spec_tokens.push(d1);
+            if spec_tokens.len() < n_decode {
+                spec_logits.push(logits_2[vocab..2 * vocab].to_vec());
+                spec_tokens.push(outcome.bonus);
+            }
+            y0 = outcome.bonus;
+        } else {
+            rejections += 1;
+            spec_sess.set_chunk(layout_1.clone(), 1).expect("chunk 1");
+            spec_sess.rollback(&snap);
+            hc_cur = run_step(&mut trunk_1, &mut spec_sess, &[y0]);
+            spec_sess.push_token(y0);
+            spec_logits.push(logits_2[..vocab].to_vec());
+            spec_tokens.push(outcome.bonus);
+            y0 = outcome.bonus;
+        }
+    }
+
+    assert!(
+        rejections >= 2,
+        "expected >= 2 forced rejections, got {rejections}"
+    );
+    assert_eq!(spec_tokens[..n_decode], ref_tokens[..n_decode]);
+    for step in 0..n_decode {
+        let max_abs = spec_logits[step]
+            .iter()
+            .zip(&ref_all_logits[step])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs < 1e-4,
+            "post-rollback logits diverged at step {step}: max_abs={max_abs}"
+        );
+    }
+}

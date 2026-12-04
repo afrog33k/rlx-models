@@ -102,6 +102,14 @@ pub fn scan_state_for(device: Device) -> ScanState {
     }
 }
 
+/// Snapshot of a [`Qwen4ExpRunner`]'s decode position and session state for
+/// speculative rollback.
+#[derive(Clone)]
+pub struct RunnerSnapshot {
+    session: crate::decode::DecodeSnapshot,
+    consumed: usize,
+}
+
 /// How to build the runner.
 #[derive(Debug, Clone)]
 pub struct RunnerOptions {
@@ -507,6 +515,21 @@ impl Qwen4ExpRunner {
         self.ple_bytes_transferred = 0;
         self.kv_handles_dirty = true;
         Ok(())
+    }
+
+    /// Capture the current decode position and [`DecodeSession`] state for rollback.
+    pub fn snapshot(&self) -> Result<RunnerSnapshot> {
+        Ok(RunnerSnapshot {
+            session: self.session.snapshot()?,
+            consumed: self.consumed,
+        })
+    }
+
+    /// Rewind this runner and its [`DecodeSession`] back to `snap`.
+    pub fn rollback(&mut self, snap: &RunnerSnapshot) {
+        self.session.rollback(&snap.session);
+        self.consumed = snap.consumed;
+        self.kv_handles_dirty = true;
     }
 
     /// Prefill `ids` and return the logits at the last position.
