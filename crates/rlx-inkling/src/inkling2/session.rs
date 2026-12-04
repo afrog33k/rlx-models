@@ -132,6 +132,11 @@ pub struct Inkling2Model {
     resident_ok: bool,
     /// Position held by each row, per kind (`None` = empty).
     rows: HashMap<Kind, Vec<Option<usize>>>,
+    /// Pre-formatted `slot.{i}.conv` input names and `table` input names.
+    conv_names: Vec<String>,
+    table_names: HashMap<Kind, [String; 3]>,
+    /// Reusable per-`Kind` `(mask, rel, keep)` buffers for `run_chunk`.
+    table_bufs: HashMap<Kind, [Vec<f32>; 3]>,
     pos: usize,
 }
 
@@ -186,6 +191,24 @@ impl Inkling2Model {
         );
         let resident_ok =
             opts.resident_kv && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
+        let conv_names = (0..cfg.n_slots())
+            .map(|s| slot_input(s, "conv"))
+            .collect();
+        let kinds = [Kind::Swa, Kind::Full]
+            .into_iter()
+            .filter(|&kind| (0..cfg.layers).any(|l| Kind::of(&cfg, l) == kind))
+            .collect::<Vec<_>>();
+        let table_names = kinds
+            .iter()
+            .map(|&kind| {
+                let names = TABLES.map(|name| table_input(kind, name));
+                (kind, names)
+            })
+            .collect();
+        let table_bufs = kinds
+            .iter()
+            .map(|&kind| (kind, [Vec::new(), Vec::new(), Vec::new()]))
+            .collect();
         let mut m = Self {
             cfg,
             source,
@@ -203,6 +226,9 @@ impl Inkling2Model {
             registered: Default::default(),
             resident_ok,
             rows: HashMap::new(),
+            conv_names,
+            table_names,
+            table_bufs,
             pos: 0,
         };
         m.reset();
@@ -391,49 +417,56 @@ impl Inkling2Model {
         let tau: Vec<f32> = (0..t).map(|i| cfg.tau(self.pos + i)).collect();
         let tail: Vec<f32> = (0..cfg.conv_k - 1).map(|i| (n + i) as f32).collect();
         let last = [(n - 1) as f32];
+        let window = cfg.window;
 
-        let mut tables: Vec<(String, Vec<f32>)> = Vec::new();
-        for kind in [Kind::Swa, Kind::Full] {
-            if !(0..cfg.layers).any(|l| Kind::of(cfg, l) == kind) {
-                continue;
-            }
+        let resident = self.make_resident(shape)?;
+        let active_kinds: Vec<Kind> = [Kind::Swa, Kind::Full]
+            .into_iter()
+            .filter(|k| self.table_bufs.contains_key(k))
+            .collect();
+        for &kind in &active_kinds {
             let rows = &self.rows[&kind];
             let cap = rows.len();
             let ext = self.extent[&kind];
             let cols = cap + t;
-            let (mut mask, mut rel, mut keep) = (
-                vec![MASKED; t * cols],
-                vec![0f32; t * cols],
-                vec![0f32; t * cols],
-            );
+            let need = t * cols;
+            let [mask, rel, keep] = self.table_bufs.get_mut(&kind).unwrap();
+            mask.resize(need, MASKED);
+            mask[..need].fill(MASKED);
+            rel.resize(need, 0.0);
+            rel[..need].fill(0.0);
+            keep.resize(need, 0.0);
+            keep[..need].fill(0.0);
+
             for i in 0..t {
                 let pq = self.pos + i;
-                for c in 0..cols {
-                    let pk = if c < cap {
-                        rows[c]
-                    } else {
-                        Some(self.pos + c - cap)
-                    };
-                    let Some(pk) = pk else { continue };
-                    if pk > pq || (kind == Kind::Swa && pq - pk >= cfg.window) {
+                let row_off = i * cols;
+                for (c, pk_opt) in rows.iter().enumerate() {
+                    let Some(pk) = *pk_opt else { continue };
+                    if pk > pq || (kind == Kind::Swa && pq - pk >= window) {
                         continue;
                     }
                     let dist = pq - pk;
-                    let o = i * cols + c;
+                    let o = row_off + c;
+                    mask[o] = 0.0;
+                    rel[o] = dist.min(ext - 1) as f32;
+                    keep[o] = if dist < ext { 1.0 } else { 0.0 };
+                }
+                let start = if kind == Kind::Swa {
+                    (i + 1).saturating_sub(window)
+                } else {
+                    0
+                };
+                for j in start..=i {
+                    let dist = i - j;
+                    let o = row_off + cap + j;
                     mask[o] = 0.0;
                     rel[o] = dist.min(ext - 1) as f32;
                     keep[o] = if dist < ext { 1.0 } else { 0.0 };
                 }
             }
-            for (name, data) in TABLES.iter().zip([mask, rel, keep]) {
-                tables.push((table_input(kind, name), data));
-            }
         }
 
-        let resident = self.make_resident(shape)?;
-        let conv_names: Vec<String> = (0..self.slots.len())
-            .map(|s| slot_input(s, "conv"))
-            .collect();
         let mut inputs: Vec<(&str, &[f32])> = vec![
             (X_INPUT, &x),
             (RAW_INPUT, &raw),
@@ -443,10 +476,14 @@ impl Inkling2Model {
         if !shape.all_logits {
             inputs.push((LAST_INPUT, &last));
         }
-        for (n, d) in &tables {
-            inputs.push((n.as_str(), d.as_slice()));
+        for &kind in &active_kinds {
+            let names = &self.table_names[&kind];
+            let bufs = &self.table_bufs[&kind];
+            for (name, data) in names.iter().zip(bufs.iter()) {
+                inputs.push((name.as_str(), data.as_slice()));
+            }
         }
-        for (s, name) in self.slots.iter().zip(&conv_names) {
+        for (s, name) in self.slots.iter().zip(&self.conv_names) {
             inputs.push((name.as_str(), &s.conv));
         }
         if let KvState::Host { k, v } = &self.kv {
