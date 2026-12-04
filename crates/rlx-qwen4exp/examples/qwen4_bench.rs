@@ -19,9 +19,10 @@ use anyhow::{Context, Result, bail};
 use rlx_qwen4exp::ple::{PleRowSource, ngram_embeddings, ple_embed_input};
 use rlx_qwen4exp::rope::{mrope_tables, text_section_pos};
 use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
+use rlx_qwen4exp::decode::{DecodeStepOpts, LAST_ROW_INPUT, build_qwen4exp_step_flow_opts};
 use rlx_qwen4exp::{
     DecodeNames, DecodeSession, GgufPleRows, OutputKind, PleHash, Qwen4ExpConfig, ROPE_COS_INPUT,
-    ROPE_SIN_INPUT, RamPleRows, ScanState, SplitMergedSource, build_qwen4exp_step_flow_with,
+    ROPE_SIN_INPUT, RamPleRows, ScanState, SplitMergedSource,
 };
 use rlx_runtime::Device;
 use std::time::Instant;
@@ -92,14 +93,18 @@ fn run_prefill_only_chunk(
     };
     let mut inner = rlx_core::flow_bridge::PackedWeightLoaderSource(loader.as_mut());
     let mut src = SplitMergedSource::new(&cfg, &mut inner);
-    let (built, layout) = build_qwen4exp_step_flow_with(
+    let (built, layout) = build_qwen4exp_step_flow_opts(
         &cfg,
         &mut src,
         cap,
         chunk,
         OutputKind::Logits,
         ScanState::Portable,
-        host_embed,
+        DecodeStepOpts {
+            host_embed,
+            resident_kv: false,
+            last_row_logits: true,
+        },
     )?;
     let mut compiled = rlx_core::flow_util::compile_built(built, device)?;
     let ple_path = ple_table.unwrap_or(gguf);
@@ -163,11 +168,15 @@ fn run_prefill_only_chunk(
                 out
             });
             session.set_real_len(real)?;
+            let last_row_buf = [(real - 1) as f32];
             let mut inputs: Vec<(&str, &[f32])> = vec![
                 ("input_ids", fids.as_slice()),
                 (ROPE_COS_INPUT, cos.as_slice()),
                 (ROPE_SIN_INPUT, sin.as_slice()),
             ];
+            if layout.last_row_logits {
+                inputs.push((LAST_ROW_INPUT, last_row_buf.as_slice()));
+            }
             if let Some(embeds) = host_embeds.as_ref() {
                 inputs.push(("inputs_embeds", embeds.as_slice()));
             }
@@ -181,7 +190,11 @@ fn run_prefill_only_chunk(
                 .context("prefill-only step produced no output")?;
             let logits = session.commit(&packed)?;
             let v = cfg.vocab_size;
-            last_logits = logits[(real - 1) * v..real * v].to_vec();
+            last_logits = if layout.last_row_logits {
+                logits.to_vec()
+            } else {
+                logits[(real - 1) * v..real * v].to_vec()
+            };
             for &t in &toks[..real] {
                 session.push_token(t);
             }

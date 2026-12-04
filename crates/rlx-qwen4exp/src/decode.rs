@@ -121,6 +121,15 @@ pub const PAD_MASK_INPUT: &str = "pad_mask";
 /// `[1, 1]` — `real_len - chunk`, so `<= 0`. See
 /// [`crate::common::ChunkInputs`].
 pub const CONV_SHIFT_INPUT: &str = "conv_shift";
+/// `[1]` — last valid token index (`real_len - 1`) when `last_row_logits` is enabled.
+pub const LAST_ROW_INPUT: &str = "last_row";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeStepOpts {
+    pub host_embed: bool,
+    pub resident_kv: bool,
+    pub last_row_logits: bool,
+}
 
 /// Byte offsets and widths of everything packed into the decode output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,18 +144,39 @@ pub struct DecodeLayout {
     pub attn: Vec<(usize, usize)>,
     /// Per PLE layer, in `ple_layers` order: `(offset, conv_width)`.
     pub ple: Vec<(usize, usize)>,
+    /// True when attention K/V rows are emitted as separate side outputs for
+    /// resident GPU handle updates rather than packed into `outputs[0]`.
+    pub resident_kv: bool,
+    /// True when chunked logits projection slices only `LAST_ROW_INPUT`.
+    pub last_row_logits: bool,
     /// Total packed width.
     pub total: usize,
 }
 
 impl DecodeLayout {
+    #[cfg(test)]
     fn build(
         cfg: &Qwen4ExpConfig,
         per_token_head: usize,
         chunk: usize,
         scan_mode: ScanState,
     ) -> Self {
-        let head_width = per_token_head * chunk;
+        Self::build_with(cfg, per_token_head, chunk, scan_mode, false, false)
+    }
+
+    fn build_with(
+        cfg: &Qwen4ExpConfig,
+        per_token_head: usize,
+        chunk: usize,
+        scan_mode: ScanState,
+        resident_kv: bool,
+        last_row_logits: bool,
+    ) -> Self {
+        let head_width = if last_row_logits && chunk > 1 {
+            per_token_head
+        } else {
+            per_token_head * chunk
+        };
         let conv_w = (cfg.ssm_conv_kernel - 1) * cfg.gdn_conv_dim();
         let scan_w = cfg.n_v_heads() * cfg.ssm_state_size * cfg.ssm_state_size;
         // One row per token in the chunk — a chunk of N appends N cache cells.
@@ -170,8 +200,12 @@ impl DecodeLayout {
                     off += conv_w + sw;
                 }
                 LayerKind::Indexed => {
-                    attn.push((off, kv_w));
-                    off += 2 * kv_w;
+                    if resident_kv {
+                        attn.push((0, kv_w));
+                    } else {
+                        attn.push((off, kv_w));
+                        off += 2 * kv_w;
+                    }
                 }
             }
         }
@@ -180,6 +214,8 @@ impl DecodeLayout {
             gdn,
             attn,
             ple,
+            resident_kv,
+            last_row_logits,
             total: off,
         }
     }
@@ -260,6 +296,34 @@ pub fn build_qwen4exp_step_flow_with(
     scan_mode: ScanState,
     host_embed: bool,
 ) -> Result<(BuiltModel, DecodeLayout)> {
+    build_qwen4exp_step_flow_opts(
+        cfg,
+        weights,
+        cap,
+        chunk,
+        output,
+        scan_mode,
+        DecodeStepOpts {
+            host_embed,
+            resident_kv: false,
+            last_row_logits: false,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_qwen4exp_step_flow_opts(
+    cfg: &Qwen4ExpConfig,
+    weights: &mut dyn WeightSource,
+    cap: usize,
+    chunk: usize,
+    output: OutputKind,
+    scan_mode: ScanState,
+    opts: DecodeStepOpts,
+) -> Result<(BuiltModel, DecodeLayout)> {
+    let host_embed = opts.host_embed;
+    let resident_kv = opts.resident_kv && chunk == 1;
+    let last_row_logits = opts.last_row_logits && chunk > 1 && matches!(output, OutputKind::Logits);
     cfg.validate()?;
     if chunk == 0 {
         bail!("qwen4exp: chunk must be >= 1");
@@ -290,7 +354,14 @@ pub fn build_qwen4exp_step_flow_with(
         OutputKind::Hidden => hidden,
         OutputKind::HcResidual => cfg.hc_dim(),
     };
-    let layout = DecodeLayout::build(cfg, per_token_head, chunk, scan_mode);
+    let layout = DecodeLayout::build_with(
+        cfg,
+        per_token_head,
+        chunk,
+        scan_mode,
+        resident_kv,
+        last_row_logits,
+    );
 
     let hc = HcDims::from_config(cfg, chunk);
     let gdn = GdnDims::from_config(cfg, chunk);
@@ -317,6 +388,9 @@ pub fn build_qwen4exp_step_flow_with(
         .input(ROPE_SIN_INPUT, Shape::new(&[chunk, rope_width], f))
         .input(PAD_MASK_INPUT, Shape::new(&[1, chunk], f))
         .input(CONV_SHIFT_INPUT, Shape::new(&[1, 1], f));
+    if last_row_logits {
+        flow = flow.input(LAST_ROW_INPUT, Shape::new(&[1], f));
+    }
     for idx in 0..cfg.ple_layers.len() {
         flow = flow.input(
             ple_embed_input(idx),
@@ -369,9 +443,13 @@ pub fn build_qwen4exp_step_flow_with(
         .map(|i| cfg.ple_layer_index(i))
         .collect();
     let total = layout.total;
-    let vocab = cfg.vocab_size;
+    let head_width = layout.head_width;
     let hc_dim = cfg.hc_dim();
     let (nv, st) = (cfg.n_v_heads(), cfg.ssm_state_size);
+
+    let kv_side_out: std::sync::Arc<std::sync::Mutex<Vec<HirNodeId>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kv_side_sink = std::sync::Arc::clone(&kv_side_out);
 
     flow = flow.plugin_named("decode", move |emit, prev| {
         let embed = prev
@@ -456,8 +534,16 @@ pub fn build_qwen4exp_step_flow_with(
                     )?;
                     let rows = rows.expect("a cache in gives cache rows out");
                     let mut gb = HirMut::new(emit.hir());
-                    packed.push(gb.reshape_(rows.k, vec![1, kv_w as i64]));
-                    packed.push(gb.reshape_(rows.v, vec![1, kv_w as i64]));
+                    let k_node = gb.reshape_(rows.k, vec![1, kv_w as i64]);
+                    let v_node = gb.reshape_(rows.v, vec![1, kv_w as i64]);
+                    if resident_kv {
+                        let mut sink = kv_side_sink.lock().unwrap();
+                        sink.push(k_node);
+                        sink.push(v_node);
+                    } else {
+                        packed.push(k_node);
+                        packed.push(v_node);
+                    }
                     out
                 }
             };
@@ -486,9 +572,16 @@ pub fn build_qwen4exp_step_flow_with(
                     let mut gb = HirMut::new(emit.hir());
                     gb.reshape_(gates.mixed, vec![chunk as i64, hidden as i64])
                 };
-                let y = crate::common::linear(emit, "output.weight", x2d)?;
+                let proj_in = if last_row_logits {
+                    let idx = emit.flow_input(LAST_ROW_INPUT)?.hir_id();
+                    let mut gb = HirMut::new(emit.hir());
+                    gb.gather_(x2d, idx, 0)
+                } else {
+                    x2d
+                };
+                let y = crate::common::linear(emit, "output.weight", proj_in)?;
                 let mut gb = HirMut::new(emit.hir());
-                gb.reshape_(y, vec![1, (chunk * vocab) as i64])
+                gb.reshape_(y, vec![1, head_width as i64])
             }
         };
 
@@ -500,6 +593,12 @@ pub fn build_qwen4exp_step_flow_with(
     });
 
     let built = flow.output("packed").build_with(weights, None)?;
+    let extra = kv_side_out.lock().unwrap().split_off(0);
+    let built = if extra.is_empty() {
+        built
+    } else {
+        built.with_extra_hir_outputs(extra)
+    };
     Ok((built, layout))
 }
 
@@ -608,7 +707,7 @@ impl DecodeSession {
                  a chunk of {chunk}"
             );
         }
-        if !layout.head_width.is_multiple_of(chunk) {
+        if !layout.last_row_logits && !layout.head_width.is_multiple_of(chunk) {
             bail!(
                 "qwen4exp: a layout whose head width is {} does not belong to a \
                  chunk of {chunk}",
@@ -709,6 +808,15 @@ impl DecodeSession {
         cfg: &Qwen4ExpConfig,
         names: &'a DecodeNames,
     ) -> Vec<(&'a str, &'a [f32])> {
+        self.inputs_for(cfg, names, true)
+    }
+
+    pub fn inputs_for<'a>(
+        &'a self,
+        cfg: &Qwen4ExpConfig,
+        names: &'a DecodeNames,
+        include_kv: bool,
+    ) -> Vec<(&'a str, &'a [f32])> {
         let mut v: Vec<(&str, &[f32])> = Vec::new();
         let (mut gi, mut ai, mut pi) = (0usize, 0usize, 0usize);
         for i in 0..cfg.num_hidden_layers {
@@ -726,9 +834,11 @@ impl DecodeSession {
                     gi += 1;
                 }
                 LayerKind::Indexed => {
-                    let (k, val) = &self.attn[ai];
-                    v.push((names.attn[ai][0].as_str(), k.as_slice()));
-                    v.push((names.attn[ai][1].as_str(), val.as_slice()));
+                    if include_kv {
+                        let (k, val) = &self.attn[ai];
+                        v.push((names.attn[ai][0].as_str(), k.as_slice()));
+                        v.push((names.attn[ai][1].as_str(), val.as_slice()));
+                    }
                     ai += 1;
                 }
             }
@@ -737,6 +847,11 @@ impl DecodeSession {
         v.push((PAD_MASK_INPUT, self.pad.as_slice()));
         v.push((CONV_SHIFT_INPUT, self.shift.as_slice()));
         v
+    }
+
+    pub fn attn_cache(&self, layer_idx: usize) -> (&[f32], &[f32]) {
+        let (k, v) = &self.attn[layer_idx];
+        (k.as_slice(), v.as_slice())
     }
 
     /// Consume a step's packed output: store the new states and return the
@@ -772,12 +887,14 @@ impl DecodeSession {
         // and the mask turns them on. Storing at `pos` rather than appending at
         // the end is what keeps the cache in position order for a future
         // indexer, even though attention itself does not need it to be.
-        for (li, &(off, w)) in self.layout.attn.iter().enumerate() {
-            let row = w / self.chunk;
-            let (k, v) = &mut self.attn[li];
-            let dst = self.pos * row;
-            k[dst..dst + real * row].copy_from_slice(&packed[off..off + real * row]);
-            v[dst..dst + real * row].copy_from_slice(&packed[off + w..off + w + real * row]);
+        if !self.layout.resident_kv {
+            for (li, &(off, w)) in self.layout.attn.iter().enumerate() {
+                let row = w / self.chunk;
+                let (k, v) = &mut self.attn[li];
+                let dst = self.pos * row;
+                k[dst..dst + real * row].copy_from_slice(&packed[off..off + real * row]);
+                v[dst..dst + real * row].copy_from_slice(&packed[off + w..off + w + real * row]);
+            }
         }
         for t in 0..real {
             self.mask[self.pos + t] = 1.0;

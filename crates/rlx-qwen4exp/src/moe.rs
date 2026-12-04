@@ -156,30 +156,49 @@ pub fn emit_moe(
 
     let prepared = banks.prepare(&mut gb);
 
-    let mut acc: Option<HirNodeId> = None;
-    for ki in 0..d.top_k {
-        let eidx = match &slot_idx {
-            Some(slots) => slots[ki],
-            None => {
-                let idx_col = gb.narrow_(top_idx, 1, ki, 1);
-                gb.reshape_(idx_col, vec![rows as i64])
-            }
-        };
-        let prob_col = gb.narrow_(top_probs, 1, ki, 1);
-        let prob = gb.reshape_(prob_col, vec![rows as i64, 1]);
+    let routed = if !d.paged && prepared.is_packed() {
+        let total = rows * d.top_k;
+        let h3 = gb.reshape_(h2d, vec![rows as i64, 1, d.hidden as i64]);
+        let h_exp = gb.expand_(h3, vec![rows as i64, d.top_k as i64, d.hidden as i64]);
+        let h_flat = gb.reshape_(h_exp, vec![total as i64, d.hidden as i64]);
+        let eidx_flat = gb.reshape_(top_idx, vec![total as i64]);
 
-        let g = prepared.gate(&mut gb, h2d, eidx, rows, d.expert_ffn);
-        let u = prepared.up(&mut gb, h2d, eidx, rows, d.expert_ffn);
+        let g = prepared.gate(&mut gb, h_flat, eidx_flat, total, d.expert_ffn);
+        let u = prepared.up(&mut gb, h_flat, eidx_flat, total, d.expert_ffn);
         let a = gb.silu(g);
         let hx = gb.mul(a, u);
-        let down = prepared.down(&mut gb, hx, eidx, rows, d.hidden);
-        let weighted = gb.mul(down, prob);
-        acc = Some(match acc {
-            Some(prev) => gb.add(prev, weighted),
-            None => weighted,
-        });
-    }
-    let routed = acc.expect("top_k >= 1");
+        let down_flat = prepared.down(&mut gb, hx, eidx_flat, total, d.hidden);
+        let down_3d = gb.reshape_(down_flat, vec![rows as i64, d.top_k as i64, d.hidden as i64]);
+        let probs_3d = gb.reshape_(top_probs, vec![rows as i64, d.top_k as i64, 1]);
+        let probs_exp = gb.expand_(probs_3d, vec![rows as i64, d.top_k as i64, d.hidden as i64]);
+        let weighted = gb.mul(down_3d, probs_exp);
+        gb.sum(weighted, vec![1], false)
+    } else {
+        let mut acc: Option<HirNodeId> = None;
+        for ki in 0..d.top_k {
+            let eidx = match &slot_idx {
+                Some(slots) => slots[ki],
+                None => {
+                    let idx_col = gb.narrow_(top_idx, 1, ki, 1);
+                    gb.reshape_(idx_col, vec![rows as i64])
+                }
+            };
+            let prob_col = gb.narrow_(top_probs, 1, ki, 1);
+            let prob = gb.reshape_(prob_col, vec![rows as i64, 1]);
+
+            let g = prepared.gate(&mut gb, h2d, eidx, rows, d.expert_ffn);
+            let u = prepared.up(&mut gb, h2d, eidx, rows, d.expert_ffn);
+            let a = gb.silu(g);
+            let hx = gb.mul(a, u);
+            let down = prepared.down(&mut gb, hx, eidx, rows, d.hidden);
+            let weighted = gb.mul(down, prob);
+            acc = Some(match acc {
+                Some(prev) => gb.add(prev, weighted),
+                None => weighted,
+            });
+        }
+        acc.expect("top_k >= 1")
+    };
 
     // ── shared expert, gated by its own scalar ──
     // The shared projections' width comes from the weights, so check it against
@@ -388,6 +407,10 @@ impl ExpertBanks {
 }
 
 impl PreparedBanks {
+    fn is_packed(&self) -> bool {
+        matches!(self, Self::Packed { .. })
+    }
+
     fn issue(
         gb: &mut HirMut<'_>,
         bank: Result<HirNodeId, (HirNodeId, QuantScheme)>,

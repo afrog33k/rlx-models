@@ -63,7 +63,12 @@ fn main() -> anyhow::Result<()> {
     let num = |flag: &str, default: usize| opt(flag).map_or(default, |v| v.parse().expect(flag));
     let device = rlx_cli::parse_device(&opt("--device").unwrap_or_else(|| "cpu".into()))?;
     let tokenizer = opt("--tokenizer").map(PathBuf::from);
-    let (prompt, steps, runs) = (num("--prompt", 128), num("--steps", 64), num("--runs", 3));
+    let (prompt, steps, runs, prefill_chunk) = (
+        num("--prompt", 128),
+        num("--steps", 64),
+        num("--runs", 3),
+        num("--prefill-chunk", Inkling2Options::default().prefill_chunk),
+    );
 
     let mut ids = Vec::new();
     while ids.len() < prompt {
@@ -81,6 +86,7 @@ fn main() -> anyhow::Result<()> {
         Inkling2Options {
             device,
             context: (prompt + steps + 64).max(1024),
+            prefill_chunk,
             ..Default::default()
         },
     )?;
@@ -88,7 +94,9 @@ fn main() -> anyhow::Result<()> {
     // Compile the prefill and decode executables.
     let t = Instant::now();
     let logits = m.feed(&ids)?;
-    m.feed(&[argmax(&logits)])?;
+    if steps > 0 {
+        m.feed(&[argmax(&logits)])?;
+    }
     let warm = t.elapsed().as_secs_f64();
 
     let (mut pre, mut dec, mut first) = (Vec::new(), Vec::new(), None);
@@ -109,7 +117,9 @@ fn main() -> anyhow::Result<()> {
             logits = m.feed(&[next])?;
             fastest = fastest.min(s.elapsed().as_secs_f64());
         }
-        dec.push(steps as f64 / t.elapsed().as_secs_f64());
+        if steps > 0 {
+            dec.push(steps as f64 / t.elapsed().as_secs_f64());
+        }
         match &first {
             None => first = Some(out),
             Some(f) => anyhow::ensure!(f == &out, "runs disagree after reset"),
@@ -122,13 +132,13 @@ fn main() -> anyhow::Result<()> {
         false,
     )
     .unwrap_or_default();
+    let dec_tps = if dec.is_empty() { 0.0 } else { median(dec) };
+    let fastest_ms = if fastest.is_finite() { fastest * 1e3 } else { 0.0 };
     println!(
         "{} | {device:?} | open {open:.1}s | compile+first {warm:.1}s | prefill {prompt} tok \
-         {:.1} tok/s | decode {steps} tok {:.2} tok/s | fastest step {:.1} ms",
+         {:.1} tok/s | decode {steps} tok {dec_tps:.2} tok/s | fastest step {fastest_ms:.1} ms",
         weights.file_name().unwrap_or_default().to_string_lossy(),
         median(pre),
-        median(dec),
-        fastest * 1e3,
     );
     println!("continuation: {}", text.replace('\n', " "));
     Ok(())
