@@ -121,6 +121,7 @@ pub struct Inkling2Model {
     /// Relative-bias extent per kind, read from `attn_rel_bias`.
     extent: HashMap<Kind, usize>,
     graphs: HashMap<ChunkShape, (CompiledGraph, ChunkLayout)>,
+    slot_descs: HashMap<ChunkShape, Vec<[u32; 5]>>,
     scope: String,
     slots: Vec<Slot>,
     kv: KvState,
@@ -215,6 +216,7 @@ impl Inkling2Model {
             opts,
             extent,
             graphs: HashMap::new(),
+            slot_descs: HashMap::new(),
             scope,
             slots: Vec::new(),
             kv: KvState::Host {
@@ -345,6 +347,21 @@ impl Inkling2Model {
         let built = rlx_runtime::with_param_sharing_scope(&self.scope, || {
             compile_chunk(chunk, device, &self.source)
         })?;
+        let slots5 = built
+            .1
+            .slots
+            .iter()
+            .map(|so| {
+                [
+                    so.new_row as u32,
+                    so.row as u32,
+                    shape.cap(so.kind) as u32,
+                    so.kv_heads as u32,
+                    u32::from(so.kind == Kind::Swa),
+                ]
+            })
+            .collect();
+        self.slot_descs.insert(shape, slots5);
         self.graphs.insert(shape, built);
         Ok(())
     }
@@ -358,7 +375,23 @@ impl Inkling2Model {
         let (k, v) = match &self.kv {
             KvState::Resident(s) if *s == shape => return Ok(true),
             KvState::Resident(s) => {
-                let g = &self.graphs[s].0;
+                let s = *s;
+                let mut dst_entry = self.graphs.remove(&shape).unwrap();
+                let d2d_ok = {
+                    let src_g = &self.graphs[&s].0;
+                    let dst_g = &mut dst_entry.0;
+                    let reg_ok = self.registered.contains(&shape)
+                        || (dst_g.register_kv_row_feed(K_STATE, OUT_K)
+                            && dst_g.register_kv_row_feed(V_STATE, OUT_V));
+                    reg_ok && dst_g.copy_gpu_handles_from(src_g, &[K_STATE, V_STATE])
+                };
+                self.graphs.insert(shape, dst_entry);
+                if d2d_ok {
+                    self.registered.insert(shape);
+                    self.kv = KvState::Resident(shape);
+                    return Ok(true);
+                }
+                let g = &self.graphs[&s].0;
                 match (g.read_gpu_handle(K_STATE), g.read_gpu_handle(V_STATE)) {
                     (Some(k), Some(v)) => (k, v),
                     _ => bail!("inkling2: could not read the K/V handles back"),
@@ -403,6 +436,11 @@ impl Inkling2Model {
             );
         }
         self.ensure_graph(shape)?;
+        let profile_host = matches!(
+            std::env::var("RLX_INKLING_PROFILE_HOST").as_deref(),
+            Ok("1") | Ok("true") | Ok("on")
+        );
+        let t_embed0 = profile_host.then(std::time::Instant::now);
         let cfg = &self.cfg;
         let mut padded = ids.to_vec();
         padded.resize(t, 0);
@@ -425,7 +463,9 @@ impl Inkling2Model {
         let last = [(n - 1) as f32];
         let window = cfg.window;
 
+        let t_res0 = profile_host.then(std::time::Instant::now);
         let resident = self.make_resident(shape)?;
+        let t_tbl0 = profile_host.then(std::time::Instant::now);
         let active_kinds: Vec<Kind> = [Kind::Swa, Kind::Full]
             .into_iter()
             .filter(|k| self.table_bufs.contains_key(k))
@@ -433,6 +473,7 @@ impl Inkling2Model {
         for &kind in &active_kinds {
             let rows = &self.rows[&kind];
             let cap = rows.len();
+            let valid_cols = self.pos.min(cap);
             let ext = self.extent[&kind];
             let cols = cap + t;
             let need = t * cols;
@@ -447,7 +488,7 @@ impl Inkling2Model {
             for i in 0..t {
                 let pq = self.pos + i;
                 let row_off = i * cols;
-                for (c, pk_opt) in rows.iter().enumerate() {
+                for (c, pk_opt) in rows[..valid_cols].iter().enumerate() {
                     let Some(pk) = *pk_opt else { continue };
                     if pk > pq || (kind == Kind::Swa && pq - pk >= window) {
                         continue;
@@ -496,6 +537,7 @@ impl Inkling2Model {
             inputs.push((K_STATE, k));
             inputs.push((V_STATE, v));
         }
+        let t_run0 = profile_host.then(std::time::Instant::now);
         let (graph, layout) = self.graphs.get_mut(&shape).unwrap();
         let (out, new_rows) = if resident {
             let out = graph
@@ -515,6 +557,7 @@ impl Inkling2Model {
                 layout.total
             );
         }
+        let t_kv0 = profile_host.then(std::time::Instant::now);
         let layout = layout.clone();
         let graph = &mut self.graphs.get_mut(&shape).unwrap().0;
 
@@ -522,32 +565,57 @@ impl Inkling2Model {
         // `new_row + j·kv + h`) goes to row `h·cap + p` of the slot's cache,
         // `p` the cache position of `pos + j`.
         let w = layout.kv_row;
-        for so in &layout.slots {
-            let cap = shape.cap(so.kind);
-            for j in 0..n {
-                let p = match so.kind {
-                    Kind::Swa => (self.pos + j) % cap,
-                    Kind::Full => self.pos + j,
-                };
-                for h in 0..so.kv_heads {
-                    let row = so.row + h * cap + p;
-                    let src = so.new_row + j * so.kv_heads + h;
-                    match (&mut self.kv, &new_rows) {
-                        (KvState::Host { k, v }, Some((nk, nv))) => {
-                            k[row * w..(row + 1) * w].copy_from_slice(&nk[src * w..][..w]);
-                            v[row * w..(row + 1) * w].copy_from_slice(&nv[src * w..][..w]);
-                        }
-                        _ => {
-                            if !graph.feed_kv_row(src, row, w) {
-                                bail!(
-                                    "inkling2: the backend took the K/V handles but cannot \
-                                     update them"
-                                );
+        let resident_ok = match (&mut self.kv, &new_rows) {
+            (KvState::Resident(_), None) => {
+                let slots5 = &self.slot_descs[&shape];
+                if graph.feed_kv_slots(slots5, self.pos, n, w) {
+                    true
+                } else {
+                    let mut ok = true;
+                    'slots: for so in &layout.slots {
+                        let cap = shape.cap(so.kind);
+                        for j in 0..n {
+                            let p = match so.kind {
+                                Kind::Swa => (self.pos + j) % cap,
+                                Kind::Full => self.pos + j,
+                            };
+                            for h in 0..so.kv_heads {
+                                let row = so.row + h * cap + p;
+                                let src = so.new_row + j * so.kv_heads + h;
+                                if !graph.feed_kv_row(src, row, w) {
+                                    ok = false;
+                                    break 'slots;
+                                }
                             }
                         }
                     }
+                    ok
                 }
             }
+            _ => false,
+        };
+        if new_rows.is_none() && !resident_ok {
+            bail!("inkling2: the backend took the K/V handles but cannot update them");
+        }
+        if let (KvState::Host { k, v }, Some((nk, nv))) = (&mut self.kv, &new_rows) {
+            for so in &layout.slots {
+                let cap = shape.cap(so.kind);
+                for j in 0..n {
+                    let p = match so.kind {
+                        Kind::Swa => (self.pos + j) % cap,
+                        Kind::Full => self.pos + j,
+                    };
+                    for h in 0..so.kv_heads {
+                        let row = so.row + h * cap + p;
+                        let src = so.new_row + j * so.kv_heads + h;
+                        k[row * w..(row + 1) * w].copy_from_slice(&nk[src * w..][..w]);
+                        v[row * w..(row + 1) * w].copy_from_slice(&nv[src * w..][..w]);
+                    }
+                }
+            }
+        }
+        let t_tail0 = profile_host.then(std::time::Instant::now);
+        for so in &layout.slots {
             let slot = &mut self.slots[so.slot];
             let len = slot.conv.len();
             slot.conv.copy_from_slice(&out[so.conv..so.conv + len]);
@@ -563,6 +631,30 @@ impl Inkling2Model {
                 };
                 rows[row] = Some(p);
             }
+        }
+        if profile_host {
+            let t_end = std::time::Instant::now();
+            let ms = |a: std::time::Instant, b: std::time::Instant| {
+                b.saturating_duration_since(a).as_secs_f64() * 1000.0
+            };
+            let (e0, r0, b0, g0, k0, l0) = (
+                t_embed0.unwrap(),
+                t_res0.unwrap(),
+                t_tbl0.unwrap(),
+                t_run0.unwrap(),
+                t_kv0.unwrap(),
+                t_tail0.unwrap(),
+            );
+            eprintln!(
+                "[ink2-host] pos={} n={n} t={t} resident={resident} embed_ms={:.2} res_ms={:.2} tbl_ms={:.2} run_ms={:.2} kv_ms={:.2} tail_ms={:.2}",
+                self.pos,
+                ms(e0, r0),
+                ms(r0, b0),
+                ms(b0, g0),
+                ms(g0, k0),
+                ms(k0, l0),
+                ms(l0, t_end),
+            );
         }
         self.pos += n;
         Ok(out[..layout.logit_rows * layout.vocab].to_vec())
