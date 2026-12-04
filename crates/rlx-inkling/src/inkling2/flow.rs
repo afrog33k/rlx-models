@@ -48,8 +48,57 @@ use crate::inkling2::config::{Application, Inkling2Config};
 use crate::inkling2::source::{CTRL, Inkling2Source, PackedBytes};
 use anyhow::{Result, anyhow, bail};
 use rlx_ir::quant::QuantScheme;
+use rlx_ir::{Node, NodeId, OpExtension, VjpContext, register_op};
 use rlx_tensor::{DType, Graph, GraphScope, Shape, Tensor, cat, rlx_expr};
 use std::collections::HashMap;
+use std::sync::OnceLock;
+
+const OP_CAUSAL_CONV_RESIDUAL: &str = "rlx.causal_conv_residual";
+const OP_L2_ROW_CLIP: &str = "rlx.l2_row_clip";
+const OP_SOFTCAP_SWIGLU: &str = "rlx.softcap_swiglu";
+const OP_TANH_GATE_BLEND: &str = "rlx.tanh_gate_blend";
+
+struct InklingCustomOpIr {
+    name: &'static str,
+    n_inputs: usize,
+}
+
+impl OpExtension for InklingCustomOpIr {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn num_inputs(&self) -> usize {
+        self.n_inputs
+    }
+    fn infer_shape(&self, inputs: &[&Shape], _attrs: &[u8]) -> Shape {
+        inputs[0].clone()
+    }
+    fn vjp(&self, _node: &Node, _ctx: &mut VjpContext) -> Vec<(usize, NodeId)> {
+        vec![]
+    }
+}
+
+fn ensure_inkling_fused_ops_registered() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        register_op(std::sync::Arc::new(InklingCustomOpIr {
+            name: OP_CAUSAL_CONV_RESIDUAL,
+            n_inputs: 3,
+        }));
+        register_op(std::sync::Arc::new(InklingCustomOpIr {
+            name: OP_L2_ROW_CLIP,
+            n_inputs: 2,
+        }));
+        register_op(std::sync::Arc::new(InklingCustomOpIr {
+            name: OP_SOFTCAP_SWIGLU,
+            n_inputs: 1,
+        }));
+        register_op(std::sync::Arc::new(InklingCustomOpIr {
+            name: OP_TANH_GATE_BLEND,
+            n_inputs: 4,
+        }));
+    });
+}
 
 pub const X_INPUT: &str = "x";
 /// `[t, 1]`: 1 where a row of `x` is an image feature (taken as is, no
@@ -270,6 +319,7 @@ struct Builder<'a> {
     /// Slot → first row in the K / V state.
     cache_row: HashMap<usize, usize>,
     kv_row: usize,
+    fused_gpu_ops: bool,
 }
 
 impl Builder<'_> {
@@ -537,6 +587,34 @@ impl Builder<'_> {
     /// Scale each row of the last axis down to an L2 norm of at most `thr`,
     /// after the optional per-head scale.
     fn clip(&mut self, x: &Tensor, scale: Option<&str>, thr: f32) -> Result<Tensor> {
+        if self.fused_gpu_ops {
+            let x_dims = dims(x);
+            let d = *x_dims.last().unwrap();
+            let total: usize = x_dims.iter().product();
+            let rows = total / d.max(1);
+            let heads = if x_dims.len() >= 2 {
+                x_dims[x_dims.len() - 2]
+            } else {
+                1
+            };
+            let (scale_t, has_scale) = match scale {
+                Some(k) => (self.w(k, false)?, 1u32),
+                None => (x.clone(), 0u32),
+            };
+            let mut attrs = Vec::with_capacity(24);
+            attrs.extend_from_slice(&(rows as u32).to_le_bytes());
+            attrs.extend_from_slice(&(d as u32).to_le_bytes());
+            attrs.extend_from_slice(&(heads as u32).to_le_bytes());
+            attrs.extend_from_slice(&has_scale.to_le_bytes());
+            attrs.extend_from_slice(&thr.to_le_bytes());
+            attrs.extend_from_slice(&1e-6f32.to_le_bytes());
+            return Ok(self.s.custom_op_packed(
+                OP_L2_ROW_CLIP,
+                attrs,
+                &[x, &scale_t],
+                f32s(&x_dims),
+            ));
+        }
         let x = match scale {
             Some(k) => {
                 let s = self.w(k, false)?;
@@ -595,6 +673,28 @@ impl Builder<'_> {
         let w = self.w(wkey, true)?; // [K, C]
         let c = dims(x)[1];
         let xx = cat(&[state, x], 0);
+        if self.fused_gpu_ops {
+            let taps = if dynamic.is_some() { 2 * k + 1 } else { k + 1 };
+            let scale = 1.0 / (taps as f32).sqrt();
+            let (dyn_t, heads, has_dyn) = match dynamic {
+                Some((dynw, h)) => (dynw.clone(), h as u32, 1u32),
+                None => (w.clone(), 1u32, 0u32),
+            };
+            let mut attrs = Vec::with_capacity(24);
+            attrs.extend_from_slice(&(t as u32).to_le_bytes());
+            attrs.extend_from_slice(&(c as u32).to_le_bytes());
+            attrs.extend_from_slice(&(k as u32).to_le_bytes());
+            attrs.extend_from_slice(&heads.to_le_bytes());
+            attrs.extend_from_slice(&has_dyn.to_le_bytes());
+            attrs.extend_from_slice(&scale.to_le_bytes());
+            let out = self.s.custom_op_packed(
+                OP_CAUSAL_CONV_RESIDUAL,
+                attrs,
+                &[&xx, &w, &dyn_t],
+                f32s(&[t, c]),
+            );
+            return Ok((out, xx));
+        }
         let mut out = x.clone();
         for j in 0..k {
             out = rlx_expr!(out + xx.narrow(0, ~j, ~t) * w.narrow(0, ~j, 1));
@@ -627,6 +727,16 @@ impl Builder<'_> {
         let h = self.lin(&p("down"), &cat(&[&a, &b], 1))?;
         let gain = self.lin(&p("gain"), &h)?;
         let forget = self.lin(&p("forget"), &h)?;
+        if self.fused_gpu_ops {
+            let cur_dims = dims(cur);
+            let n: usize = cur_dims.iter().product();
+            return Ok(self.s.custom_op_packed(
+                OP_TANH_GATE_BLEND,
+                (n as u32).to_le_bytes().to_vec(),
+                &[cur, msg, &forget, &gain],
+                f32s(&cur_dims),
+            ));
+        }
         Ok(rlx_expr!(cur - tanh(forget) * cur + tanh(gain) * msg))
     }
 }
@@ -806,10 +916,24 @@ fn moe(b: &mut Builder<'_>, l: usize, x: &Tensor) -> Result<Tensor> {
     if let Some(s) = &s_gu {
         y = rlx_expr!(y * s.gather(eidx, 0).reshape(~col));
     }
-    let (gate, up) = (y.narrow(1, 0, inter), y.narrow(1, inter, inter));
-    let a = b.softcap(&gate, cfg.gate_softcap);
-    let u = b.softcap(&up, cfg.up_softcap);
-    let hidden = rlx_expr!(a * sigmoid(gate) * u);
+    let hidden = if b.fused_gpu_ops {
+        let mut attrs = Vec::with_capacity(16);
+        attrs.extend_from_slice(&(tk as u32).to_le_bytes());
+        attrs.extend_from_slice(&(inter as u32).to_le_bytes());
+        attrs.extend_from_slice(&cfg.gate_softcap.to_le_bytes());
+        attrs.extend_from_slice(&cfg.up_softcap.to_le_bytes());
+        b.s.custom_op_packed(
+            OP_SOFTCAP_SWIGLU,
+            attrs,
+            &[&y],
+            f32s(&[tk as usize, inter]),
+        )
+    } else {
+        let (gate, up) = (y.narrow(1, 0, inter), y.narrow(1, inter, inter));
+        let a = b.softcap(&gate, cfg.gate_softcap);
+        let u = b.softcap(&up, cfg.up_softcap);
+        rlx_expr!(a * sigmoid(gate) * u)
+    };
     let mut y = dn.issue(&hidden, &eidx);
     if let Some(s) = &s_dn {
         y = rlx_expr!(y * s.gather(eidx, 0).reshape(~col));
@@ -886,9 +1010,22 @@ pub fn build_chunk_graph(
     src: &Inkling2Source,
     shape: ChunkShape,
 ) -> Result<ChunkGraph> {
+    build_chunk_graph_opts(cfg, src, shape, false)
+}
+
+/// Build the chunk graph with optional GPU-fused `Op::Custom` kernels.
+pub fn build_chunk_graph_opts(
+    cfg: &Inkling2Config,
+    src: &Inkling2Source,
+    shape: ChunkShape,
+    fused_gpu_ops: bool,
+) -> Result<ChunkGraph> {
     cfg.validate()?;
     if shape.t == 0 || shape.cap_swa == 0 || shape.cap_full == 0 {
         bail!("inkling2: chunk sizes must be positive, got {shape:?}");
+    }
+    if fused_gpu_ops {
+        ensure_inkling_fused_ops_registered();
     }
     let (t, d) = (shape.t, cfg.hidden);
     let layout = ChunkLayout::new(cfg, shape);
@@ -905,6 +1042,7 @@ pub fn build_chunk_graph(
         fused: HashMap::new(),
         cache_row: layout.slots.iter().map(|s| (s.slot, s.row)).collect(),
         kv_row: layout.kv_row,
+        fused_gpu_ops,
     };
     b.declare(X_INPUT, &[t, d]);
     b.declare(RAW_INPUT, &[t, 1]);

@@ -39,8 +39,8 @@
 use crate::inkling2::config::Inkling2Config;
 use crate::inkling2::flow::{
     ChunkGraph, ChunkLayout, ChunkShape, K_STATE, Kind, LAST_INPUT, OUT_K, OUT_PACKED, OUT_V,
-    RAW_INPUT, TABLES, TAIL_INPUT, TAU_INPUT, V_STATE, X_INPUT, build_chunk_graph, slot_input,
-    table_input,
+    RAW_INPUT, TABLES, TAIL_INPUT, TAU_INPUT, V_STATE, X_INPUT, build_chunk_graph_opts,
+    slot_input, table_input,
 };
 use crate::inkling2::source::Inkling2Source;
 use anyhow::{Result, bail};
@@ -334,7 +334,13 @@ impl Inkling2Model {
         if self.graphs.contains_key(&shape) {
             return Ok(());
         }
-        let chunk = build_chunk_graph(&self.cfg, &self.source, shape)?;
+        let fused_disabled = matches!(
+            std::env::var("RLX_INKLING_FUSED_OPS").as_deref(),
+            Ok("0") | Ok("false") | Ok("off")
+        );
+        let fused_gpu_ops =
+            matches!(self.opts.device, Device::Cuda | Device::Rocm) && !fused_disabled;
+        let chunk = build_chunk_graph_opts(&self.cfg, &self.source, shape, fused_gpu_ops)?;
         let device = self.opts.device;
         let built = rlx_runtime::with_param_sharing_scope(&self.scope, || {
             compile_chunk(chunk, device, &self.source)
