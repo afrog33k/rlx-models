@@ -39,13 +39,6 @@ const TEXT: &str = "The history of astronomy spans thousands of years, from the 
     that the planets did not move in simple circles, and new models were proposed to explain \
     their paths. ";
 
-fn argmax(v: &[f32]) -> u32 {
-    v.iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map_or(0, |(i, _)| i as u32)
-}
-
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
@@ -93,9 +86,9 @@ fn main() -> anyhow::Result<()> {
     let open = t.elapsed().as_secs_f64();
     // Compile the prefill and decode executables.
     let t = Instant::now();
-    let logits = m.feed(&ids)?;
+    let mut next = m.feed_argmax(&ids)?;
     if steps > 0 {
-        m.feed(&[argmax(&logits)])?;
+        let _ = m.feed_argmax(&[next])?;
     }
     let warm = t.elapsed().as_secs_f64();
 
@@ -106,15 +99,14 @@ fn main() -> anyhow::Result<()> {
     for _ in 0..runs {
         m.reset();
         let t = Instant::now();
-        let mut logits = m.feed(&ids)?;
+        next = m.feed_argmax(&ids)?;
         pre.push(prompt as f64 / t.elapsed().as_secs_f64());
         let mut out = Vec::with_capacity(steps);
         let t = Instant::now();
         for _ in 0..steps {
-            let next = argmax(&logits);
             out.push(next);
             let s = Instant::now();
-            logits = m.feed(&[next])?;
+            next = m.feed_argmax(&[next])?;
             fastest = fastest.min(s.elapsed().as_secs_f64());
         }
         if steps > 0 {

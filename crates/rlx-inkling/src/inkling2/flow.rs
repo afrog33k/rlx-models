@@ -99,6 +99,7 @@ const INK2_FUSED_CUSTOM_OPS: &[(&str, usize)] = &[
     ("ink2.softcap_swiglu", 1),
     ("ink2.moe_combine", 2),
     ("ink2.moe_router", 3),
+    ("ink2.argmax", 1),
     ("ink2.gate_pre", 2),
     ("ink2.f32_gemv_kn", 2),
     ("ink2.f32_gemv_kn_p1", 2),
@@ -180,6 +181,8 @@ pub fn slot_input(slot: usize, what: &str) -> String {
 pub const K_STATE: &str = "k_all";
 /// The V rows, laid out as [`K_STATE`].
 pub const V_STATE: &str = "v_all";
+/// Packed convolution history for every slot, laid out in slot order (`0..ChunkLayout::conv_total`).
+pub const CONV_STATE: &str = "conv_state";
 
 /// Static sizes of one compiled chunk graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -221,13 +224,16 @@ pub struct SlotOut {
     pub row: usize,
     /// First row of the slot's new rows in outputs 1 / 2.
     pub new_row: usize,
-    /// `[K-1, channels]` new convolution tails, in output 0.
+    /// `[K-1, channels]` new convolution tails, in [`CONV_STATE`] / [`OUT_CONV`].
     pub conv: usize,
 }
 
+pub const OUT_LOGITS: usize = 0;
 pub const OUT_PACKED: usize = 0;
 pub const OUT_K: usize = 1;
 pub const OUT_V: usize = 2;
+pub const OUT_CONV: usize = 3;
+pub const OUT_ARGMAX: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct ChunkLayout {
@@ -235,8 +241,12 @@ pub struct ChunkLayout {
     pub logit_rows: usize,
     pub vocab: usize,
     pub slots: Vec<SlotOut>,
-    /// Length of output 0.
+    /// Length of output 0 (`logits`).
     pub total: usize,
+    /// Total elements in [`CONV_STATE`] / [`OUT_CONV`].
+    pub conv_total: usize,
+    /// True when [`OUT_ARGMAX`] is emitted as output 4.
+    pub has_argmax: bool,
     /// Row width of the K / V state: the widest head.
     pub kv_row: usize,
     /// Rows of the K / V state: every slot's cache, stacked.
@@ -255,7 +265,7 @@ pub struct ChunkLayout {
 impl ChunkLayout {
     pub fn new(cfg: &Inkling2Config, shape: ChunkShape) -> Self {
         let logit_rows = if shape.all_logits { shape.t } else { 1 };
-        let mut off = logit_rows * cfg.unpadded_vocab;
+        let mut conv_off = 0;
         let (mut row, mut new_row) = (0, 0);
         let mut slots = Vec::new();
         let mut apps = cfg.applications();
@@ -273,9 +283,9 @@ impl ChunkLayout {
                 channels: ch,
                 row,
                 new_row,
-                conv: off,
+                conv: conv_off,
             };
-            off += (cfg.conv_k - 1) * ch;
+            conv_off += (cfg.conv_k - 1) * ch;
             row += kv * shape.cap(kind);
             new_row += shape.t * kv;
             slots.push(s);
@@ -287,7 +297,9 @@ impl ChunkLayout {
             kv_row: slots.iter().map(|s| s.head_dim).max().unwrap_or(0),
             cache_rows: row,
             slots,
-            total: off,
+            total: logit_rows * cfg.unpadded_vocab,
+            conv_total: conv_off,
+            has_argmax: false,
             token_major_kv: false,
             linear_swa_kv: false,
             uses_kv_len: false,
@@ -342,6 +354,15 @@ impl Bank {
             } => x.dequant_grouped_matmul_mlx(codes, scales, biases, eidx, *scheme, *out),
         }
     }
+
+    fn issue_used(&self, x: &Tensor, eidx: &Tensor, n_used: usize) -> Tensor {
+        match self {
+            Bank::Packed(wq, scheme, out) => {
+                x.dequant_grouped_matmul_used(wq, eidx, *scheme, *out, n_used)
+            }
+            _ => unreachable!("issue_used is only valid on Bank::Packed"),
+        }
+    }
 }
 
 /// Graph-building state for one chunk.
@@ -361,6 +382,8 @@ struct Builder<'a> {
     attn_idx: HashMap<Kind, Tensor>,
     /// Slot → first row in the K / V state.
     cache_row: HashMap<usize, usize>,
+    /// Slot → `(offset, len)` inside [`CONV_STATE`].
+    conv_slice: HashMap<usize, (usize, usize)>,
     kv_row: usize,
     fused_gpu_ops: bool,
     gqa_decode_attn: bool,
@@ -391,6 +414,12 @@ pub fn gqa_decode_attn_supported(cfg: &Inkling2Config, fused_gpu_ops: bool) -> b
 }
 
 impl Builder<'_> {
+    fn slot_conv(&mut self, slot: usize) -> Result<Tensor> {
+        let (off, len) = self.conv_slice[&slot];
+        let all = self.input(CONV_STATE)?;
+        Ok(all.narrow(0, off, len))
+    }
+
     /// Slot `slot`'s cache, `[cap, kv, hd]` when fused ops are active or
     /// `[kv, cap, hd]` on portable paths, out of the stacked `state`.
     fn cache(
@@ -1303,7 +1332,7 @@ fn attention(
     let cap = b.shape.cap(kind);
     let cache_k = b.cache(K_STATE, app.slot, cap, kv, hd)?; // [cap, kv, hd] or [kv, cap, hd]
     let cache_v = b.cache(V_STATE, app.slot, cap, kv, hd)?;
-    let state = b.input(&slot_input(app.slot, "conv"))?;
+    let state = b.slot_conv(app.slot)?;
     let km = cfg.conv_k - 1;
     let (st_k, st_v, st_o) = (
         state.narrow(0, 0, km * kvw).reshape([km as i64, kvw as i64]),
@@ -1613,8 +1642,17 @@ fn moe(b: &mut Builder<'_>, l: usize, x: &Tensor) -> Result<Tensor> {
     let (rows, col, xb, xs) = ([tk], [tk, 1], [t, 1, d], [t, k as i64, d]);
     let flat_x = [tk, d];
     let eidx = rlx_expr!(idx.reshape(~rows));
-    let xk = rlx_expr!(x.reshape(~xb).broadcast_to(~xs).reshape(~flat_x));
-    let mut y = gu.issue(&xk, &eidx);
+    let direct_used = ink2_fused
+        && tu == 1
+        && k > 1
+        && std::env::var("INK2_MOE_DIRECT_USED").map(|v| v != "0").unwrap_or(true)
+        && matches!(&gu, Bank::Packed(_, QuantScheme::GgufNVFP4, _));
+    let mut y = if direct_used {
+        gu.issue_used(x, &eidx, k)
+    } else {
+        let xk = rlx_expr!(x.reshape(~xb).broadcast_to(~xs).reshape(~flat_x));
+        gu.issue(&xk, &eidx)
+    };
     let hidden = if ink2_fused {
         let mut attrs = Vec::with_capacity(20);
         attrs.extend_from_slice(&(tk as i32).to_le_bytes());
@@ -1756,7 +1794,7 @@ fn layer(
     let kvw = cfg.kv_width(l);
     let km = cfg.conv_k - 1;
     let st_f = b
-        .input(&slot_input(app.slot, "conv"))?
+        .slot_conv(app.slot)?
         .narrow(0, km * (2 * kvw + cfg.hidden), km * cfg.hidden)
         .reshape([km as i64, cfg.hidden as i64]);
     let (out, tail_f) = b.conv(&h, &st_f, &w("ffn_post_conv.weight"), None, Some(&cur))?;
@@ -1804,6 +1842,12 @@ pub fn build_chunk_graph_with_gqa(
     let (t, d) = (shape.t, cfg.hidden);
     let mut layout = ChunkLayout::new(cfg, shape);
     let gqa_decode_attn = gqa_decode_attn && gqa_decode_attn_supported(cfg, fused_gpu_ops);
+    let conv_len = (cfg.conv_k - 1).max(1);
+    let conv_slice = layout
+        .slots
+        .iter()
+        .map(|s| (s.slot, (s.conv, conv_len * s.channels)))
+        .collect();
     let mut b = Builder {
         s: GraphScope::new("inkling2_chunk"),
         src,
@@ -1817,6 +1861,7 @@ pub fn build_chunk_graph_with_gqa(
         fused: HashMap::new(),
         attn_idx: HashMap::new(),
         cache_row: layout.slots.iter().map(|s| (s.slot, s.row)).collect(),
+        conv_slice,
         kv_row: layout.kv_row,
         fused_gpu_ops,
         gqa_decode_attn,
@@ -1845,9 +1890,7 @@ pub fn build_chunk_graph_with_gqa(
     }
     b.declare(K_STATE, &[layout.cache_rows, layout.kv_row]);
     b.declare(V_STATE, &[layout.cache_rows, layout.kv_row]);
-    for s in &layout.slots {
-        b.declare(&slot_input(s.slot, "conv"), &[(cfg.conv_k - 1) * s.channels]);
-    }
+    b.declare(CONV_STATE, &[layout.conv_total]);
 
     let x = b.input(X_INPUT)?;
     let raw = b.input(RAW_INPUT)?;
@@ -1933,8 +1976,26 @@ pub fn build_chunk_graph_with_gqa(
     }
     let logits = logits.narrow(1, 0, cfg.unpadded_vocab);
     let tail = b.input(TAIL_INPUT)?;
-    let flat = |x: &Tensor| x.reshape([1, dims(x).iter().product::<usize>() as i64]);
-    let mut parts = vec![flat(&logits)];
+    let flat = |x: &Tensor| x.reshape([dims(x).iter().product::<usize>() as i64]);
+    let out = flat(&logits);
+    let argmax_out = if b.ink2_fused_enabled()
+        && !shape.all_logits
+        && std::env::var("INK2_DEV_ARGMAX").map(|v| v != "0").unwrap_or(true)
+    {
+        let mut attrs = Vec::with_capacity(8);
+        attrs.extend_from_slice(&(cfg.unpadded_vocab as i32).to_le_bytes());
+        attrs.extend_from_slice(&(layout.logit_rows as i32).to_le_bytes());
+        layout.has_argmax = true;
+        Some(b.s.custom_op_packed(
+            "ink2.argmax",
+            attrs,
+            &[&logits],
+            f32s(&[layout.logit_rows]),
+        ))
+    } else {
+        None
+    };
+    let mut conv_parts = Vec::with_capacity(layout.slots.len() * 4);
     let (mut new_k, mut new_v) = (Vec::new(), Vec::new());
     for s in &layout.slots {
         let r = rows
@@ -1951,10 +2012,10 @@ pub fn build_chunk_graph_with_gqa(
                 ConvTail::Ready(t) => t.clone(),
                 ConvTail::HistoryPlusX(xx) => rlx_expr!(xx.gather(tail, 0)),
             };
-            parts.push(flat(&tail_t));
+            conv_parts.push(flat(&tail_t));
         }
     }
-    let out = cat(&parts.iter().collect::<Vec<_>>(), 1);
+    let out_conv = cat(&conv_parts.iter().collect::<Vec<_>>(), 0);
     let out_k = cat(&new_k.iter().collect::<Vec<_>>(), 0);
     let out_v = cat(&new_v.iter().collect::<Vec<_>>(), 0);
     let Builder {
@@ -1963,7 +2024,11 @@ pub fn build_chunk_graph_with_gqa(
         packed,
         ..
     } = b;
-    s.set_outputs([out.id(), out_k.id(), out_v.id()]);
+    let mut outs = vec![out.id(), out_k.id(), out_v.id(), out_conv.id()];
+    if let Some(am) = argmax_out {
+        outs.push(am.id());
+    }
+    s.set_outputs(outs);
     let mut graph = s.finish();
     if use_gqa_decode {
         for node in graph.nodes_mut() {

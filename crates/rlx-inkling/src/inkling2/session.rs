@@ -38,9 +38,9 @@
 
 use crate::inkling2::config::Inkling2Config;
 use crate::inkling2::flow::{
-    ChunkGraph, ChunkLayout, ChunkShape, K_STATE, KV_LEN_INPUT, Kind, LAST_INPUT, OUT_K,
-    OUT_PACKED, OUT_V, RAW_INPUT, TABLES, TAIL_INPUT, TAU_INPUT, V_STATE, X_INPUT,
-    build_chunk_graph_with_gqa, gqa_decode_attn_supported, slot_input, table_input,
+    CONV_STATE, ChunkGraph, ChunkLayout, ChunkShape, K_STATE, KV_LEN_INPUT, Kind, LAST_INPUT,
+    OUT_ARGMAX, OUT_CONV, OUT_K, OUT_LOGITS, OUT_V, RAW_INPUT, TABLES, TAIL_INPUT, TAU_INPUT,
+    V_STATE, X_INPUT, build_chunk_graph_with_gqa, gqa_decode_attn_supported, table_input,
 };
 use crate::inkling2::source::Inkling2Source;
 use anyhow::{Result, bail};
@@ -101,16 +101,17 @@ pub fn compile_chunk(
     Ok((compiled, layout))
 }
 
-struct Slot {
-    conv: Vec<f32>,
-}
-
 /// Where the K / V state is current.
 enum KvState {
     /// Host buffers, `[cache_rows, kv_row]` each.
     Host { k: Vec<f32>, v: Vec<f32> },
     /// The handles of the graph compiled for this shape.
     Resident(ChunkShape),
+}
+
+enum ChunkOut {
+    Logits(Vec<f32>),
+    Argmax(u32),
 }
 
 /// One Inkling 2 model with one conversation's state.
@@ -123,7 +124,9 @@ pub struct Inkling2Model {
     graphs: HashMap<ChunkShape, (CompiledGraph, ChunkLayout)>,
     slot_descs: HashMap<ChunkShape, Vec<[u32; 5]>>,
     scope: String,
-    slots: Vec<Slot>,
+    conv_buf: Vec<f32>,
+    conv_resident: Option<ChunkShape>,
+    conv_registered: std::collections::HashSet<ChunkShape>,
     kv: KvState,
     /// Rows and row width of the K / V state.
     cache_rows: usize,
@@ -134,11 +137,11 @@ pub struct Inkling2Model {
     linear_swa_kv: bool,
     /// Position held by each row, per kind (`None` = empty).
     rows: HashMap<Kind, Vec<Option<usize>>>,
-    /// Pre-formatted `slot.{i}.conv` input names and `table` input names.
-    conv_names: Vec<String>,
     table_names: HashMap<Kind, [String; 3]>,
     /// Reusable per-`Kind` `(mask, rel, keep)` buffers for `run_chunk`.
     table_bufs: HashMap<Kind, [Vec<f32>; 3]>,
+    /// Cached `pos == 0` table key `(t, cap)` per kind when already filled.
+    zero_pos_table_key: HashMap<Kind, (usize, usize)>,
     pos: usize,
 }
 
@@ -204,9 +207,6 @@ impl Inkling2Model {
         );
         let resident_ok =
             opts.resident_kv && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
-        let conv_names = (0..cfg.n_slots())
-            .map(|s| slot_input(s, "conv"))
-            .collect();
         let kinds = [Kind::Swa, Kind::Full]
             .into_iter()
             .filter(|&kind| (0..cfg.layers).any(|l| Kind::of(&cfg, l) == kind))
@@ -230,7 +230,9 @@ impl Inkling2Model {
             graphs: HashMap::new(),
             slot_descs: HashMap::new(),
             scope,
-            slots: Vec::new(),
+            conv_buf: vec![0.0; probe.conv_total],
+            conv_resident: None,
+            conv_registered: Default::default(),
             kv: KvState::Host {
                 k: Vec::new(),
                 v: Vec::new(),
@@ -241,9 +243,9 @@ impl Inkling2Model {
             resident_ok,
             linear_swa_kv,
             rows: HashMap::new(),
-            conv_names,
             table_names,
             table_bufs,
+            zero_pos_table_key: HashMap::new(),
             pos: 0,
         };
         m.reset();
@@ -313,14 +315,8 @@ impl Inkling2Model {
 
     /// Forget the conversation.
     pub fn reset(&mut self) {
-        let cfg = &self.cfg;
-        let mut slots: Vec<Option<Slot>> = (0..cfg.n_slots()).map(|_| None).collect();
-        for a in cfg.applications() {
-            slots[a.slot] = Some(Slot {
-                conv: vec![0.0; (cfg.conv_k - 1) * cfg.conv_channels(a.layer)],
-            });
-        }
-        self.slots = slots.into_iter().map(Option::unwrap).collect();
+        self.conv_buf.fill(0.0);
+        self.conv_resident = None;
         // Old rows are masked off (`rows` below), so resident handles keep
         // their contents; the host state is cleared to stay finite.
         if let KvState::Host { k, v } = &mut self.kv {
@@ -387,14 +383,14 @@ impl Inkling2Model {
         Ok(())
     }
 
-    /// Put the K / V state into `shape`'s executable, if the backend keeps
-    /// handles; true when it lives there now.
-    fn make_resident(&mut self, shape: ChunkShape) -> Result<bool> {
+    /// Put K / V (and `CONV_STATE`) into `shape`'s executable, if the backend
+    /// keeps handles; returns `(kv_resident, conv_resident)`.
+    fn make_resident(&mut self, shape: ChunkShape) -> Result<(bool, bool)> {
         if !self.resident_ok {
-            return Ok(false);
+            return Ok((false, false));
         }
-        let (k, v) = match &self.kv {
-            KvState::Resident(s) if *s == shape => return Ok(true),
+        let kv_ok = match &self.kv {
+            KvState::Resident(s) if *s == shape => true,
             KvState::Resident(s) => {
                 let s = *s;
                 let mut dst_entry = self.graphs.remove(&shape).unwrap();
@@ -410,41 +406,108 @@ impl Inkling2Model {
                 if d2d_ok {
                     self.registered.insert(shape);
                     self.kv = KvState::Resident(shape);
-                    return Ok(true);
-                }
-                let g = &self.graphs[&s].0;
-                match (g.read_gpu_handle(K_STATE), g.read_gpu_handle(V_STATE)) {
-                    (Some(k), Some(v)) => (k, v),
-                    _ => bail!("inkling2: could not read the K/V handles back"),
+                    true
+                } else {
+                    let g = &self.graphs[&s].0;
+                    let (k, v) = match (g.read_gpu_handle(K_STATE), g.read_gpu_handle(V_STATE)) {
+                        (Some(k), Some(v)) => (k, v),
+                        _ => bail!("inkling2: could not read the K/V handles back"),
+                    };
+                    let g = &mut self.graphs.get_mut(&shape).unwrap().0;
+                    let bound = g.bind_gpu_handle(K_STATE, &k) && g.bind_gpu_handle(V_STATE, &v);
+                    let fed = bound
+                        && (self.registered.contains(&shape)
+                            || (g.register_kv_row_feed(K_STATE, OUT_K)
+                                && g.register_kv_row_feed(V_STATE, OUT_V)));
+                    if !fed {
+                        self.resident_ok = false;
+                        self.conv_resident = None;
+                        self.kv = KvState::Host { k, v };
+                        return Ok((false, false));
+                    }
+                    self.registered.insert(shape);
+                    self.kv = KvState::Resident(shape);
+                    true
                 }
             }
-            KvState::Host { k, v } => (k.clone(), v.clone()),
+            KvState::Host { k, v } => {
+                let k = k.clone();
+                let v = v.clone();
+                let g = &mut self.graphs.get_mut(&shape).unwrap().0;
+                let bound = g.bind_gpu_handle(K_STATE, &k) && g.bind_gpu_handle(V_STATE, &v);
+                let fed = bound
+                    && (self.registered.contains(&shape)
+                        || (g.register_kv_row_feed(K_STATE, OUT_K)
+                            && g.register_kv_row_feed(V_STATE, OUT_V)));
+                if !fed {
+                    self.resident_ok = false;
+                    self.conv_resident = None;
+                    self.kv = KvState::Host { k, v };
+                    return Ok((false, false));
+                }
+                self.registered.insert(shape);
+                self.kv = KvState::Resident(shape);
+                true
+            }
         };
-        let g = &mut self.graphs.get_mut(&shape).unwrap().0;
-        let bound = g.bind_gpu_handle(K_STATE, &k) && g.bind_gpu_handle(V_STATE, &v);
-        let fed = bound
-            && (self.registered.contains(&shape)
-                || (g.register_kv_row_feed(K_STATE, OUT_K)
-                    && g.register_kv_row_feed(V_STATE, OUT_V)));
-        if !fed {
-            // This backend keeps no handles: the host holds the state from now on.
-            self.resident_ok = false;
-            self.kv = KvState::Host { k, v };
-            return Ok(false);
-        }
-        self.registered.insert(shape);
-        self.kv = KvState::Resident(shape);
-        Ok(true)
+        let conv_ok = match self.conv_resident {
+            Some(s) if s == shape => true,
+            Some(s) => {
+                let mut dst_entry = self.graphs.remove(&shape).unwrap();
+                let d2d_ok = {
+                    let src_g = &self.graphs[&s].0;
+                    let dst_g = &mut dst_entry.0;
+                    let reg_ok = if self.conv_registered.contains(&shape) {
+                        true
+                    } else {
+                        dst_g.set_gpu_handle_feed(CONV_STATE, OUT_CONV)
+                    };
+                    reg_ok && dst_g.copy_gpu_handles_from(src_g, &[CONV_STATE])
+                };
+                self.graphs.insert(shape, dst_entry);
+                if d2d_ok {
+                    self.conv_registered.insert(shape);
+                    self.conv_resident = Some(shape);
+                    true
+                } else {
+                    if let Some(c) = self.graphs[&s].0.read_gpu_handle(CONV_STATE) {
+                        self.conv_buf = c;
+                    }
+                    let g = &mut self.graphs.get_mut(&shape).unwrap().0;
+                    let ok = g.bind_gpu_handle(CONV_STATE, &self.conv_buf)
+                        && (self.conv_registered.contains(&shape)
+                            || g.set_gpu_handle_feed(CONV_STATE, OUT_CONV));
+                    if ok {
+                        self.conv_registered.insert(shape);
+                        self.conv_resident = Some(shape);
+                    }
+                    ok
+                }
+            }
+            None => {
+                let g = &mut self.graphs.get_mut(&shape).unwrap().0;
+                let ok = g.bind_gpu_handle(CONV_STATE, &self.conv_buf)
+                    && (self.conv_registered.contains(&shape)
+                        || g.set_gpu_handle_feed(CONV_STATE, OUT_CONV));
+                if ok {
+                    self.conv_registered.insert(shape);
+                    self.conv_resident = Some(shape);
+                }
+                ok
+            }
+        };
+        Ok((kv_ok, conv_ok))
     }
 
     /// Run `ids` (≤ `shape.t`, padded) at the current position; stores the
-    /// state of the real tokens and returns the packed output.
+    /// state of the real tokens and returns logits or on-device argmax.
     fn run_chunk(
         &mut self,
         ids: &[u32],
         images: &mut ImageRows<'_>,
         shape: ChunkShape,
-    ) -> Result<Vec<f32>> {
+        want_argmax: bool,
+    ) -> Result<ChunkOut> {
         let (t, n) = (shape.t, ids.len());
         if n == 0 || n > t {
             bail!("inkling2: {n} tokens for a chunk of {t}");
@@ -485,7 +548,7 @@ impl Inkling2Model {
         let window = cfg.window;
 
         let t_res0 = profile_host.then(std::time::Instant::now);
-        let resident = self.make_resident(shape)?;
+        let (resident, conv_resident) = self.make_resident(shape)?;
         let t_tbl0 = profile_host.then(std::time::Instant::now);
         let uses_kv_len = self.graphs[&shape].1.uses_kv_len;
         let active_kinds: Vec<Kind> = [Kind::Swa, Kind::Full]
@@ -500,6 +563,9 @@ impl Inkling2Model {
                 let ext = self.extent[&kind];
                 let cols = cap + t;
                 let need = t * cols;
+                if self.pos == 0 && self.zero_pos_table_key.get(&kind) == Some(&(t, cap)) {
+                    continue;
+                }
                 let [mask, rel, keep] = self.table_bufs.get_mut(&kind).unwrap();
                 mask.resize(need, MASKED);
                 mask[..need].fill(MASKED);
@@ -535,6 +601,11 @@ impl Inkling2Model {
                         keep[o] = if dist < ext { 1.0 } else { 0.0 };
                     }
                 }
+                if self.pos == 0 {
+                    self.zero_pos_table_key.insert(kind, (t, cap));
+                } else {
+                    self.zero_pos_table_key.remove(&kind);
+                }
             }
         }
 
@@ -559,8 +630,8 @@ impl Inkling2Model {
                 }
             }
         }
-        for (s, name) in self.slots.iter().zip(&self.conv_names) {
-            inputs.push((name.as_str(), &s.conv));
+        if !conv_resident {
+            inputs.push((CONV_STATE, &self.conv_buf));
         }
         if let KvState::Host { k, v } = &self.kv {
             inputs.push((K_STATE, k));
@@ -568,20 +639,47 @@ impl Inkling2Model {
         }
         let t_run0 = profile_host.then(std::time::Instant::now);
         let (graph, layout) = self.graphs.get_mut(&shape).unwrap();
-        let (out, new_rows) = if resident {
-            let out = graph
-                .run_read_outputs(&inputs, Some(&[OUT_PACKED]))
-                .remove(0);
-            (out, None)
+        let use_argmax = resident && conv_resident && want_argmax && layout.has_argmax;
+        let (primary, new_conv, new_rows) = if resident {
+            if use_argmax {
+                let am = graph
+                    .run_read_outputs(&inputs, Some(&[OUT_ARGMAX]))
+                    .remove(0);
+                (ChunkOut::Argmax(am[0] as u32), None, None)
+            } else if conv_resident {
+                let out = graph
+                    .run_read_outputs(&inputs, Some(&[OUT_LOGITS]))
+                    .remove(0);
+                (ChunkOut::Logits(out), None, None)
+            } else {
+                let mut outs = graph.run_read_outputs(&inputs, Some(&[OUT_LOGITS, OUT_CONV]));
+                let c = std::mem::take(&mut outs[1]);
+                (
+                    ChunkOut::Logits(std::mem::take(&mut outs[0])),
+                    Some(c),
+                    None,
+                )
+            }
         } else {
             let mut outs = graph.run(&inputs);
             let v = std::mem::take(&mut outs[OUT_V]);
             let k = std::mem::take(&mut outs[OUT_K]);
-            (std::mem::take(&mut outs[OUT_PACKED]), Some((k, v)))
+            let c = if conv_resident {
+                None
+            } else {
+                Some(std::mem::take(&mut outs[OUT_CONV]))
+            };
+            (
+                ChunkOut::Logits(std::mem::take(&mut outs[OUT_LOGITS])),
+                c,
+                Some((k, v)),
+            )
         };
-        if out.len() != layout.total {
+        if let ChunkOut::Logits(ref out) = primary
+            && out.len() != layout.total
+        {
             bail!(
-                "inkling2: graph returned {} values, expected {}",
+                "inkling2: graph returned {} logits values, expected {}",
                 out.len(),
                 layout.total
             );
@@ -652,10 +750,8 @@ impl Inkling2Model {
             }
         }
         let t_tail0 = profile_host.then(std::time::Instant::now);
-        for so in &layout.slots {
-            let slot = &mut self.slots[so.slot];
-            let len = slot.conv.len();
-            slot.conv.copy_from_slice(&out[so.conv..so.conv + len]);
+        if let Some(c) = new_conv {
+            self.conv_buf.copy_from_slice(&c);
         }
         for kind in [Kind::Swa, Kind::Full] {
             let rows = self.rows.get_mut(&kind).unwrap();
@@ -694,12 +790,42 @@ impl Inkling2Model {
             );
         }
         self.pos += n;
-        Ok(out[..layout.logit_rows * layout.vocab].to_vec())
+        Ok(primary)
     }
 
     /// Feed `ids` after the current state; logits after the last one.
     pub fn feed(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
         self.feed_with_images(ids, &[])
+    }
+
+    /// Feed `ids` after the current state and return the greedy next token id.
+    /// When the backend keeps `K_STATE`/`V_STATE`/`CONV_STATE` resident and
+    /// `ink2.argmax` is active, decode steps read back only 4 bytes from device.
+    pub fn feed_argmax(&mut self, ids: &[u32]) -> Result<u32> {
+        let mut images = ImageRows::new(&[], self.cfg.hidden)?;
+        let mut last = ChunkOut::Argmax(0);
+        let chunk = self.opts.prefill_chunk.max(1);
+        let mut rest = ids;
+        while !rest.is_empty() {
+            let take = if rest.len() == 1 {
+                1
+            } else {
+                rest.len().min(chunk)
+            };
+            let t = if take == 1 { 1 } else { chunk };
+            let shape = self.shape(t, false);
+            last = self.run_chunk(&rest[..take], &mut images, shape, rest.len() == take)?;
+            rest = &rest[take..];
+        }
+        images.finish()?;
+        Ok(match last {
+            ChunkOut::Argmax(id) => id,
+            ChunkOut::Logits(v) => v
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(i, _)| i as u32),
+        })
     }
 
     /// [`feed`](Self::feed) with image features: each image token of `ids`
@@ -718,7 +844,10 @@ impl Inkling2Model {
             };
             let t = if take == 1 { 1 } else { chunk };
             let shape = self.shape(t, false);
-            last = self.run_chunk(&rest[..take], &mut images, shape)?;
+            last = match self.run_chunk(&rest[..take], &mut images, shape, false)? {
+                ChunkOut::Logits(v) => v,
+                ChunkOut::Argmax(_) => unreachable!("want_argmax=false cannot return Argmax"),
+            };
             rest = &rest[take..];
         }
         images.finish()?;
@@ -740,7 +869,10 @@ impl Inkling2Model {
         self.reset();
         let mut images = ImageRows::new(image_rows, self.cfg.hidden)?;
         let shape = self.shape(ids.len(), true);
-        let out = self.run_chunk(ids, &mut images, shape)?;
+        let out = match self.run_chunk(ids, &mut images, shape, false)? {
+            ChunkOut::Logits(v) => v,
+            ChunkOut::Argmax(_) => unreachable!("want_argmax=false cannot return Argmax"),
+        };
         images.finish()?;
         let v = self.cfg.unpadded_vocab;
         Ok(out.chunks(v).map(<[f32]>::to_vec).collect())
