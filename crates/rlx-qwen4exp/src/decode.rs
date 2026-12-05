@@ -79,9 +79,9 @@ use crate::common::ChunkInputs;
 use crate::config::{LayerKind, PleHash, Qwen4ExpConfig};
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
 use crate::gdn::{GdnDims, GdnState, emit_gdn_with_state};
-use crate::hc::{HcDims, emit_hc_combine, emit_hc_mix, emit_hc_split};
+use crate::hc::{HcDims, emit_hc_combine_with, emit_hc_mix_with, emit_hc_split};
 use crate::indexer::QsaDims;
-use crate::moe::{MoeDims, emit_moe};
+use crate::moe::{MoeDims, emit_moe_with};
 use crate::ple::{PleDims, emit_ple_with_state, ple_embed_input};
 
 /// Where the GatedDeltaNet scan state lives between decode steps.
@@ -321,6 +321,23 @@ pub fn build_qwen4exp_step_flow_opts(
     scan_mode: ScanState,
     opts: DecodeStepOpts,
 ) -> Result<(BuiltModel, DecodeLayout)> {
+    build_qwen4exp_step_flow_with_fused(cfg, weights, cap, chunk, output, scan_mode, opts, false)
+}
+
+/// [`build_qwen4exp_step_flow_opts`] with explicit control over Phase-1 native
+/// CUDA fused ops (`hc.rs` + `moe.rs`). Keep `false` on non-CUDA devices and
+/// when `RLX_QWEN4_FUSED_OPS=0`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_qwen4exp_step_flow_with_fused(
+    cfg: &Qwen4ExpConfig,
+    weights: &mut dyn WeightSource,
+    cap: usize,
+    chunk: usize,
+    output: OutputKind,
+    scan_mode: ScanState,
+    opts: DecodeStepOpts,
+    fused_gpu_ops: bool,
+) -> Result<(BuiltModel, DecodeLayout)> {
     let host_embed = opts.host_embed;
     let resident_kv = opts.resident_kv && chunk == 1;
     let last_row_logits = opts.last_row_logits && chunk > 1 && matches!(output, OutputKind::Logits);
@@ -483,7 +500,14 @@ pub fn build_qwen4exp_step_flow_opts(
             }
 
             // ── token mixer ──
-            let gates = emit_hc_mix(emit, &format!("{prefix}.hc_attn"), x, hc, true)?;
+            let gates = emit_hc_mix_with(
+                emit,
+                &format!("{prefix}.hc_attn"),
+                x,
+                hc,
+                true,
+                fused_gpu_ops,
+            )?;
             let branch = match kind {
                 LayerKind::Linear => {
                     let state = GdnState {
@@ -547,12 +571,19 @@ pub fn build_qwen4exp_step_flow_opts(
                     out
                 }
             };
-            let x_mid = emit_hc_combine(emit, branch, x, gates, hc);
+            let x_mid = emit_hc_combine_with(emit, branch, x, gates, hc, fused_gpu_ops);
 
             // ── MoE ──
-            let gates = emit_hc_mix(emit, &format!("{prefix}.hc_ffn"), x_mid, hc, true)?;
-            let branch = emit_moe(emit, &prefix, gates.mixed, moe)?;
-            x = emit_hc_combine(emit, branch, x_mid, gates, hc);
+            let gates = emit_hc_mix_with(
+                emit,
+                &format!("{prefix}.hc_ffn"),
+                x_mid,
+                hc,
+                true,
+                fused_gpu_ops,
+            )?;
+            let branch = emit_moe_with(emit, &prefix, gates.mixed, moe, fused_gpu_ops)?;
+            x = emit_hc_combine_with(emit, branch, x_mid, gates, hc, fused_gpu_ops);
         }
 
         // The final mixer collapses the streams AND is the output norm.
@@ -562,12 +593,12 @@ pub fn build_qwen4exp_step_flow_opts(
                 gb.reshape_(x, vec![1, (chunk * hc_dim) as i64])
             }
             OutputKind::Hidden => {
-                let gates = emit_hc_mix(emit, "output_hc", x, hc, false)?;
+                let gates = emit_hc_mix_with(emit, "output_hc", x, hc, false, fused_gpu_ops)?;
                 let mut gb = HirMut::new(emit.hir());
                 gb.reshape_(gates.mixed, vec![1, (chunk * hidden) as i64])
             }
             OutputKind::Logits => {
-                let gates = emit_hc_mix(emit, "output_hc", x, hc, false)?;
+                let gates = emit_hc_mix_with(emit, "output_hc", x, hc, false, fused_gpu_ops)?;
                 let x2d = {
                     let mut gb = HirMut::new(emit.hir());
                     gb.reshape_(gates.mixed, vec![chunk as i64, hidden as i64])

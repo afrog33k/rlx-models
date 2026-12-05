@@ -20,7 +20,231 @@ use rlx_flow::{Emit, GgufPackedBank, GgufPackedLinear};
 use rlx_ir::hir::HirMut;
 use rlx_ir::op::{Activation, Op};
 use rlx_ir::quant::QuantScheme;
-use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
+use rlx_ir::{DType, HirGraphExt, HirNodeId, Node, NodeId, OpExtension, Shape, VjpContext, register_op};
+use std::sync::{Arc, OnceLock};
+
+pub const OP_HC_GROUPED_RMS_NORM: &str = "rlx.qwen4_hc_grouped_rms_norm";
+pub const OP_HC_LO_SILU: &str = "rlx.qwen4_hc_lo_silu";
+pub const OP_HC_MIX_COLLAPSE: &str = "rlx.qwen4_hc_mix_collapse";
+pub const OP_HC_COMBINE: &str = "rlx.qwen4_hc_combine";
+pub const OP_SWIGLU2: &str = "rlx.qwen4_swiglu2";
+pub const OP_MOE_COMBINE: &str = "rlx.qwen4_moe_combine";
+
+/// Parse `RLX_QWEN4_FUSED_OPS` raw value: enabled unless `"0"`, `"false"`, or `"off"`.
+pub fn parse_fused_ops_env(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+/// True unless `RLX_QWEN4_FUSED_OPS` is explicitly disabled (`0`, `false`, `off`).
+pub fn qwen4_fused_ops_env_enabled() -> bool {
+    parse_fused_ops_env(std::env::var("RLX_QWEN4_FUSED_OPS").ok().as_deref())
+}
+
+/// True when `device` supports the Phase-1 native CUDA fused ops and
+/// `RLX_QWEN4_FUSED_OPS` is not disabled.
+pub fn qwen4_fused_ops_for(device: rlx_runtime::Device) -> bool {
+    matches!(device, rlx_runtime::Device::Cuda) && qwen4_fused_ops_env_enabled()
+}
+
+#[derive(Clone, Copy)]
+enum Qwen4CustomOpKind {
+    HcGroupedRmsNorm,
+    HcLoSilu,
+    HcMixCollapse,
+    HcCombine,
+    SwiGlu2,
+    MoeCombine,
+}
+
+struct Qwen4CustomOpIr {
+    name: &'static str,
+    n_inputs: usize,
+    kind: Qwen4CustomOpKind,
+}
+
+fn read_u32_le(attrs: &[u8], off: usize) -> Option<u32> {
+    attrs
+        .get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_le_bytes)
+}
+
+impl OpExtension for Qwen4CustomOpIr {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn num_inputs(&self) -> usize {
+        self.n_inputs
+    }
+
+    fn infer_shape(&self, inputs: &[&Shape], attrs: &[u8]) -> Shape {
+        match self.kind {
+            Qwen4CustomOpKind::HcGroupedRmsNorm
+            | Qwen4CustomOpKind::HcLoSilu
+            | Qwen4CustomOpKind::HcCombine
+            | Qwen4CustomOpKind::SwiGlu2 => inputs[0].clone(),
+            Qwen4CustomOpKind::HcMixCollapse => {
+                let s = read_u32_le(attrs, 0).unwrap_or(1) as usize;
+                let d = read_u32_le(attrs, 8).unwrap_or(1) as usize;
+                Shape::new(&[1, s, d], DType::F32)
+            }
+            Qwen4CustomOpKind::MoeCombine => {
+                let s = read_u32_le(attrs, 0).unwrap_or(1) as usize;
+                let d = read_u32_le(attrs, 8).unwrap_or(1) as usize;
+                Shape::new(&[s, d], DType::F32)
+            }
+        }
+    }
+
+    fn verify(&self, node: &Node, inputs: &[&Shape]) -> Vec<String> {
+        let mut errs = Vec::new();
+        for (idx, s) in inputs.iter().enumerate() {
+            if s.dtype() != DType::F32 {
+                errs.push(format!("input[{idx}] must be F32, got {}", s.dtype()));
+            }
+        }
+        let Op::Custom { attrs, .. } = &node.op else {
+            return errs;
+        };
+        match self.kind {
+            Qwen4CustomOpKind::HcGroupedRmsNorm => {
+                if attrs.len() != 12 {
+                    errs.push(format!("expected 12 attr bytes, got {}", attrs.len()));
+                    return errs;
+                }
+                let hc = read_u32_le(attrs, 0).unwrap_or(0) as usize;
+                let d = read_u32_le(attrs, 4).unwrap_or(0) as usize;
+                if hc == 0 || d == 0 {
+                    errs.push("hc and d must be > 0".into());
+                } else {
+                    if let Some(n_x) = inputs[0].num_elements()
+                        && n_x % (hc * d) != 0
+                    {
+                        errs.push(format!("x elements {n_x} not divisible by hc*d={}", hc * d));
+                    }
+                    if let Some(n_g) = inputs[1].num_elements()
+                        && n_g != hc * d
+                    {
+                        errs.push(format!("gamma elements {n_g} != hc*d={}", hc * d));
+                    }
+                }
+            }
+            Qwen4CustomOpKind::HcLoSilu => {
+                if attrs.len() != 4 {
+                    errs.push(format!("expected 4 attr bytes, got {}", attrs.len()));
+                }
+            }
+            Qwen4CustomOpKind::HcMixCollapse => {
+                if attrs.len() != 12 {
+                    errs.push(format!("expected 12 attr bytes, got {}", attrs.len()));
+                    return errs;
+                }
+                let s = read_u32_le(attrs, 0).unwrap_or(0) as usize;
+                let hc = read_u32_le(attrs, 4).unwrap_or(0) as usize;
+                let d = read_u32_le(attrs, 8).unwrap_or(0) as usize;
+                let expected = s * hc * d;
+                for (i, label) in [(0, "xn"), (1, "gate")] {
+                    if let Some(n) = inputs[i].num_elements()
+                        && n != expected
+                    {
+                        errs.push(format!("{label} elements {n} != s*hc*d={expected}"));
+                    }
+                }
+            }
+            Qwen4CustomOpKind::HcCombine => {
+                if attrs.len() != 16 {
+                    errs.push(format!("expected 16 attr bytes, got {}", attrs.len()));
+                    return errs;
+                }
+                let s = read_u32_le(attrs, 0).unwrap_or(0) as usize;
+                let hc = read_u32_le(attrs, 4).unwrap_or(0) as usize;
+                let d = read_u32_le(attrs, 8).unwrap_or(0) as usize;
+                if let Some(n) = inputs[0].num_elements()
+                    && n != s * hc * d
+                {
+                    errs.push(format!("residual elements {n} != {}", s * hc * d));
+                }
+                if let Some(n) = inputs[1].num_elements()
+                    && n != s * d
+                {
+                    errs.push(format!("y elements {n} != {}", s * d));
+                }
+                if let Some(n) = inputs[2].num_elements()
+                    && n != s * hc
+                {
+                    errs.push(format!("inject elements {n} != {}", s * hc));
+                }
+            }
+            Qwen4CustomOpKind::SwiGlu2 => {
+                if inputs[0] != inputs[1] {
+                    errs.push(format!(
+                        "gate shape {} != up shape {}",
+                        inputs[0], inputs[1]
+                    ));
+                }
+            }
+            Qwen4CustomOpKind::MoeCombine => {
+                if attrs.len() != 12 {
+                    errs.push(format!("expected 12 attr bytes, got {}", attrs.len()));
+                    return errs;
+                }
+                let s = read_u32_le(attrs, 0).unwrap_or(0) as usize;
+                let top_k = read_u32_le(attrs, 4).unwrap_or(0) as usize;
+                let d = read_u32_le(attrs, 8).unwrap_or(0) as usize;
+                if let Some(n) = inputs[0].num_elements()
+                    && n != s * top_k * d
+                {
+                    errs.push(format!("down_3d elements {n} != {}", s * top_k * d));
+                }
+                if let Some(n) = inputs[1].num_elements()
+                    && n != s * top_k
+                {
+                    errs.push(format!("top_probs elements {n} != {}", s * top_k));
+                }
+                if let Some(n) = inputs[2].num_elements()
+                    && n != s * d
+                {
+                    errs.push(format!("shared elements {n} != {}", s * d));
+                }
+                if let Some(n) = inputs[3].num_elements()
+                    && n != s
+                {
+                    errs.push(format!("sgate elements {n} != {s}"));
+                }
+            }
+        }
+        errs
+    }
+
+    fn vjp(&self, _node: &Node, _ctx: &mut VjpContext) -> Vec<(usize, NodeId)> {
+        vec![]
+    }
+}
+
+/// Register the Phase-1 Qwen4 custom ops in `rlx-ir` once per process.
+pub fn ensure_qwen4_fused_ops_registered() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        for (name, n_inputs, kind) in [
+            (OP_HC_GROUPED_RMS_NORM, 2, Qwen4CustomOpKind::HcGroupedRmsNorm),
+            (OP_HC_LO_SILU, 1, Qwen4CustomOpKind::HcLoSilu),
+            (OP_HC_MIX_COLLAPSE, 2, Qwen4CustomOpKind::HcMixCollapse),
+            (OP_HC_COMBINE, 3, Qwen4CustomOpKind::HcCombine),
+            (OP_SWIGLU2, 2, Qwen4CustomOpKind::SwiGlu2),
+            (OP_MOE_COMBINE, 4, Qwen4CustomOpKind::MoeCombine),
+        ] {
+            register_op(Arc::new(Qwen4CustomOpIr {
+                name,
+                n_inputs,
+                kind,
+            }));
+        }
+    });
+}
 
 /// `x @ Wᵀ` for a GGUF-stored weight, packed when the source offers it.
 ///
@@ -181,7 +405,41 @@ pub fn grouped_rms_norm(
     eps: f32,
     offset: bool,
 ) -> Result<HirNodeId> {
+    grouped_rms_norm_with(emit, key, x, groups, width, eps, offset, false)
+}
+
+/// Like [`grouped_rms_norm`], optionally emitting `rlx.qwen4_hc_grouped_rms_norm`
+/// when `fused_gpu_ops` is enabled (CUDA Phase-1 fused kernel).
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_rms_norm_with(
+    emit: &mut Emit<'_>,
+    key: &str,
+    x: HirNodeId,
+    groups: usize,
+    width: usize,
+    eps: f32,
+    offset: bool,
+    fused_gpu_ops: bool,
+) -> Result<HirNodeId> {
     let gamma = rms_gamma(emit, &format!("{key}.weight"), groups * width, offset)?;
+    if fused_gpu_ops {
+        ensure_qwen4_fused_ops_registered();
+        let mut attrs = Vec::with_capacity(12);
+        attrs.extend_from_slice(&(groups as u32).to_le_bytes());
+        attrs.extend_from_slice(&(width as u32).to_le_bytes());
+        attrs.extend_from_slice(&eps.to_le_bytes());
+        let mut gb = HirMut::new(emit.hir());
+        let out_shape = gb.shape(x).clone();
+        return Ok(gb.add_node(
+            Op::Custom {
+                name: OP_HC_GROUPED_RMS_NORM.to_string(),
+                num_inputs: 2,
+                attrs,
+            },
+            vec![x, gamma],
+            out_shape,
+        ));
+    }
     let leading: Vec<i64> = {
         let gb = HirMut::new(emit.hir());
         let dims = gb.shape(x).dims();
