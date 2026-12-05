@@ -82,6 +82,10 @@ use crate::decode::{
 };
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
 use crate::merged::SplitMergedSource;
+use crate::mtp::{
+    HC_RESIDUAL_INPUT, build_qwen4exp_head_flow_with, build_qwen4exp_mtp_logits_flow_with,
+    build_qwen4exp_mtp_step_flow_with, verify_greedy_draft,
+};
 use crate::ple::{
     GgufPleRows, PLE_TABLE_TENSOR, PleRowSource, PleTelemetry, RamPleRows, ngram_embeddings,
     ple_embed_input,
@@ -108,6 +112,19 @@ pub fn scan_state_for(device: Device) -> ScanState {
 pub struct RunnerSnapshot {
     session: crate::decode::DecodeSnapshot,
     consumed: usize,
+    last_hc: Option<Vec<f32>>,
+}
+
+/// Outcome of one speculative MTP round (`draft K -> verify K+1 -> reconcile`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtpStepOutcome {
+    /// Draft tokens accepted by the trunk in this round (`0..=drafted`), in
+    /// emission order.
+    pub accepted_tokens: Vec<u32>,
+    /// Exact greedy trunk token immediately following `[y0, accepted_tokens...]`.
+    pub bonus: u32,
+    /// Number of draft tokens proposed in this round.
+    pub drafted: usize,
 }
 
 /// How to build the runner.
@@ -143,6 +160,12 @@ pub struct RunnerOptions {
     /// Keep `token_embd.weight` in host RAM and pass `inputs_embeds` into the
     /// step graph, saving ~1.9–2.5 GiB of device VRAM.
     pub host_embed: bool,
+    /// Optional path to an MTP (`blk.{num_hidden_layers}.*`) GGUF checkpoint
+    /// for speculative decoding.
+    pub mtp: Option<std::path::PathBuf>,
+    /// Draft horizon `K` per speculative round when [`Self::mtp`] is set
+    /// (default `1`).
+    pub mtp_k: usize,
 }
 
 impl RunnerOptions {
@@ -158,6 +181,8 @@ impl RunnerOptions {
             ple_table: None,
             ple_ram_resident: false,
             host_embed: false,
+            mtp: None,
+            mtp_k: 1,
         }
     }
 
@@ -178,6 +203,18 @@ impl RunnerOptions {
     /// graph instead of keeping the embedding table in device memory.
     pub fn host_embed(mut self, yes: bool) -> Self {
         self.host_embed = yes;
+        self
+    }
+
+    /// Enable speculative MTP drafting from the checkpoint at `path`.
+    pub fn mtp(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.mtp = Some(path.into());
+        self
+    }
+
+    /// Draft horizon `K` per speculative MTP round (`>= 1`, default `1`).
+    pub fn mtp_k(mut self, k: usize) -> Self {
+        self.mtp_k = k.max(1);
         self
     }
 
@@ -214,6 +251,23 @@ struct Graph {
     chunk: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepGraph {
+    Decode,
+    Prefill,
+    Verify,
+}
+
+struct MtpRunner {
+    k: usize,
+    mtp: CompiledGraph,
+    mtp_has_next_h: bool,
+    verify: Graph,
+    verify_layout: crate::decode::DecodeLayout,
+    head_1: CompiledGraph,
+    head_verify: CompiledGraph,
+}
+
 /// A compiled Qwen4 (`qwen4exp`) model ready to be driven token by token.
 pub struct Qwen4ExpRunner {
     cfg: Qwen4ExpConfig,
@@ -234,17 +288,109 @@ pub struct Qwen4ExpRunner {
     scan: ScanState,
     /// Kept so [`Qwen4ExpRunner::reset`] can rebuild the session without
     /// rebuilding the graph, and so the session can be re-pointed between the
-    /// chunked prefill graph and the one-token decode graph.
+    /// chunked prefill graph, verify graph, and one-token decode graph.
     layout: crate::decode::DecodeLayout,
     prefill_layout: Option<crate::decode::DecodeLayout>,
     kv_handles_dirty: bool,
     scope: String,
+    mtp: Option<MtpRunner>,
+    /// Last trunk `hc_residual` (`[hc_dim]`), tracked when `mtp` is active.
+    last_hc: Option<Vec<f32>>,
 }
 
 fn next_param_scope(path: &Path) -> String {
     static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT_SCOPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("qwen4exp:{}:{id}", path.display())
+}
+
+fn with_weight_source<T>(
+    cfg: &Qwen4ExpConfig,
+    loader: &mut dyn rlx_core::weight_loader::WeightLoader,
+    packed: bool,
+    f: impl FnOnce(&mut dyn WeightSource) -> Result<T>,
+) -> Result<T> {
+    if packed {
+        let mut inner = rlx_core::flow_bridge::PackedWeightLoaderSource(loader);
+        let mut src = SplitMergedSource::new(cfg, &mut inner);
+        f(&mut src)
+    } else {
+        let mut map = rlx_core::weight_map::WeightMap::from_weight_loader_dequant_all(loader)?;
+        let mut inner = rlx_core::flow_util::WeightMapSource(&mut map);
+        let mut src = SplitMergedSource::new(cfg, &mut inner);
+        f(&mut src)
+    }
+}
+
+/// [`WeightSource`] that reads MTP-block tensors from `primary` and falls
+/// back to `fallback` for trunk-shared weights (`output.weight`, `token_embd.weight`).
+struct FallbackWeightSource<'a> {
+    primary: &'a mut dyn WeightSource,
+    fallback: &'a mut dyn WeightSource,
+}
+
+impl WeightSource for FallbackWeightSource<'_> {
+    fn take(&mut self, key: &str, transpose: bool) -> Result<(Vec<f32>, Vec<usize>)> {
+        match self.primary.take(key, transpose) {
+            Ok(v) => Ok(v),
+            Err(primary_err) => self.fallback.take(key, transpose).map_err(|fallback_err| {
+                anyhow::anyhow!("{primary_err}; fallback source also missed `{key}`: {fallback_err}")
+            }),
+        }
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.primary.has(key) || self.fallback.has(key)
+    }
+
+    fn take_packed(&mut self, key: &str) -> Result<Option<rlx_flow::GgufPackedLinear>> {
+        match self.primary.take_packed(key) {
+            Ok(Some(v)) => Ok(Some(v)),
+            Ok(None) if self.primary.stored_dtype(key).is_some() => Ok(None),
+            Ok(None) | Err(_) => self.fallback.take_packed(key),
+        }
+    }
+
+    fn has_packed(&self, key: &str) -> bool {
+        self.primary.has_packed(key) || self.fallback.has_packed(key)
+    }
+
+    fn take_packed_bank(&mut self, key: &str) -> Result<Option<rlx_flow::GgufPackedBank>> {
+        match self.primary.take_packed_bank(key) {
+            Ok(Some(v)) => Ok(Some(v)),
+            Ok(None) if self.primary.stored_dtype(key).is_some() => Ok(None),
+            Ok(None) | Err(_) => self.fallback.take_packed_bank(key),
+        }
+    }
+
+    fn keys(&self) -> Vec<String> {
+        let mut all: std::collections::BTreeSet<String> = self.primary.keys().into_iter().collect();
+        all.extend(self.fallback.keys());
+        all.into_iter().collect()
+    }
+
+    fn stored_dtype(&self, key: &str) -> Option<rlx_ir::DType> {
+        self.primary
+            .stored_dtype(key)
+            .or_else(|| self.fallback.stored_dtype(key))
+    }
+}
+
+fn host_embeds_for(
+    embed_host: Option<&[f32]>,
+    vocab_size: usize,
+    hidden_size: usize,
+    toks: &[u32],
+) -> Option<Vec<f32>> {
+    embed_host.map(|table| {
+        let mut out = Vec::with_capacity(toks.len() * hidden_size);
+        for &tok in toks {
+            let row = (tok as usize).min(vocab_size.saturating_sub(1));
+            let off = row * hidden_size;
+            out.extend_from_slice(&table[off..off + hidden_size]);
+        }
+        out
+    })
 }
 
 impl Qwen4ExpRunner {
@@ -266,6 +412,18 @@ impl Qwen4ExpRunner {
         let path = path.as_ref();
         let cap = Self::resolve_cap(&cfg, &opts)?;
         let scan = opts.scan.unwrap_or(ScanState::Portable);
+        if opts.mtp.is_some() && scan == ScanState::InPlace {
+            bail!(
+                "qwen4exp: speculative MTP requires ScanState::Portable \
+                 (cannot snapshot/rollback ScanState::InPlace)"
+            );
+        }
+
+        let trunk_output = if opts.mtp.is_some() {
+            OutputKind::HcResidual
+        } else {
+            OutputKind::Logits
+        };
 
         let resident_kv = scan == ScanState::InPlace
             && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
@@ -277,7 +435,7 @@ impl Qwen4ExpRunner {
         let pre_opts = DecodeStepOpts {
             host_embed: opts.host_embed,
             resident_kv: false,
-            last_row_logits: true,
+            last_row_logits: opts.mtp.is_none(),
         };
 
         let mut me = {
@@ -304,6 +462,7 @@ impl Qwen4ExpRunner {
                 opts.packed,
                 cap,
                 1,
+                trunk_output,
                 scan,
                 dec_opts,
             )?;
@@ -325,13 +484,136 @@ impl Qwen4ExpRunner {
                 opts.packed,
                 cap,
                 chunk,
+                trunk_output,
                 scan,
                 pre_opts,
             )?;
-            let compiled =
-                rlx_runtime::with_param_sharing_scope(&me.scope, || compile_built(model, opts.device))?;
+            let compiled = rlx_runtime::with_param_sharing_scope(&me.scope, || {
+                compile_built(model, opts.device)
+            })?;
             me.prefill = Some(Graph { compiled, chunk });
             me.prefill_layout = Some(layout);
+        }
+
+        if let Some(mtp_path) = opts.mtp.as_deref() {
+            let mtp_k = opts.mtp_k.max(1);
+            let verify_chunk = mtp_k + 1;
+            let mtp_cfg = Qwen4ExpConfig::from_gguf_path(mtp_path)
+                .with_context(|| format!("qwen4exp: reading MTP metadata from {mtp_path:?}"))?;
+            if mtp_cfg.num_nextn_predict_layers == 0 {
+                bail!(
+                    "qwen4exp: MTP checkpoint {mtp_path:?} declares nextn_predict_layers = 0"
+                );
+            }
+            if mtp_cfg.num_hidden_layers != me.cfg.num_hidden_layers
+                || mtp_cfg.hidden_size != me.cfg.hidden_size
+                || mtp_cfg.vocab_size != me.cfg.vocab_size
+                || mtp_cfg.hc_count != me.cfg.hc_count
+            {
+                bail!(
+                    "qwen4exp: MTP checkpoint {mtp_path:?} dimensions \
+                     (layers={}, hidden={}, vocab={}, hc={}) do not match trunk \
+                     (layers={}, hidden={}, vocab={}, hc={})",
+                    mtp_cfg.num_hidden_layers,
+                    mtp_cfg.hidden_size,
+                    mtp_cfg.vocab_size,
+                    mtp_cfg.hc_count,
+                    me.cfg.num_hidden_layers,
+                    me.cfg.hidden_size,
+                    me.cfg.vocab_size,
+                    me.cfg.hc_count
+                );
+            }
+
+            let verify_opts = DecodeStepOpts {
+                host_embed: opts.host_embed,
+                resident_kv: false,
+                last_row_logits: false,
+            };
+            let mut verify_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
+                .with_context(|| format!("qwen4exp: re-opening {path:?} for MTP verify"))?;
+            let (verify_model, verify_layout) = Self::build(
+                &me.cfg,
+                verify_loader.as_mut(),
+                opts.packed,
+                cap,
+                verify_chunk,
+                OutputKind::HcResidual,
+                ScanState::Portable,
+                verify_opts,
+            )?;
+            let verify_compiled = rlx_runtime::with_param_sharing_scope(&me.scope, || {
+                compile_built(verify_model, opts.device)
+            })?;
+
+            let mut head1_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
+                .with_context(|| format!("qwen4exp: re-opening {path:?} for head(1)"))?;
+            let head1_model =
+                with_weight_source(&me.cfg, head1_loader.as_mut(), opts.packed, |src| {
+                    build_qwen4exp_head_flow_with(&me.cfg, src, 1)
+                })?;
+            let head_1 = rlx_runtime::with_param_sharing_scope(&me.scope, || {
+                compile_built(head1_model, opts.device)
+            })?;
+
+            let mut headv_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
+                .with_context(|| {
+                    format!("qwen4exp: re-opening {path:?} for head({verify_chunk})")
+                })?;
+            let headv_model =
+                with_weight_source(&me.cfg, headv_loader.as_mut(), opts.packed, |src| {
+                    build_qwen4exp_head_flow_with(&me.cfg, src, verify_chunk)
+                })?;
+            let head_verify = rlx_runtime::with_param_sharing_scope(&me.scope, || {
+                compile_built(headv_model, opts.device)
+            })?;
+
+            let mut mtp_loader = rlx_core::weight_loader::GgufLoader::from_file(path_str(mtp_path)?)
+                .with_context(|| format!("qwen4exp: opening MTP weights {mtp_path:?}"))?;
+            mtp_loader.include_mtp(true);
+            let mut mtp_trunk_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
+                .with_context(|| format!("qwen4exp: re-opening {path:?} for MTP shared weights"))?;
+            let mtp_has_next_h = mtp_k > 1;
+            let mtp_model =
+                with_weight_source(&mtp_cfg, &mut mtp_loader, opts.packed, |mtp_src| {
+                    with_weight_source(&me.cfg, mtp_trunk_loader.as_mut(), opts.packed, |trunk_src| {
+                        let mut merged = FallbackWeightSource {
+                            primary: mtp_src,
+                            fallback: trunk_src,
+                        };
+                        if mtp_has_next_h {
+                            build_qwen4exp_mtp_step_flow_with(
+                                &mtp_cfg,
+                                &mut merged,
+                                1,
+                                opts.host_embed,
+                            )
+                        } else {
+                            build_qwen4exp_mtp_logits_flow_with(
+                                &mtp_cfg,
+                                &mut merged,
+                                1,
+                                opts.host_embed,
+                            )
+                        }
+                    })
+                })?;
+            let mtp_compiled = rlx_runtime::with_param_sharing_scope(&me.scope, || {
+                compile_built(mtp_model, opts.device)
+            })?;
+
+            me.mtp = Some(MtpRunner {
+                k: mtp_k,
+                mtp: mtp_compiled,
+                mtp_has_next_h,
+                verify: Graph {
+                    compiled: verify_compiled,
+                    chunk: verify_chunk,
+                },
+                verify_layout,
+                head_1,
+                head_verify,
+            });
         }
 
         // The table is 11.5–28 GB and only n_heads rows are wanted per step,
@@ -374,6 +656,12 @@ impl Qwen4ExpRunner {
         weights: &mut dyn WeightSource,
         opts: RunnerOptions,
     ) -> Result<Self> {
+        if opts.mtp.is_some() {
+            bail!(
+                "qwen4exp: RunnerOptions::mtp requires `Qwen4ExpRunner::open` \
+                 (needs additional verify, head, and MTP graphs)"
+            );
+        }
         if opts.prefill_chunk > 1 {
             bail!(
                 "qwen4exp: prefill_chunk = {} needs a second graph, and building \
@@ -417,6 +705,12 @@ impl Qwen4ExpRunner {
         prefill_weights: &mut dyn WeightSource,
         opts: RunnerOptions,
     ) -> Result<Self> {
+        if opts.mtp.is_some() {
+            bail!(
+                "qwen4exp: RunnerOptions::mtp requires `Qwen4ExpRunner::open` \
+                 (needs additional verify, head, and MTP graphs)"
+            );
+        }
         let chunk = opts.prefill_chunk;
         if chunk < 2 {
             bail!("qwen4exp: from_sources is for prefill_chunk >= 2; use from_source");
@@ -486,6 +780,16 @@ impl Qwen4ExpRunner {
         self.cap
     }
 
+    /// Whether speculative MTP drafting is enabled on this runner.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Configured speculative draft horizon `K` (`0` when MTP is disabled).
+    pub fn mtp_k(&self) -> usize {
+        self.mtp.as_ref().map(|m| m.k).unwrap_or(0)
+    }
+
     /// Per-token host traffic for the recurrent state, in bytes. `0` once the
     /// scan is [`ScanState::InPlace`].
     pub fn state_bytes(&self) -> usize {
@@ -522,6 +826,7 @@ impl Qwen4ExpRunner {
         self.consumed = 0;
         self.ple_bytes_transferred = 0;
         self.kv_handles_dirty = true;
+        self.last_hc = None;
         Ok(())
     }
 
@@ -530,6 +835,7 @@ impl Qwen4ExpRunner {
         Ok(RunnerSnapshot {
             session: self.session.snapshot()?,
             consumed: self.consumed,
+            last_hc: self.last_hc.clone(),
         })
     }
 
@@ -537,6 +843,7 @@ impl Qwen4ExpRunner {
     pub fn rollback(&mut self, snap: &RunnerSnapshot) {
         self.session.rollback(&snap.session);
         self.consumed = snap.consumed;
+        self.last_hc = snap.last_hc.clone();
         self.kv_handles_dirty = true;
     }
 
@@ -560,25 +867,40 @@ impl Qwen4ExpRunner {
             self.session.set_chunk(self.layout.clone(), 1)?;
             self.kv_handles_dirty = true;
         }
-        out
+        if self.mtp.is_none() {
+            return out;
+        }
+        let hc = out?;
+        self.last_hc = Some(hc.clone());
+        self.run_head_1(&hc)
     }
 
     fn prefill_chunks(&mut self, ids: &[u32], chunk: usize) -> Result<Vec<f32>> {
-        let last_row = self
-            .prefill_layout
-            .as_ref()
-            .is_some_and(|l| l.last_row_logits);
+        let which = if chunk > 1 {
+            StepGraph::Prefill
+        } else {
+            StepGraph::Decode
+        };
+        let last_row = chunk > 1
+            && self
+                .prefill_layout
+                .as_ref()
+                .is_some_and(|l| l.last_row_logits);
+        let row_width = if self.mtp.is_some() {
+            self.cfg.hc_dim()
+        } else {
+            self.cfg.vocab_size
+        };
         let mut last = Vec::new();
         let mut at = 0usize;
         while at < ids.len() {
             let real = (ids.len() - at).min(chunk);
-            let logits = self.step(&ids[at..at + real], chunk)?;
+            let out = self.step_on(which, &ids[at..at + real])?;
             // The chunk's own last real position.
-            let v = self.cfg.vocab_size;
             last = if last_row {
-                logits
+                out
             } else {
-                logits[(real - 1) * v..real * v].to_vec()
+                out[(real - 1) * row_width..real * row_width].to_vec()
             };
             at += real;
         }
@@ -587,7 +909,113 @@ impl Qwen4ExpRunner {
 
     /// Feed one token and return the next-position logits.
     pub fn decode_logits(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.step(&[token], 1)
+        let out = self.step_on(StepGraph::Decode, &[token])?;
+        if self.mtp.is_none() {
+            return Ok(out);
+        }
+        self.last_hc = Some(out.clone());
+        self.run_head_1(&out)
+    }
+
+    /// Run one speculative MTP round starting from `y0` (the last emitted token,
+    /// not yet committed into the trunk) with up to `max_draft` draft tokens.
+    ///
+    /// On return, `y0` and `outcome.accepted_tokens` are committed in the trunk
+    /// and [`Self::position`], [`DecodeSession`], and the internal trunk
+    /// residual reflect `y0` + `outcome.accepted_tokens`, ready for the next
+    /// round starting at `outcome.bonus`.
+    pub fn mtp_step(&mut self, y0: u32, max_draft: usize) -> Result<MtpStepOutcome> {
+        let Some(mtp_k) = self.mtp.as_ref().map(|m| m.k) else {
+            bail!("qwen4exp: mtp_step called on a runner built without RunnerOptions::mtp");
+        };
+        let hc_cur = self
+            .last_hc
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("qwen4exp: call prefill_logits before mtp_step"))?;
+        if self.consumed >= self.cap {
+            bail!(
+                "qwen4exp: position {} reached capacity {}",
+                self.consumed,
+                self.cap
+            );
+        }
+
+        let room = self.cap - self.consumed;
+        let draft_n = max_draft.min(mtp_k).min(room.saturating_sub(1));
+        if draft_n == 0 {
+            let hc_next = self.step_on(StepGraph::Decode, &[y0])?;
+            self.last_hc = Some(hc_next.clone());
+            let logits = self.run_head_1(&hc_next)?;
+            return Ok(MtpStepOutcome {
+                accepted_tokens: Vec::new(),
+                bonus: argmax(&logits),
+                drafted: 0,
+            });
+        }
+
+        let drafted = self.draft_mtp_tokens(y0, &hc_cur, draft_n)?;
+        let mut verify_tokens = Vec::with_capacity(1 + draft_n);
+        verify_tokens.push(y0);
+        verify_tokens.extend_from_slice(&drafted);
+
+        let snap = self.snapshot()?;
+        let (verify_layout, verify_chunk) = {
+            let m = self.mtp.as_ref().expect("checked above");
+            (m.verify_layout.clone(), m.verify.chunk)
+        };
+        self.session.set_chunk(verify_layout, verify_chunk)?;
+
+        let verify_res = self.verify_draft_chunk(&verify_tokens, &drafted);
+        let (hc_verify, outcome) = match verify_res {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = self.session.set_chunk(self.layout.clone(), 1);
+                self.rollback(&snap);
+                return Err(err);
+            }
+        };
+
+        let hc_dim = self.cfg.hc_dim();
+        let accepted = outcome.accepted;
+        if accepted == draft_n {
+            self.session.set_chunk(self.layout.clone(), 1)?;
+            self.last_hc = Some(hc_verify[draft_n * hc_dim..(draft_n + 1) * hc_dim].to_vec());
+            Ok(MtpStepOutcome {
+                accepted_tokens: drafted,
+                bonus: outcome.bonus,
+                drafted: draft_n,
+            })
+        } else if accepted == 0 {
+            self.session.set_chunk(self.layout.clone(), 1)?;
+            self.rollback(&snap);
+            let hc_after_y0 = self.step_on(StepGraph::Decode, &[y0])?;
+            self.last_hc = Some(hc_after_y0);
+            Ok(MtpStepOutcome {
+                accepted_tokens: Vec::new(),
+                bonus: outcome.bonus,
+                drafted: draft_n,
+            })
+        } else {
+            // Partial acceptance (`0 < accepted < draft_n`): rewind the rejected
+            // suffix and replay `[y0, d_1..=d_accepted]` as one right-padded
+            // verify-chunk step while the session is still on `verify_layout`.
+            self.rollback(&snap);
+            let replay_res = self.step_on(StepGraph::Verify, &verify_tokens[..=accepted]);
+            self.session.set_chunk(self.layout.clone(), 1)?;
+            let hc_replay = match replay_res {
+                Ok(v) => v,
+                Err(err) => {
+                    self.rollback(&snap);
+                    return Err(err);
+                }
+            };
+            self.last_hc = Some(hc_replay[accepted * hc_dim..(accepted + 1) * hc_dim].to_vec());
+            Ok(MtpStepOutcome {
+                accepted_tokens: drafted[..accepted].to_vec(),
+                bonus: outcome.bonus,
+                drafted: draft_n,
+            })
+        }
     }
 
     /// Greedy generation after `prompt_ids`.
@@ -604,68 +1032,177 @@ impl Qwen4ExpRunner {
     ) -> Result<Vec<u32>> {
         let mut logits = self.prefill_logits(prompt_ids)?;
         let mut out = Vec::with_capacity(n_new);
-        for _ in 0..n_new {
-            let next = argmax(&logits);
-            out.push(next);
-            if !on_token(next) {
+        if self.mtp.is_none() {
+            for _ in 0..n_new {
+                let next = argmax(&logits);
+                out.push(next);
+                if !on_token(next) {
+                    break;
+                }
+                if self.consumed >= self.cap {
+                    break;
+                }
+                logits = self.decode_logits(next)?;
+            }
+            return Ok(out);
+        }
+
+        if n_new == 0 {
+            return Ok(out);
+        }
+        let mut y0 = argmax(&logits);
+        out.push(y0);
+        if !on_token(y0) || out.len() >= n_new || self.consumed >= self.cap {
+            return Ok(out);
+        }
+        while out.len() < n_new && self.consumed < self.cap {
+            let max_draft = n_new - out.len() - 1;
+            let step = self.mtp_step(y0, max_draft)?;
+            let mut stopped = false;
+            for tok in step.accepted_tokens {
+                out.push(tok);
+                if !on_token(tok) || out.len() >= n_new {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
                 break;
             }
-            if self.consumed >= self.cap {
+            out.push(step.bonus);
+            if !on_token(step.bonus) || out.len() >= n_new || self.consumed >= self.cap {
                 break;
             }
-            logits = self.decode_logits(next)?;
+            y0 = step.bonus;
         }
         Ok(out)
     }
 
     // ───────────────────────────── internals ─────────────────────────────
 
-    /// Both graphs are built at the same cache capacity — one session serves
-    /// them, and its buffers are sized by `cap`. A step of `chunk` positions
-    /// reaches `cap + chunk`, which is what has to stay inside the QSA budget.
+    fn run_head_1(&mut self, hc: &[f32]) -> Result<Vec<f32>> {
+        let m = self
+            .mtp
+            .as_mut()
+            .expect("run_head_1 called without MtpRunner");
+        m.head_1
+            .run(&[(HC_RESIDUAL_INPUT, hc)])
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("qwen4exp: MTP head(1) produced no output"))
+    }
+
+    fn draft_mtp_tokens(&mut self, y0: u32, hc_init: &[f32], count: usize) -> Result<Vec<u32>> {
+        let vocab = self.cfg.vocab_size;
+        let hidden = self.cfg.hidden_size;
+        let embed_host = self.embed_host.as_deref();
+        let m = self
+            .mtp
+            .as_mut()
+            .expect("draft_mtp_tokens called without MtpRunner");
+
+        let mut drafted = Vec::with_capacity(count);
+        let mut tok = y0;
+        let mut h_cur = hc_init.to_vec();
+        for j in 0..count {
+            let id_buf = [tok as f32];
+            let host_emb = host_embeds_for(embed_host, vocab, hidden, &[tok]);
+            let mut inputs: Vec<(&str, &[f32])> = vec![
+                ("input_ids", id_buf.as_slice()),
+                (HC_RESIDUAL_INPUT, h_cur.as_slice()),
+            ];
+            if let Some(emb) = host_emb.as_ref() {
+                inputs.push(("inputs_embeds", emb.as_slice()));
+            }
+            let outs = m.mtp.run(&inputs);
+            let logits = outs
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("qwen4exp: MTP graph produced no logits"))?;
+            let next_tok = argmax(logits);
+            drafted.push(next_tok);
+            if j + 1 < count {
+                if !m.mtp_has_next_h {
+                    bail!("qwen4exp: multi-step MTP drafting requires next_h output");
+                }
+                let next_h = outs
+                    .get(1)
+                    .ok_or_else(|| anyhow::anyhow!("qwen4exp: MTP graph produced no next_h"))?;
+                h_cur.clone_from(next_h);
+                tok = next_tok;
+            }
+        }
+        Ok(drafted)
+    }
+
+    fn verify_draft_chunk(
+        &mut self,
+        verify_tokens: &[u32],
+        drafted: &[u32],
+    ) -> Result<(Vec<f32>, crate::mtp::GreedyVerifyOutcome)> {
+        let hc_verify = self.step_on(StepGraph::Verify, verify_tokens)?;
+        let vocab = self.cfg.vocab_size;
+        let logits_verify = {
+            let m = self
+                .mtp
+                .as_mut()
+                .expect("verify_draft_chunk called without MtpRunner");
+            m.head_verify
+                .run(&[(HC_RESIDUAL_INPUT, hc_verify.as_slice())])
+                .pop()
+                .ok_or_else(|| anyhow::anyhow!("qwen4exp: MTP head(verify) produced no output"))?
+        };
+        let need = (drafted.len() + 1) * vocab;
+        let outcome = verify_greedy_draft(drafted, &logits_verify[..need], vocab)?;
+        Ok((hc_verify, outcome))
+    }
+
+    /// All compiled step graphs share one cache capacity `cap` — one session
+    /// serves them, and its buffers are sized by `cap`. The largest step chunk
+    /// (`prefill_chunk` or MTP verify `K + 1`) reaches `cap + max_chunk`, which
+    /// must stay inside the QSA budget.
     fn resolve_cap(cfg: &Qwen4ExpConfig, opts: &RunnerOptions) -> Result<usize> {
-        let chunk = opts.prefill_chunk.max(1);
-        // `qsa_is_dense` compares *blocks*, so one step of `chunk` positions
-        // past the budget is free up to the compression ratio; the default is
-        // the largest cap that still leaves room for a step.
+        let prefill_chunk = opts.prefill_chunk.max(1);
+        let verify_chunk = if opts.mtp.is_some() {
+            opts.mtp_k.max(1) + 1
+        } else {
+            1
+        };
+        let max_chunk = prefill_chunk.max(verify_chunk);
+        // `qsa_is_dense` compares *blocks*, so one step of `max_chunk`
+        // positions past the budget is free up to the compression ratio; the
+        // default is the largest cap that still leaves room for a step.
         let cap = if opts.cap == 0 {
-            cfg.indexer_budget.saturating_sub(chunk - 1)
+            cfg.indexer_budget.saturating_sub(max_chunk - 1)
         } else {
             opts.cap
         };
         if cap == 0 {
             bail!("qwen4exp: capacity must be > 0");
         }
-        if !cfg.qsa_is_dense(cap + chunk) {
+        if !cfg.qsa_is_dense(cap + max_chunk) {
             bail!(
-                "qwen4exp: a capacity of {cap} with a prefill chunk of {chunk} \
+                "qwen4exp: a capacity of {cap} with a max step chunk of {max_chunk} \
                  reaches {} positions, past indexer_budget = {}",
-                cap + chunk,
+                cap + max_chunk,
                 cfg.indexer_budget
             );
         }
         Ok(cap)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         cfg: &Qwen4ExpConfig,
         loader: &mut dyn rlx_core::weight_loader::WeightLoader,
         packed: bool,
         cap: usize,
         chunk: usize,
+        output: OutputKind,
         scan: ScanState,
         opts: DecodeStepOpts,
     ) -> Result<(rlx_flow::BuiltModel, crate::decode::DecodeLayout)> {
-        if packed {
-            let mut inner = rlx_core::flow_bridge::PackedWeightLoaderSource(loader);
-            let mut src = SplitMergedSource::new(cfg, &mut inner);
-            build_qwen4exp_step_flow_opts(cfg, &mut src, cap, chunk, OutputKind::Logits, scan, opts)
-        } else {
-            let mut map = rlx_core::weight_map::WeightMap::from_weight_loader_dequant_all(loader)?;
-            let mut inner = rlx_core::flow_util::WeightMapSource(&mut map);
-            let mut src = SplitMergedSource::new(cfg, &mut inner);
-            build_qwen4exp_step_flow_opts(cfg, &mut src, cap, chunk, OutputKind::Logits, scan, opts)
-        }
+        with_weight_source(cfg, loader, packed, |src| {
+            build_qwen4exp_step_flow_opts(cfg, src, cap, chunk, output, scan, opts)
+        })
     }
 
     fn assemble(
@@ -707,11 +1244,27 @@ impl Qwen4ExpRunner {
             prefill_layout: None,
             kv_handles_dirty: true,
             scope: scope.to_string(),
+            mtp: None,
+            last_hc: None,
         })
     }
 
-    /// One `run()`: `real` tokens right-padded into a `chunk`-wide step.
-    fn step(&mut self, tokens: &[u32], chunk: usize) -> Result<Vec<f32>> {
+    /// One `run()` on `which`: `real` tokens right-padded into `which`'s chunk.
+    fn step_on(&mut self, which: StepGraph, tokens: &[u32]) -> Result<Vec<f32>> {
+        let chunk = match which {
+            StepGraph::Decode => self.decode.chunk,
+            StepGraph::Prefill => self
+                .prefill
+                .as_ref()
+                .expect("chunked prefill step without a graph")
+                .chunk,
+            StepGraph::Verify => self
+                .mtp
+                .as_ref()
+                .expect("verify step without MTP")
+                .verify
+                .chunk,
+        };
         let real = tokens.len();
         if real == 0 || real > chunk {
             bail!("qwen4exp: {real} tokens do not fit a chunk of {chunk}");
@@ -769,19 +1322,15 @@ impl Qwen4ExpRunner {
             }
         }
 
-        let host_embeds = self.embed_host.as_ref().map(|table| {
-            let h = self.cfg.hidden_size;
-            let mut out = Vec::with_capacity(chunk * h);
-            for &tok in &toks {
-                let row = (tok as usize).min(self.cfg.vocab_size.saturating_sub(1));
-                let off = row * h;
-                out.extend_from_slice(&table[off..off + h]);
-            }
-            out
-        });
+        let host_embeds = host_embeds_for(
+            self.embed_host.as_deref(),
+            self.cfg.vocab_size,
+            self.cfg.hidden_size,
+            &toks,
+        );
 
         self.session.set_real_len(real)?;
-        let use_resident_kv = chunk == 1 && self.layout.resident_kv;
+        let use_resident_kv = which == StepGraph::Decode && self.layout.resident_kv;
         if use_resident_kv && self.kv_handles_dirty {
             for ai in 0..self.names.attn.len() {
                 let (k_buf, v_buf) = self.session.attn_cache(ai);
@@ -797,16 +1346,16 @@ impl Qwen4ExpRunner {
             }
             self.kv_handles_dirty = false;
         }
-        let use_last_row = chunk > 1
+        let use_last_row = which == StepGraph::Prefill
             && self
                 .prefill_layout
                 .as_ref()
                 .is_some_and(|l| l.last_row_logits);
         let last_row_buf = [(real - 1) as f32];
-        let graph = if chunk == 1 {
-            &mut self.decode
-        } else {
-            self.prefill.as_mut().expect("chunked step without a graph")
+        let graph = match which {
+            StepGraph::Decode => &mut self.decode,
+            StepGraph::Prefill => self.prefill.as_mut().expect("chunked step without a graph"),
+            StepGraph::Verify => &mut self.mtp.as_mut().expect("verify step without MTP").verify,
         };
 
         let mut inputs: Vec<(&str, &[f32])> = vec![
@@ -825,18 +1374,18 @@ impl Qwen4ExpRunner {
         }
         inputs.extend(self.session.inputs_for(&self.cfg, &self.names, !use_resident_kv));
 
-        let logits = if use_resident_kv {
+        let out = if use_resident_kv {
             let write_pos = self.session.position();
             let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
             let outs = graph.compiled.run_read_outputs(&inputs, Some(&[0]));
             let packed = outs
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("qwen4exp: the step graph produced no output"))?;
-            let logits = self.session.commit(packed)?.to_vec();
+            let out = self.session.commit(packed)?.to_vec();
             if !graph.compiled.feed_kv_row(0, write_pos, kv_w) {
                 bail!("qwen4exp: feed_kv_row failed at pos {write_pos}");
             }
-            logits
+            out
         } else {
             let packed = graph
                 .compiled
@@ -850,7 +1399,7 @@ impl Qwen4ExpRunner {
             self.session.push_token(t);
         }
         self.consumed += real;
-        Ok(logits)
+        Ok(out)
     }
 }
 

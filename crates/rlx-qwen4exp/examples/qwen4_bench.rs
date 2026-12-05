@@ -16,10 +16,10 @@
 //! Run and benchmark a `qwen4exp` GGUF checkpoint (`Qwen4-35B-A3B` / `Qwen3.8-Flash-Next`).
 
 use anyhow::{Context, Result, bail};
+use rlx_qwen4exp::decode::{DecodeStepOpts, LAST_ROW_INPUT, build_qwen4exp_step_flow_opts};
 use rlx_qwen4exp::ple::{PleRowSource, ngram_embeddings, ple_embed_input};
 use rlx_qwen4exp::rope::{mrope_tables, text_section_pos};
 use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
-use rlx_qwen4exp::decode::{DecodeStepOpts, LAST_ROW_INPUT, build_qwen4exp_step_flow_opts};
 use rlx_qwen4exp::{
     DecodeNames, DecodeSession, GgufPleRows, OutputKind, PleHash, Qwen4ExpConfig, ROPE_COS_INPUT,
     ROPE_SIN_INPUT, RamPleRows, ScanState, SplitMergedSource,
@@ -239,6 +239,8 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut gguf: Option<String> = None;
     let mut ple_table: Option<String> = None;
+    let mut mtp: Option<String> = None;
+    let mut mtp_k: usize = 1;
     let mut device = Device::Cuda;
     let mut prompt = "Explain why 2 + 2 = 4 in one sentence.".to_string();
     let mut n_new = 32usize;
@@ -255,6 +257,16 @@ fn main() -> Result<()> {
         match arg.as_str() {
             "--gguf" => gguf = Some(args.next().context("--gguf requires a path")?),
             "--ple-table" => ple_table = Some(args.next().context("--ple-table requires a path")?),
+            "--mtp" => mtp = Some(args.next().context("--mtp requires a path")?),
+            "--mtp-k" => {
+                mtp_k = args
+                    .next()
+                    .context("--mtp-k requires a number")?
+                    .parse()?;
+                if mtp_k == 0 {
+                    bail!("--mtp-k must be >= 1");
+                }
+            }
             "--device" => {
                 device = parse_device(&args.next().context("--device requires a value")?)?
             }
@@ -289,7 +301,7 @@ fn main() -> Result<()> {
         }
     }
 
-    let gguf = gguf.context("usage: qwen4_bench --gguf <shard1.gguf> [--device cuda|cpu] [--ple-table <shard2.gguf>] [--host-embed] [--ple-ram] [--single-sequence] [--pp-sweep] [--prefill-only-chunk N]")?;
+    let gguf = gguf.context("usage: qwen4_bench --gguf <shard1.gguf> [--device cuda|cpu] [--ple-table <shard2.gguf>] [--mtp <mtp.gguf>] [--mtp-k N] [--host-embed] [--ple-ram] [--single-sequence] [--pp-sweep] [--prefill-only-chunk N]")?;
 
     if let Some(pchunk) = prefill_only_chunk {
         return run_prefill_only_chunk(
@@ -314,18 +326,22 @@ fn main() -> Result<()> {
     if let Some(p) = ple_table {
         opts = opts.ple_table(p);
     }
+    if let Some(ref p) = mtp {
+        opts = opts.mtp(p).mtp_k(mtp_k);
+    }
 
     let t_open = Instant::now();
     let mut runner = Qwen4ExpRunner::open(&gguf, opts)?;
     let open_s = t_open.elapsed().as_secs_f64();
     eprintln!(
-        "[qwen4] opened in {open_s:.2}s: layers={} hidden={} experts={} top_k={} cap={} state_bytes={}",
+        "[qwen4] opened in {open_s:.2}s: layers={} hidden={} experts={} top_k={} cap={} state_bytes={} mtp_k={}",
         runner.config().num_hidden_layers,
         runner.config().hidden_size,
         runner.config().num_experts,
         runner.config().num_experts_per_tok,
         runner.capacity(),
-        runner.state_bytes()
+        runner.state_bytes(),
+        runner.mtp_k()
     );
 
     if let Some(pp) = pp_only {
@@ -370,25 +386,73 @@ fn main() -> Result<()> {
 
     let mut generated = Vec::with_capacity(n_new);
     let mut step_ms = Vec::with_capacity(n_new);
+    let mut round_tokens = Vec::with_capacity(n_new);
+    let mut mtp_rounds = 0usize;
+    let mut mtp_drafted = 0usize;
+    let mut mtp_accepted = 0usize;
     let t_dec = Instant::now();
-    let mut cur = first;
-    for _ in 0..n_new {
-        generated.push(cur);
-        if cur == rlx_qwen4exp::QWEN4_IM_END_TOKEN_ID
-            || cur == rlx_qwen4exp::QWEN4_BOS_TOKEN_ID
-            || runner.position() >= runner.capacity()
-            || generated.len() >= n_new
-        {
-            break;
+    if mtp.is_none() {
+        let mut cur = first;
+        for _ in 0..n_new {
+            generated.push(cur);
+            if cur == rlx_qwen4exp::QWEN4_IM_END_TOKEN_ID
+                || cur == rlx_qwen4exp::QWEN4_BOS_TOKEN_ID
+                || runner.position() >= runner.capacity()
+                || generated.len() >= n_new
+            {
+                break;
+            }
+            let ts = Instant::now();
+            let step_logits = runner.decode_logits(cur)?;
+            step_ms.push(ts.elapsed().as_secs_f64() * 1e3);
+            round_tokens.push(1usize);
+            cur = rlx_runtime::search::argmax_u32(&step_logits);
         }
-        let ts = Instant::now();
-        let step_logits = runner.decode_logits(cur)?;
-        step_ms.push(ts.elapsed().as_secs_f64() * 1e3);
-        cur = rlx_runtime::search::argmax_u32(&step_logits);
+    } else if n_new > 0 {
+        let mut cur = first;
+        generated.push(cur);
+        while generated.len() < n_new {
+            if cur == rlx_qwen4exp::QWEN4_IM_END_TOKEN_ID
+                || cur == rlx_qwen4exp::QWEN4_BOS_TOKEN_ID
+                || runner.position() >= runner.capacity()
+            {
+                break;
+            }
+            let max_draft = (n_new - generated.len() - 1).min(mtp_k);
+            let ts = Instant::now();
+            let step = runner.mtp_step(cur, max_draft)?;
+            step_ms.push(ts.elapsed().as_secs_f64() * 1e3);
+            mtp_rounds += 1;
+            mtp_drafted += step.drafted;
+            mtp_accepted += step.accepted_tokens.len();
+
+            let mut emitted = 0usize;
+            let mut stop = false;
+            for tok in step.accepted_tokens {
+                generated.push(tok);
+                emitted += 1;
+                if tok == rlx_qwen4exp::QWEN4_IM_END_TOKEN_ID
+                    || tok == rlx_qwen4exp::QWEN4_BOS_TOKEN_ID
+                    || generated.len() >= n_new
+                {
+                    stop = true;
+                    break;
+                }
+            }
+            if stop {
+                round_tokens.push(emitted);
+                break;
+            }
+            generated.push(step.bonus);
+            emitted += 1;
+            round_tokens.push(emitted);
+            cur = step.bonus;
+        }
     }
     let dec_s = t_dec.elapsed().as_secs_f64();
+    let decode_emitted: usize = round_tokens.iter().sum();
     let tok_s = if dec_s > 0.0 {
-        step_ms.len().max(1) as f64 / dec_s
+        decode_emitted.max(1) as f64 / dec_s
     } else {
         0.0
     };
@@ -398,8 +462,9 @@ fn main() -> Result<()> {
     let itl_p99 = percentile(&sorted, 0.99);
     let warm_tok_s = if step_ms.len() > 1 {
         let warm_ms: f64 = step_ms[1..].iter().sum();
+        let warm_tokens: usize = round_tokens[1..].iter().sum();
         if warm_ms > 0.0 {
-            (step_ms.len() - 1) as f64 / (warm_ms / 1e3)
+            warm_tokens as f64 / (warm_ms / 1e3)
         } else {
             0.0
         }
@@ -425,6 +490,21 @@ fn main() -> Result<()> {
         tel.packed_bytes_read,
         runner.ple_bytes_transferred(),
     );
+    if mtp.is_some() {
+        let accept_rate = if mtp_drafted > 0 {
+            mtp_accepted as f64 / mtp_drafted as f64
+        } else {
+            0.0
+        };
+        let tpr = if mtp_rounds > 0 {
+            decode_emitted as f64 / mtp_rounds as f64
+        } else {
+            0.0
+        };
+        println!(
+            "mtp_k={mtp_k} mtp_rounds={mtp_rounds} mtp_drafted={mtp_drafted} mtp_accepted={mtp_accepted} mtp_accept_rate={accept_rate:.3} mtp_tok_per_round={tpr:.2}"
+        );
+    }
 
     if pp_sweep {
         for pp in [512usize, 2048usize] {

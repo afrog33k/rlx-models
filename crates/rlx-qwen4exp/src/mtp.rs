@@ -214,6 +214,41 @@ pub fn build_qwen4exp_mtp_flow_with(
     seq: usize,
     output: OutputKind,
 ) -> Result<BuiltModel> {
+    build_mtp_flow_inner(cfg, weights, seq, output, false, false)
+}
+
+/// Build the MTP draft graph producing `[1, seq, vocab]` logits, optionally
+/// taking `inputs_embeds` from the host instead of embedding `token_embd.weight`
+/// on device.
+pub fn build_qwen4exp_mtp_logits_flow_with(
+    cfg: &Qwen4ExpConfig,
+    weights: &mut dyn WeightSource,
+    seq: usize,
+    host_embed: bool,
+) -> Result<BuiltModel> {
+    build_mtp_flow_inner(cfg, weights, seq, OutputKind::Logits, false, host_embed)
+}
+
+/// Build an MTP draft graph returning **both** `[1, seq, vocab]` logits
+/// (`outputs[0]`) and `[1, seq, hc_count · hidden]` `next_h` (`outputs[1]`),
+/// so multi-step drafting (`K > 1`) chains in a single MTP pass per token.
+pub fn build_qwen4exp_mtp_step_flow_with(
+    cfg: &Qwen4ExpConfig,
+    weights: &mut dyn WeightSource,
+    seq: usize,
+    host_embed: bool,
+) -> Result<BuiltModel> {
+    build_mtp_flow_inner(cfg, weights, seq, OutputKind::Logits, true, host_embed)
+}
+
+fn build_mtp_flow_inner(
+    cfg: &Qwen4ExpConfig,
+    weights: &mut dyn WeightSource,
+    seq: usize,
+    output: OutputKind,
+    emit_next_h_extra: bool,
+    host_embed: bool,
+) -> Result<BuiltModel> {
     cfg.validate()?;
     if seq == 0 {
         bail!("qwen4exp: seq must be >= 1");
@@ -249,37 +284,53 @@ pub fn build_qwen4exp_mtp_flow_with(
         OutputKind::Hidden => unreachable!("rejected above"),
     };
 
-    let flow = ModelFlow::new("qwen4exp_mtp")
+    let next_h_sink: std::sync::Arc<std::sync::Mutex<Option<HirNodeId>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let next_h_writer = std::sync::Arc::clone(&next_h_sink);
+
+    let mut flow = ModelFlow::new("qwen4exp_mtp")
         .with_profile(CompileProfile::llama32_prefill())
         .input("input_ids", Shape::new(&[1, seq], f))
-        .input(HC_RESIDUAL_INPUT, Shape::new(&[1, seq, hc_dim], f))
-        .embed(EMBED_KEY)
-        .plugin_named("mtp", move |emit, prev| {
-            let tok_embd = prev
-                .ok_or_else(|| anyhow!("the MTP flow needs the embedding output"))?
-                .hir_id();
-            let h = emit.flow_input(HC_RESIDUAL_INPUT)?.hir_id();
-            let s = Shape::new(&[seq, rope_width], DType::F32);
-            let cos = emit.synth_param("qwen4exp.mtp.rope.cos", cos_data.clone(), s.clone());
-            let sin = emit.synth_param("qwen4exp.mtp.rope.sin", sin_data.clone(), s);
-            let out = emit_mtp_block(emit, &prefix, tok_embd, h, cos, sin, d, None)?;
-            let id = match output {
-                OutputKind::HcResidual => out.next_h,
-                OutputKind::Logits => {
-                    let x2d = {
-                        let mut gb = HirMut::new(emit.hir());
-                        gb.reshape_(out.collapsed, vec![seq as i64, hidden as i64])
-                    };
-                    let y = crate::common::linear(emit, "output.weight", x2d)?;
+        .input(HC_RESIDUAL_INPUT, Shape::new(&[1, seq, hc_dim], f));
+    flow = if host_embed {
+        flow.embed_host(EMBED_KEY, hidden)
+    } else {
+        flow.embed(EMBED_KEY)
+    };
+    flow = flow.plugin_named("mtp", move |emit, prev| {
+        let tok_embd = prev
+            .ok_or_else(|| anyhow!("the MTP flow needs the embedding output"))?
+            .hir_id();
+        let h = emit.flow_input(HC_RESIDUAL_INPUT)?.hir_id();
+        let s = Shape::new(&[seq, rope_width], DType::F32);
+        let cos = emit.synth_param("qwen4exp.mtp.rope.cos", cos_data.clone(), s.clone());
+        let sin = emit.synth_param("qwen4exp.mtp.rope.sin", sin_data.clone(), s);
+        let out = emit_mtp_block(emit, &prefix, tok_embd, h, cos, sin, d, None)?;
+        if emit_next_h_extra {
+            *next_h_writer.lock().unwrap() = Some(out.next_h);
+        }
+        let id = match output {
+            OutputKind::HcResidual => out.next_h,
+            OutputKind::Logits => {
+                let x2d = {
                     let mut gb = HirMut::new(emit.hir());
-                    gb.reshape_(y, vec![1, seq as i64, vocab as i64])
-                }
-                OutputKind::Hidden => unreachable!("rejected above"),
-            };
-            Ok(Some(emit.wrap(id, out_shape.clone())))
-        });
+                    gb.reshape_(out.collapsed, vec![seq as i64, hidden as i64])
+                };
+                let y = crate::common::linear(emit, "output.weight", x2d)?;
+                let mut gb = HirMut::new(emit.hir());
+                gb.reshape_(y, vec![1, seq as i64, vocab as i64])
+            }
+            OutputKind::Hidden => unreachable!("rejected above"),
+        };
+        Ok(Some(emit.wrap(id, out_shape.clone())))
+    });
 
-    flow.output("mtp").build_with(weights, None)
+    let built = flow.output("mtp").build_with(weights, None)?;
+    if let Some(next_h) = next_h_sink.lock().unwrap().take() {
+        Ok(built.with_extra_hir_outputs([next_h]))
+    } else {
+        Ok(built)
+    }
 }
 
 /// Build just the trunk's head: `hc_residual` → final mixer → LM head.
