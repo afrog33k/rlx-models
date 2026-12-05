@@ -78,25 +78,42 @@ impl OpExtension for InklingCustomOpIr {
     }
 }
 
+const INK2_FUSED_CUSTOM_OPS: &[(&str, usize)] = &[
+    ("ink2.rms_norm", 1),
+    ("ink2.l2_clip", 1),
+    ("ink2.ar_mix", 2),
+    ("ink2.ar_mix_4q", 6),
+    ("ink2.sconv4_y", 3),
+    ("ink2.sconv4_shift", 2),
+    ("ink2.sconv4_tail3", 3),
+    ("ink2.gqa_verify_attn", 8),
+    ("ink2.gqa_prompt_attn", 8),
+    ("ink2.qkv_segmented", 4),
+    ("ink2.qkv_segmented5", 6),
+    ("ink2.moe_ffn_prefill", 5),
+    ("ink2.softcap_swiglu", 1),
+    ("ink2.moe_combine", 2),
+    ("ink2.moe_router", 3),
+    ("ink2.gate_pre", 2),
+    ("ink2.f32_gemv_kn", 2),
+    ("ink2.f32_gemv_kn_p1", 2),
+    ("ink2.gate_up_post", 5),
+];
+
 fn ensure_inkling_fused_ops_registered() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        register_op(std::sync::Arc::new(InklingCustomOpIr {
-            name: OP_CAUSAL_CONV_RESIDUAL,
-            n_inputs: 3,
-        }));
-        register_op(std::sync::Arc::new(InklingCustomOpIr {
-            name: OP_L2_ROW_CLIP,
-            n_inputs: 2,
-        }));
-        register_op(std::sync::Arc::new(InklingCustomOpIr {
-            name: OP_SOFTCAP_SWIGLU,
-            n_inputs: 1,
-        }));
-        register_op(std::sync::Arc::new(InklingCustomOpIr {
-            name: OP_TANH_GATE_BLEND,
-            n_inputs: 4,
-        }));
+        for &(name, n_inputs) in &[
+            (OP_CAUSAL_CONV_RESIDUAL, 3),
+            (OP_L2_ROW_CLIP, 2),
+            (OP_SOFTCAP_SWIGLU, 1),
+            (OP_TANH_GATE_BLEND, 4),
+        ] {
+            register_op(std::sync::Arc::new(InklingCustomOpIr { name, n_inputs }));
+        }
+        for &(name, n_inputs) in INK2_FUSED_CUSTOM_OPS {
+            register_op(std::sync::Arc::new(InklingCustomOpIr { name, n_inputs }));
+        }
     });
 }
 
@@ -212,6 +229,9 @@ pub struct ChunkLayout {
     pub kv_row: usize,
     /// Rows of the K / V state: every slot's cache, stacked.
     pub cache_rows: usize,
+    /// When true, `K_STATE` / `V_STATE` slots are stored token-major (`[cap, kv, hd]`)
+    /// instead of head-major (`[kv, cap, hd]`).
+    pub token_major_kv: bool,
 }
 
 impl ChunkLayout {
@@ -250,6 +270,7 @@ impl ChunkLayout {
             cache_rows: row,
             slots,
             total: off,
+            token_major_kv: false,
         }
     }
 }
@@ -316,6 +337,8 @@ struct Builder<'a> {
     banks: HashMap<String, Bank>,
     /// Fused sibling projections (`lin_many`): weight and column widths.
     fused: HashMap<String, (Tensor, Vec<usize>)>,
+    /// Per-`Kind` relative-index tensor clamped for `ink2.gqa_*_attn` (`[t, n]`).
+    attn_idx: HashMap<Kind, Tensor>,
     /// Slot → first row in the K / V state.
     cache_row: HashMap<usize, usize>,
     kv_row: usize,
@@ -323,8 +346,8 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// Slot `slot`'s cache, `[kv, cap, hd]` (a contiguous row range), out of
-    /// the stacked head-major `state`.
+    /// Slot `slot`'s cache, `[cap, kv, hd]` when fused ops are active or
+    /// `[kv, cap, hd]` on portable paths, out of the stacked `state`.
     fn cache(
         &mut self,
         state: &str,
@@ -340,7 +363,11 @@ impl Builder<'_> {
         } else {
             rows.narrow(1, 0, hd)
         };
-        Ok(rows.reshape([kv as i64, cap as i64, hd as i64]))
+        if self.ink2_fused_enabled() {
+            Ok(rows.reshape([cap as i64, kv as i64, hd as i64]))
+        } else {
+            Ok(rows.reshape([kv as i64, cap as i64, hd as i64]))
+        }
     }
 
     /// `x` (`[rows, w]`) zero-padded to the state row width.
@@ -359,6 +386,29 @@ impl Builder<'_> {
 
     fn t(&self) -> usize {
         self.shape.t
+    }
+
+    fn ink2_fused_enabled(&self) -> bool {
+        self.fused_gpu_ops
+            && std::env::var("RLX_CUDA_INK2_FUSED_LIB")
+                .map(|v| !v.is_empty() && v != "0")
+                .unwrap_or(false)
+    }
+
+    /// Cached packed `U8` weight param for a packed linear projection, if packed.
+    fn packed_linear_param(&mut self, key: &str) -> Result<Option<(Tensor, QuantScheme, usize)>> {
+        let blob = format!("{key}\0q");
+        if let Some(Bank::Packed(wq, scheme, out)) = self.banks.get(&blob) {
+            return Ok(Some((wq.clone(), *scheme, *out)));
+        }
+        if let Some((bytes, scheme, out_dim)) = self.src.packed_linear_ref(key)? {
+            let wq = self.s.param(&blob, Shape::new(&[bytes.len()], DType::U8));
+            self.packed.push((blob.clone(), bytes));
+            self.banks
+                .insert(blob, Bank::Packed(wq.clone(), scheme, out_dim));
+            return Ok(Some((wq, scheme, out_dim)));
+        }
+        Ok(None)
     }
 
     /// Rank-0 constant (broadcasts in elementwise ops).
@@ -407,17 +457,51 @@ impl Builder<'_> {
         Ok(self.synth(&name, data, &shape))
     }
 
+    /// Transposed conv taps reversed along K (`[w[K-1], ..., w[0]]`) for
+    /// dynamic `ink2.sconv4_y`, which multiplies `(t0+d0)*cur + ... + (t3+d3)*h0`.
+    fn w_conv_rev(&mut self, key: &str) -> Result<Tensor> {
+        let name = format!("{key}\0t_rev");
+        if let Some(t) = self.loaded.get(&name) {
+            return Ok(t.clone());
+        }
+        let (data, shape) = self.src.tensor(key)?;
+        if shape.len() != 2 {
+            bail!("inkling2: expected 2D conv weight `{key}`, got {shape:?}");
+        }
+        let (r, c) = (shape[0], shape[1]);
+        let mut o = vec![0f32; r * c];
+        for i in 0..r {
+            for j in 0..c {
+                o[(c - 1 - j) * r + i] = data[i * c + j];
+            }
+        }
+        Ok(self.synth(&name, o, &[c, r]))
+    }
+
+    /// Transposed relative-bias projection `[d_rel, ext + 1]` with zero tail
+    /// column `ext` so `r_flat @ proj_pad` produces `tab` directly without a `cat`.
+    fn w_rel_bias_pad(&mut self, key: &str) -> Result<Tensor> {
+        let name = format!("{key}\0t_pad");
+        if let Some(t) = self.loaded.get(&name) {
+            return Ok(t.clone());
+        }
+        let (data, shape) = self.src.tensor(key)?;
+        if shape.len() != 2 {
+            bail!("inkling2: expected 2D rel bias `{key}`, got {shape:?}");
+        }
+        let (ext, d_rel) = (shape[0], shape[1]);
+        let mut o = vec![0f32; d_rel * (ext + 1)];
+        for i in 0..ext {
+            for j in 0..d_rel {
+                o[j * (ext + 1) + i] = data[i * d_rel + j];
+            }
+        }
+        Ok(self.synth(&name, o, &[d_rel, ext + 1]))
+    }
+
     /// `x · Wᵀ` for the `[out, in]` weight `key`, packed when stored packed.
     fn lin(&mut self, key: &str, x: &Tensor) -> Result<Tensor> {
-        let blob = format!("{key}\0q");
-        if let Some(Bank::Packed(wq, scheme, out)) = self.banks.get(&blob) {
-            return Ok(x.dequant_matmul(wq, *scheme, *out));
-        }
-        if let Some((bytes, scheme, out_dim)) = self.src.packed_linear_ref(key)? {
-            let wq = self.s.param(&blob, Shape::new(&[bytes.len()], DType::U8));
-            self.packed.push((blob.clone(), bytes));
-            self.banks
-                .insert(blob, Bank::Packed(wq.clone(), scheme, out_dim));
+        if let Some((wq, scheme, out_dim)) = self.packed_linear_param(key)? {
             return Ok(x.dequant_matmul(&wq, scheme, out_dim));
         }
         let w = self.w(key, true)?;
@@ -425,21 +509,99 @@ impl Builder<'_> {
     }
 
     /// `x · Wᵀ` for each `(key, x)`. Dense weights reading the same input
-    /// are concatenated here into one `[in, Σ out]` weight: left to the
-    /// compiler, that sibling fusion concatenates them inside every
-    /// executable, a copy per executable that the weight-sharing scope cannot
-    /// share (≈ 0.6 GB per executable per 6 layers of Inkling-2-Mini).
+    /// are concatenated here into one `[in, Σ out]` weight; when `ink2` fused
+    /// ops are active for prefill (`t > 16`), packed `Q8_0` groups sharing an
+    /// input emit `ink2.qkv_segmented5` / `ink2.qkv_segmented`.
     fn lin_many(&mut self, req: &[(String, &Tensor)]) -> Result<Vec<Tensor>> {
         let mut out: Vec<Option<Tensor>> = vec![None; req.len()];
         let mut groups: Vec<(rlx_ir::NodeId, Vec<usize>)> = Vec::new();
+        let mut q8_groups: Vec<(rlx_ir::NodeId, Vec<usize>)> = Vec::new();
+        let use_qkv_seg = self.ink2_fused_enabled() && self.t() > 16 && self.t() <= 2048;
         for (i, (key, x)) in req.iter().enumerate() {
             if self.src.is_packed_linear(key) {
-                out[i] = Some(self.lin(key, x)?);
+                let mut batched = false;
+                if use_qkv_seg
+                    && let Some((_, QuantScheme::GgufQ8_0, _)) = self.packed_linear_param(key)?
+                {
+                    let k = dims(x)[1];
+                    if k <= 3072 && k.is_multiple_of(128) {
+                        match q8_groups.iter_mut().find(|(id, _)| *id == x.id()) {
+                            Some((_, g)) => g.push(i),
+                            None => q8_groups.push((x.id(), vec![i])),
+                        }
+                        batched = true;
+                    }
+                }
+                if !batched {
+                    out[i] = Some(self.lin(key, x)?);
+                }
                 continue;
             }
             match groups.iter_mut().find(|(id, _)| *id == x.id()) {
                 Some((_, g)) => g.push(i),
                 None => groups.push((x.id(), vec![i])),
+            }
+        }
+        for (_, g) in q8_groups {
+            let mut pos = 0usize;
+            while pos < g.len() {
+                let rem = g.len() - pos;
+                let take = if rem >= 5 {
+                    5
+                } else if rem >= 3 {
+                    3
+                } else {
+                    0
+                };
+                if take == 0 {
+                    let idx = g[pos];
+                    out[idx] = Some(self.lin(&req[idx].0, req[idx].1)?);
+                    pos += 1;
+                    continue;
+                }
+                let slice = &g[pos..pos + take];
+                let x = req[slice[0]].1;
+                let (rows, k) = (self.t(), dims(x)[1]);
+                let mut ws = Vec::with_capacity(take);
+                let mut ns = Vec::with_capacity(take);
+                for &idx in slice {
+                    let (wq, _, n) = self.packed_linear_param(&req[idx].0)?.unwrap();
+                    ws.push(wq);
+                    ns.push(n);
+                }
+                let total_n: usize = ns.iter().sum();
+                let (op_name, attrs) = if take == 5 {
+                    let mut a = Vec::with_capacity(32);
+                    for &n in &ns {
+                        a.extend_from_slice(&(n as i32).to_le_bytes());
+                    }
+                    a.extend_from_slice(&(k as i32).to_le_bytes());
+                    a.extend_from_slice(&(rows as i32).to_le_bytes());
+                    a.extend_from_slice(&0i32.to_le_bytes());
+                    ("ink2.qkv_segmented5", a)
+                } else {
+                    let mut a = Vec::with_capacity(20);
+                    for &n in &ns {
+                        a.extend_from_slice(&(n as i32).to_le_bytes());
+                    }
+                    a.extend_from_slice(&(k as i32).to_le_bytes());
+                    a.extend_from_slice(&(rows as i32).to_le_bytes());
+                    ("ink2.qkv_segmented", a)
+                };
+                let mut ins = Vec::with_capacity(1 + take);
+                ins.push(x);
+                for w in &ws {
+                    ins.push(w);
+                }
+                let joined = self
+                    .s
+                    .custom_op_packed(op_name, attrs, &ins, f32s(&[rows, total_n]));
+                let mut col = 0usize;
+                for (&idx, &n) in slice.iter().zip(&ns) {
+                    out[idx] = Some(joined.narrow(1, col, n));
+                    col += n;
+                }
+                pos += take;
             }
         }
         for (_, g) in groups {
@@ -563,8 +725,35 @@ impl Builder<'_> {
         self.loaded.insert(format!("\0in.{name}"), t);
     }
 
+    /// RMS norm over the last axis via `ink2.rms_norm` when enabled, or primitive ops.
+    fn ink2_rms(&mut self, x: &Tensor, w: Option<&Tensor>, eps: f32) -> Option<Tensor> {
+        if !self.ink2_fused_enabled() {
+            return None;
+        }
+        let x_dims = dims(x);
+        let d = *x_dims.last()?;
+        if d == 0 || d > 4096 || !d.is_multiple_of(4) {
+            return None;
+        }
+        let total: usize = x_dims.iter().product();
+        let rows = total / d;
+        let mut attrs = Vec::with_capacity(16);
+        attrs.extend_from_slice(&(rows as i32).to_le_bytes());
+        attrs.extend_from_slice(&(d as i32).to_le_bytes());
+        attrs.extend_from_slice(&eps.to_le_bytes());
+        attrs.extend_from_slice(&0i32.to_le_bytes());
+        let ins: Vec<&Tensor> = match w {
+            Some(wt) => vec![x, wt],
+            None => vec![x],
+        };
+        Some(self.s.custom_op_packed("ink2.rms_norm", attrs, &ins, f32s(&x_dims)))
+    }
+
     /// Unweighted RMS norm over the last axis.
     fn rms(&mut self, x: &Tensor, eps: f32) -> Tensor {
+        if let Some(y) = self.ink2_rms(x, None, eps) {
+            return y;
+        }
         let w = *dims(x).last().unwrap();
         let one = self.synth(&format!("inkling2.ones.{w}"), vec![1.0; w], &[w]);
         let zero = self.synth(&format!("inkling2.zeros.{w}"), vec![0.0; w], &[w]);
@@ -573,9 +762,12 @@ impl Builder<'_> {
 
     fn rms_w(&mut self, key: &str, x: &Tensor) -> Result<Tensor> {
         let g = self.w(key, false)?;
+        let eps = self.cfg.eps;
+        if let Some(y) = self.ink2_rms(x, Some(&g), eps) {
+            return Ok(y);
+        }
         let w = self.cfg.hidden;
         let zero = self.synth(&format!("inkling2.zeros.{w}"), vec![0.0; w], &[w]);
-        let eps = self.cfg.eps;
         Ok(rlx_expr!(x.rms_norm(g, zero, ~eps)))
     }
 
@@ -585,10 +777,54 @@ impl Builder<'_> {
     }
 
     /// Scale each row of the last axis down to an L2 norm of at most `thr`,
-    /// after the optional per-head scale.
-    fn clip(&mut self, x: &Tensor, scale: Option<&str>, thr: f32) -> Result<Tensor> {
-        if self.fused_gpu_ops {
-            let x_dims = dims(x);
+    /// after the optional per-head scale and optional per-token `tau` multiplier.
+    fn clip_tau(
+        &mut self,
+        x: &Tensor,
+        scale: Option<&str>,
+        thr: f32,
+        tau: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let x_dims = dims(x);
+        if self.ink2_fused_enabled() {
+            let d = *x_dims.last().unwrap();
+            let total: usize = x_dims.iter().product();
+            let rows = total / d.max(1);
+            let heads = if x_dims.len() >= 2 {
+                x_dims[x_dims.len() - 2]
+            } else {
+                1
+            };
+            let scale_rows = if scale.is_some() || tau.is_some() {
+                heads as i32
+            } else {
+                0
+            };
+            let flags = u32::from(scale.is_some()) | (u32::from(tau.is_some()) << 1);
+            let mut attrs = Vec::with_capacity(28);
+            attrs.extend_from_slice(&(rows as i32).to_le_bytes());
+            attrs.extend_from_slice(&(d as i32).to_le_bytes());
+            attrs.extend_from_slice(&thr.to_le_bytes());
+            attrs.extend_from_slice(&1e-6f32.to_le_bytes());
+            attrs.extend_from_slice(&0i32.to_le_bytes());
+            attrs.extend_from_slice(&flags.to_le_bytes());
+            attrs.extend_from_slice(&scale_rows.to_le_bytes());
+            let scale_t = match scale {
+                Some(k) => Some(self.w(k, false)?),
+                None => None,
+            };
+            let mut ins: Vec<&Tensor> = vec![x];
+            if let Some(s) = &scale_t {
+                ins.push(s);
+            }
+            if let Some(tv) = tau {
+                ins.push(tv);
+            }
+            return Ok(self
+                .s
+                .custom_op_packed("ink2.l2_clip", attrs, &ins, f32s(&x_dims)));
+        }
+        let mut out = if self.fused_gpu_ops {
             let d = *x_dims.last().unwrap();
             let total: usize = x_dims.iter().product();
             let rows = total / d.max(1);
@@ -608,23 +844,108 @@ impl Builder<'_> {
             attrs.extend_from_slice(&has_scale.to_le_bytes());
             attrs.extend_from_slice(&thr.to_le_bytes());
             attrs.extend_from_slice(&1e-6f32.to_le_bytes());
-            return Ok(self.s.custom_op_packed(
-                OP_L2_ROW_CLIP,
-                attrs,
-                &[x, &scale_t],
-                f32s(&x_dims),
-            ));
-        }
-        let x = match scale {
-            Some(k) => {
-                let s = self.w(k, false)?;
-                rlx_expr!(x * s)
-            }
-            None => x.clone(),
+            self.s
+                .custom_op_packed(OP_L2_ROW_CLIP, attrs, &[x, &scale_t], f32s(&x_dims))
+        } else {
+            let x = match scale {
+                Some(k) => {
+                    let s = self.w(k, false)?;
+                    rlx_expr!(x * s)
+                }
+                None => x.clone(),
+            };
+            let (thr, tiny, one) = (self.c(thr), self.c(1e-6), self.c(1.0));
+            let last = [dims(&x).len() - 1];
+            rlx_expr!(x * minimum(thr / (sqrt((x * x).sum(~last, true)) + tiny), one))
         };
-        let (thr, tiny, one) = (self.c(thr), self.c(1e-6), self.c(1.0));
-        let last = [dims(&x).len() - 1];
-        Ok(rlx_expr!(x * minimum(thr / (sqrt((x * x).sum(~last, true)) + tiny), one)))
+        if let Some(tv) = tau {
+            out = rlx_expr!(out * tv);
+        }
+        Ok(out)
+    }
+
+    /// Cached per-`Kind` relative-index tensor clamped for `ink2.gqa_*_attn`.
+    fn attn_rel_idx(&mut self, kind: Kind, ext: i64, rel_idx: &Tensor, keep: &Tensor) -> Tensor {
+        if let Some(t) = self.attn_idx.get(&kind) {
+            return t.clone();
+        }
+        let (ext_f, one) = (self.c(ext as f32), self.c(1.0));
+        let idx = rlx_expr!(rel_idx * keep + ext_f * (one - keep));
+        self.attn_idx.insert(kind, idx.clone());
+        idx
+    }
+
+    /// Depth attention over `[blocks…, cur]` (each `[t, D]`) returning `nq`
+    /// `[t, D]` tensors directly, optionally fusing trailing RMS norm `norm_w`.
+    fn mix_vec(
+        &mut self,
+        blocks: &[Tensor],
+        cur: &Tensor,
+        q: &Tensor,
+        norm_w: Option<&Tensor>,
+    ) -> Vec<Tensor> {
+        let (t, d) = (self.t(), self.cfg.hidden);
+        let n_src = blocks.len() + 1;
+        let nq = dims(q).iter().product::<usize>() / d;
+        if self.ink2_fused_enabled() && n_src <= 16 && d.is_multiple_of(4) {
+            let res_scale = 1.0f32 / (d as f32).sqrt();
+            let q2 = q.reshape([nq as i64, d as i64]);
+            let mut attrs = Vec::with_capacity(28);
+            attrs.extend_from_slice(&(n_src as i32).to_le_bytes());
+            attrs.extend_from_slice(&(d as i32).to_le_bytes());
+            attrs.extend_from_slice(&1e-6f32.to_le_bytes());
+            attrs.extend_from_slice(&res_scale.to_le_bytes());
+            attrs.extend_from_slice(&0i32.to_le_bytes());
+            attrs.extend_from_slice(&u32::from(norm_w.is_some()).to_le_bytes());
+            attrs.extend_from_slice(&(t as i32).to_le_bytes());
+            let mut mixed = Vec::with_capacity(nq);
+            for j in 0..nq {
+                let qj = if nq == 1 {
+                    q2.clone()
+                } else {
+                    q2.narrow(0, j, 1)
+                };
+                let mut ins: Vec<&Tensor> = Vec::with_capacity(2 + n_src);
+                ins.push(&qj);
+                if let Some(nw) = norm_w {
+                    ins.push(nw);
+                }
+                for b in blocks {
+                    ins.push(b);
+                }
+                ins.push(cur);
+                mixed.push(self.s.custom_op_packed(
+                    "ink2.ar_mix",
+                    attrs.clone(),
+                    &ins,
+                    f32s(&[t, d]),
+                ));
+            }
+            return mixed;
+        }
+        let m = self.mix(blocks, cur, q);
+        (0..nq).map(|j| self.pick(&m, j)).collect()
+    }
+
+    fn mix_key_vec(
+        &mut self,
+        blocks: &[Tensor],
+        cur: &Tensor,
+        key: &str,
+        norm_key: Option<&str>,
+    ) -> Result<Vec<Tensor>> {
+        let q = self.w(key, false)?;
+        let norm_w = match norm_key {
+            Some(nk) if self.ink2_fused_enabled() && (self.cfg.eps - 1e-6).abs() < 1e-12 => {
+                Some(self.w(nk, false)?)
+            }
+            _ => None,
+        };
+        let outs = self.mix_vec(blocks, cur, &q, norm_w.as_ref());
+        if norm_w.is_none() && let Some(nk) = norm_key {
+            return outs.into_iter().map(|x| self.rms_w(nk, &x)).collect();
+        }
+        Ok(outs)
     }
 
     /// Depth attention over `[blocks…, cur]` (each `[t, D]`) with queries
@@ -632,6 +953,7 @@ impl Builder<'_> {
     fn mix(&mut self, blocks: &[Tensor], cur: &Tensor, q: &Tensor) -> Tensor {
         let (t, d) = (self.t() as i64, self.cfg.hidden as i64);
         let n = blocks.len() as i64 + 1;
+        let nq = dims(q).iter().product::<usize>() as i64 / d;
         let parts: Vec<Tensor> = blocks
             .iter()
             .chain(std::iter::once(cur))
@@ -639,16 +961,13 @@ impl Builder<'_> {
             .collect();
         let st = cat(&parts.iter().collect::<Vec<_>>(), 1);
         let st = self.rms(&st, 1e-6);
-        let nq = dims(q).iter().product::<usize>() as i64 / d;
-        let (qt, flat) = (q.reshape([nq, d]).transpose([1, 0]), st.reshape([t * n, d]));
+        let (qt, flat) = (
+            q.reshape([nq, d]).transpose([1, 0]),
+            st.reshape([t * n, d]),
+        );
         let inv = self.c(1.0 / (d as f32).sqrt());
         let (sh, pt) = ([t, n, nq], [0usize, 2, 1]);
         rlx_expr!((((flat @ qt) * inv).reshape(~sh).softmax(1)).transpose(~pt) @ st)
-    }
-
-    fn mix_key(&mut self, blocks: &[Tensor], cur: &Tensor, key: &str) -> Result<Tensor> {
-        let q = self.w(key, false)?;
-        Ok(self.mix(blocks, cur, &q))
     }
 
     /// Row `j` of a `[t, n, D]` mix as `[t, D]`.
@@ -658,20 +977,64 @@ impl Builder<'_> {
     }
 
     /// Causal depthwise conv with residual over `x` `[t, C]`, history `state`
-    /// `[K-1, C]`, taps `[C, K]` at `wkey` (column `K-1` = current token),
-    /// optional per-head dynamic taps `[t, heads·K]`. Returns
-    /// `(out, [history; x])` — the tail the host keeps is gathered from the
-    /// second.
+    /// `[K-1, C]`, taps `[K, C]` at `wkey`, optional per-head dynamic taps
+    /// `[t, heads·K]`, and optional fused trailing `residual` (`out + res`).
     fn conv(
         &mut self,
         x: &Tensor,
         state: &Tensor,
         wkey: &str,
         dynamic: Option<(&Tensor, usize)>,
-    ) -> Result<(Tensor, Tensor)> {
+        res: Option<&Tensor>,
+    ) -> Result<(Tensor, ConvTail)> {
         let (k, t) = (self.cfg.conv_k, self.t());
-        let w = self.w(wkey, true)?; // [K, C]
         let c = dims(x)[1];
+        if self.ink2_fused_enabled() && k == 4 {
+            let w = if dynamic.is_some() {
+                self.w_conv_rev(wkey)?
+            } else {
+                self.w(wkey, true)?
+            };
+            let heads = dynamic.map(|(_, h)| h as i32).unwrap_or(1);
+            let flags = u32::from(dynamic.is_some()) | (u32::from(res.is_some()) << 1);
+            let mut attrs = Vec::with_capacity(20);
+            attrs.extend_from_slice(&(c as i32).to_le_bytes());
+            attrs.extend_from_slice(&heads.to_le_bytes());
+            attrs.extend_from_slice(&0i32.to_le_bytes());
+            attrs.extend_from_slice(&flags.to_le_bytes());
+            attrs.extend_from_slice(&(t as i32).to_le_bytes());
+            let mut ins: Vec<&Tensor> = vec![state, x, &w];
+            if let Some((dynw, _)) = dynamic {
+                ins.push(dynw);
+            }
+            if let Some(r) = res {
+                ins.push(r);
+            }
+            let out = self
+                .s
+                .custom_op_packed("ink2.sconv4_y", attrs, &ins, f32s(&[t, c]));
+            let tail = if t == 1 {
+                self.s.custom_op_packed(
+                    "ink2.sconv4_shift",
+                    (c as i32).to_le_bytes().to_vec(),
+                    &[state, x],
+                    f32s(&[3, c]),
+                )
+            } else {
+                let tail_in = self.input(TAIL_INPUT)?;
+                let mut t_attrs = Vec::with_capacity(8);
+                t_attrs.extend_from_slice(&(c as i32).to_le_bytes());
+                t_attrs.extend_from_slice(&(t as i32).to_le_bytes());
+                self.s.custom_op_packed(
+                    "ink2.sconv4_tail3",
+                    t_attrs,
+                    &[state, x, &tail_in],
+                    f32s(&[3, c]),
+                )
+            };
+            return Ok((out, ConvTail::Ready(tail)));
+        }
+        let w = self.w(wkey, true)?; // [K, C]
         let xx = cat(&[state, x], 0);
         if self.fused_gpu_ops {
             let taps = if dynamic.is_some() { 2 * k + 1 } else { k + 1 };
@@ -687,13 +1050,16 @@ impl Builder<'_> {
             attrs.extend_from_slice(&heads.to_le_bytes());
             attrs.extend_from_slice(&has_dyn.to_le_bytes());
             attrs.extend_from_slice(&scale.to_le_bytes());
-            let out = self.s.custom_op_packed(
+            let mut out = self.s.custom_op_packed(
                 OP_CAUSAL_CONV_RESIDUAL,
                 attrs,
                 &[&xx, &w, &dyn_t],
                 f32s(&[t, c]),
             );
-            return Ok((out, xx));
+            if let Some(r) = res {
+                out = rlx_expr!(r + out);
+            }
+            return Ok((out, ConvTail::HistoryPlusX(xx)));
         }
         let mut out = x.clone();
         for j in 0..k {
@@ -717,16 +1083,109 @@ impl Builder<'_> {
         }
         let taps = if dynamic.is_some() { 2 * k + 1 } else { k + 1 };
         let s = self.c(1.0 / (taps as f32).sqrt());
-        Ok((rlx_expr!(out * s), xx))
+        let mut out = rlx_expr!(out * s);
+        if let Some(r) = res {
+            out = rlx_expr!(r + out);
+        }
+        Ok((out, ConvTail::HistoryPlusX(xx)))
     }
 
     /// `(1 − tanh(F h))·cur + tanh(G h)·msg`, `h = D [rms(cur); rms(msg)]`.
-    fn control(&mut self, layer: usize, ctrl: &str, cur: &Tensor, msg: &Tensor) -> Result<Tensor> {
-        let (a, b) = (self.rms(cur, 1e-6), self.rms(msg, 1e-6));
+    /// When `msg` is a packed `[4, t, D]` buffer from `ink2.ar_mix_4q`, `m_off`
+    /// selects role `j` at element offset `j * t * D`.
+    fn control(
+        &mut self,
+        layer: usize,
+        ctrl: &str,
+        cur: &Tensor,
+        msg: &Tensor,
+        m_off: usize,
+    ) -> Result<Tensor> {
         let p = |s: &str| format!("blk.{layer}.loop_{ctrl}_ctrl_{s}.weight");
-        let h = self.lin(&p("down"), &cat(&[&a, &b], 1))?;
-        let gain = self.lin(&p("gain"), &h)?;
-        let forget = self.lin(&p("forget"), &h)?;
+        let (k_down, k_forget, k_gain) = (p("down"), p("forget"), p("gain"));
+        let t = self.t();
+        let d = self.cfg.hidden;
+        if self.ink2_fused_enabled()
+            && d.is_multiple_of(4)
+            && !self.src.is_packed_linear(&k_down)
+            && !self.src.is_packed_linear(&k_forget)
+            && !self.src.is_packed_linear(&k_gain)
+        {
+            let w_down = self.w(&k_down, true)?;
+            let r = dims(&w_down)[1];
+            if r <= 64 || (t == 1 && r <= 128) || t > 16 {
+                let w_forget = self.w(&k_forget, true)?;
+                let w_gain = self.w(&k_gain, true)?;
+                let mut pa = Vec::with_capacity(20);
+                pa.extend_from_slice(&(d as i32).to_le_bytes());
+                pa.extend_from_slice(&1e-6f32.to_le_bytes());
+                pa.extend_from_slice(&0i32.to_le_bytes());
+                pa.extend_from_slice(&(m_off as i32).to_le_bytes());
+                pa.extend_from_slice(&(t as i32).to_le_bytes());
+                let joined = self.s.custom_op_packed(
+                    "ink2.gate_pre",
+                    pa,
+                    &[cur, msg],
+                    f32s(&[t, 2 * d]),
+                );
+                let mut po = Vec::with_capacity(24);
+                po.extend_from_slice(&(d as i32).to_le_bytes());
+                po.extend_from_slice(&(r as i32).to_le_bytes());
+                po.extend_from_slice(&(m_off as i32).to_le_bytes());
+                let (from_scratch, zeta) = if t > 16 {
+                    (0i32, rlx_expr!(joined @ w_down))
+                } else if r <= 64 {
+                    let mut ga = Vec::with_capacity(12);
+                    ga.extend_from_slice(&((2 * d) as i32).to_le_bytes());
+                    ga.extend_from_slice(&(r as i32).to_le_bytes());
+                    ga.extend_from_slice(&(t as i32).to_le_bytes());
+                    (
+                        1i32,
+                        self.s.custom_op_packed(
+                            "ink2.f32_gemv_kn_p1",
+                            ga,
+                            &[&joined, &w_down],
+                            f32s(&[1]),
+                        ),
+                    )
+                } else {
+                    let mut ga = Vec::with_capacity(12);
+                    ga.extend_from_slice(&((2 * d) as i32).to_le_bytes());
+                    ga.extend_from_slice(&(r as i32).to_le_bytes());
+                    ga.extend_from_slice(&0i32.to_le_bytes());
+                    (
+                        0i32,
+                        self.s.custom_op_packed(
+                            "ink2.f32_gemv_kn",
+                            ga,
+                            &[&joined, &w_down],
+                            f32s(&[1, r]),
+                        ),
+                    )
+                };
+                po.extend_from_slice(&from_scratch.to_le_bytes());
+                po.extend_from_slice(&0i32.to_le_bytes());
+                po.extend_from_slice(&(t as i32).to_le_bytes());
+                return Ok(self.s.custom_op_packed(
+                    "ink2.gate_up_post",
+                    po,
+                    &[cur, msg, &zeta, &w_forget, &w_gain],
+                    f32s(&[t, d]),
+                ));
+            }
+        }
+        let msg_view;
+        let msg = if m_off != 0 || dims(msg).len() == 3 {
+            let role = m_off / (t * d);
+            msg_view = msg.narrow(0, role, 1).reshape([t as i64, d as i64]);
+            &msg_view
+        } else {
+            msg
+        };
+        let (a, b) = (self.rms(cur, 1e-6), self.rms(msg, 1e-6));
+        let h = self.lin(&k_down, &cat(&[&a, &b], 1))?;
+        let gain = self.lin(&k_gain, &h)?;
+        let forget = self.lin(&k_forget, &h)?;
         if self.fused_gpu_ops {
             let cur_dims = dims(cur);
             let n: usize = cur_dims.iter().product();
@@ -741,18 +1200,38 @@ impl Builder<'_> {
     }
 }
 
+enum LoopMsgs {
+    Separate(Vec<Tensor>),
+    Packed(Tensor),
+}
+
+impl LoopMsgs {
+    fn role(&self, j: usize, t: usize, d: usize) -> (&Tensor, usize) {
+        match self {
+            Self::Separate(v) => (&v[j], 0),
+            Self::Packed(buf) => (buf, j * t * d),
+        }
+    }
+}
+
+enum ConvTail {
+    Ready(Tensor),
+    HistoryPlusX(Tensor),
+}
+
 /// Graph outputs of one application, besides the new residual stream.
 struct SlotRows {
     k: Tensor,
     v: Tensor,
-    /// `[history; inputs]` of the K, V, attention-out and FFN-out convs.
-    conv: Vec<Tensor>,
+    /// Convolution tails (`[K-1, C]` directly or `[history; inputs]` to gather).
+    conv: Vec<ConvTail>,
 }
 
 fn attention(
     b: &mut Builder<'_>,
     app: Application,
     ins: &[Tensor; 3],
+    res: Option<&Tensor>,
 ) -> Result<(Tensor, SlotRows)> {
     let cfg = b.cfg;
     let (l, t) = (app.layer, b.t());
@@ -769,10 +1248,15 @@ fn attention(
     let mask = b.input(&table_input(kind, "mask"))?;
     let rel_idx = b.input(&table_input(kind, "rel"))?;
     let keep = b.input(&table_input(kind, "keep"))?;
+    let km = cfg.conv_k - 1;
     let (st_k, st_v, st_o) = (
-        state.narrow(1, 0, kvw),
-        state.narrow(1, kvw, kvw),
-        state.narrow(1, 2 * kvw, cfg.hidden),
+        state.narrow(0, 0, km * kvw).reshape([km as i64, kvw as i64]),
+        state
+            .narrow(0, km * kvw, km * kvw)
+            .reshape([km as i64, kvw as i64]),
+        state
+            .narrow(0, 2 * km * kvw, km * cfg.hidden)
+            .reshape([km as i64, cfg.hidden as i64]),
     );
 
     let [xq, xk, xv] = ins;
@@ -804,81 +1288,131 @@ fn attention(
         &st_k,
         &w("attn_k_conv.weight"),
         dk.as_ref().map(|d| (d, kv)),
+        None,
     )?;
     let (v, tail_v) = b.conv(
         &v,
         &st_v,
         &w("attn_v_conv.weight"),
         dv.as_ref().map(|d| (d, kv)),
+        None,
     )?;
 
     let (ti, hi, kvi, hdi, dri) = (t as i64, h as i64, kv as i64, hd as i64, dr as i64);
-    let mut q3 = b.clip(
+    let tau = if full {
+        Some(b.input(TAU_INPUT)?.reshape(vec![ti, 1, 1]))
+    } else {
+        None
+    };
+    let q3 = b.clip_tau(
         &q.reshape(vec![ti, hi, hdi]),
         Some(&w("attn_q_clip.weight")),
         cfg.qk_clip,
+        tau.as_ref(),
     )?;
-    let k3 = b.clip(&k.reshape(vec![ti, kvi, hdi]), None, cfg.qk_clip)?;
+    let k3 = b.clip_tau(&k.reshape(vec![ti, kvi, hdi]), None, cfg.qk_clip, None)?;
     let v3 = b.rms(&v.reshape(vec![ti, kvi, hdi]), cfg.eps);
-    let mut r3 = b.clip(
+    let r3 = b.clip_tau(
         &r.reshape(vec![ti, hi, dri]),
         Some(&w("attn_rel_clip.weight")),
         cfg.rel_clip,
+        tau.as_ref(),
     )?;
-    if full {
-        let tau = b.input(TAU_INPUT)?.reshape(vec![ti, 1, 1]);
-        q3 = rlx_expr!(q3 * tau);
-        r3 = rlx_expr!(r3 * tau);
-    }
-    let proj = b.w(&w("attn_rel_bias.weight"), true)?; // [d_rel, extent]
-    let ext = dims(&proj)[1] as i64;
-    let inv = b.c(1.0 / (hd as f32).sqrt());
 
     let flat = [ti, kvw as i64];
     let (k_new, v_new) = (k3.reshape(flat), v3.reshape(flat));
-    let (ni, capi) = (n as i64, cap as i64);
-    let gi = (h / kv) as i64;
-    // Grouped attention without repeating K/V per query head: queries grouped
-    // by their KV head (head = kv·g + j), `[t, h, hd]` → `[kv, g·t, hd]`; the
-    // cache and the new rows are scored apart so neither is copied whole.
-    let (q4, p_q, qg_s) = ([ti, kvi, gi, hdi], [1usize, 2, 0, 3], [kvi, gi * ti, hdi]);
-    let qg = rlx_expr!(q3.reshape(~q4).transpose(~p_q).reshape(~qg_s));
-    let (n3, p_kt, p_v, p_21) = (
-        [ti, kvi, hdi],
-        [1usize, 2, 0],
-        [1usize, 0, 2],
-        [0usize, 2, 1],
-    );
-    let (sc, sn) = ([hi, ti, capi], [hi, ti, ti]);
-    // Sᵀ = K·qᵀ: the cache is read as stored; only the small `[kv, cap, g·t]`
-    // product is transposed.
-    let s_cache = rlx_expr!((cache_k @ qg.transpose(~p_21)).transpose(~p_21).reshape(~sc));
-    let s_new = rlx_expr!((qg @ k_new.reshape(~n3).transpose(~p_kt)).reshape(~sn));
-    let raw = cat(&[&s_cache, &s_new], 2); // [h, t, n]
-    let p_hnd = [1usize, 0, 2];
-    // Relative bias: project r on the profile table, then gather by distance.
-    let (pr, pb) = ([1, dri, ext], [hi, dri, ext]);
-    let (ir, ib) = ([1, ti, ni], [hi, ti, ni]);
-    let table = rlx_expr!(r3.transpose(~p_hnd) @ proj.reshape(~pr).broadcast_to(~pb));
-    let idx = rlx_expr!(rel_idx.reshape(~ir).broadcast_to(~ib));
-    let bias = rlx_expr!(table.gather_elements(idx, 2) * keep);
-    let scores = rlx_expr!(raw * inv + bias + mask);
-    // The sink is one more logit per query with a zero value.
-    let (sink_col, p_10) = ([hi, ti, 1], [1usize, 0]);
-    let sinks = rlx_expr!(sinks.transpose(~p_10).reshape(~sink_col));
-    let probs = cat(&[&scores, &sinks], 2).softmax(-1).narrow(2, 0, n);
-    let pg_s = [kvi, gi * ti, ni];
-    let pg = probs.reshape(pg_s);
-    let (p_c, p_n) = (pg.narrow(2, 0, cap), pg.narrow(2, cap, t));
-    let og = rlx_expr!(
-        p_c @ cache_v + p_n @ v_new.reshape(~n3).transpose(~p_v)
-    ); // [kv, g·t, hd]
-    let (o4, p_o) = ([kvi, gi, ti, hdi], [2usize, 0, 1, 3]);
-    let out_flat = [ti, (h * hd) as i64];
-    let o = rlx_expr!(og.reshape(~o4).transpose(~p_o).reshape(~out_flat));
-    let o = rlx_expr!(o * sigmoid(gate));
+    let groups = h / kv.max(1);
+    let use_fused_attn = b.ink2_fused_enabled()
+        && h.is_multiple_of(kv)
+        && hd <= 128
+        && (hd & 3) == 0
+        && if t > 16 {
+            hd == 128 && groups <= 3 && n <= 32768
+        } else {
+            t * groups <= 64 && n <= 12288
+        };
+    let o = if use_fused_attn {
+        let kf = cat(&[&cache_k, &k3], 0);
+        let vf = cat(&[&cache_v, &v3], 0);
+        let th_i = (t * h) as i64;
+        let proj_pad = b.w_rel_bias_pad(&w("attn_rel_bias.weight"))?;
+        let ext = dims(&proj_pad)[1] as i64 - 1;
+        let r_flat = r3.reshape([th_i, dri]);
+        let tab = rlx_expr!(r_flat @ proj_pad).reshape([ti, hi, ext + 1]);
+        let idx = b.attn_rel_idx(kind, ext, &rel_idx, &keep);
+        let mut attrs = Vec::with_capacity(32);
+        attrs.extend_from_slice(&(t as i32).to_le_bytes());
+        attrs.extend_from_slice(&(h as i32).to_le_bytes());
+        attrs.extend_from_slice(&(kv as i32).to_le_bytes());
+        attrs.extend_from_slice(&(hd as i32).to_le_bytes());
+        attrs.extend_from_slice(&(n as i32).to_le_bytes());
+        attrs.extend_from_slice(&((ext + 1) as i32).to_le_bytes());
+        attrs.extend_from_slice(&(1.0f32 / (hd as f32).sqrt()).to_le_bytes());
+        attrs.extend_from_slice(&0u32.to_le_bytes());
+        let op_name = if t > 16 {
+            "ink2.gqa_prompt_attn"
+        } else {
+            "ink2.gqa_verify_attn"
+        };
+        b.s.custom_op_packed(
+            op_name,
+            attrs,
+            &[&q3, &kf, &vf, &tab, &idx, &mask, &sinks, &gate],
+            f32s(&[t, h * hd]),
+        )
+    } else {
+        let (cache_k, cache_v) = if b.ink2_fused_enabled() {
+            (cache_k.transpose([1, 0, 2]), cache_v.transpose([1, 0, 2]))
+        } else {
+            (cache_k, cache_v)
+        };
+        let proj = b.w(&w("attn_rel_bias.weight"), true)?; // [d_rel, extent]
+        let ext = dims(&proj)[1] as i64;
+        let inv = b.c(1.0 / (hd as f32).sqrt());
+        let (ni, capi) = (n as i64, cap as i64);
+        let gi = groups as i64;
+        // Grouped attention without repeating K/V per query head: queries grouped
+        // by their KV head (head = kv·g + j), `[t, h, hd]` → `[kv, g·t, hd]`; the
+        // cache and the new rows are scored apart so neither is copied whole.
+        let (q4, p_q, qg_s) = ([ti, kvi, gi, hdi], [1usize, 2, 0, 3], [kvi, gi * ti, hdi]);
+        let qg = rlx_expr!(q3.reshape(~q4).transpose(~p_q).reshape(~qg_s));
+        let (n3, p_kt, p_v, p_21) = (
+            [ti, kvi, hdi],
+            [1usize, 2, 0],
+            [1usize, 0, 2],
+            [0usize, 2, 1],
+        );
+        let (sc, sn) = ([hi, ti, capi], [hi, ti, ti]);
+        // Sᵀ = K·qᵀ: the cache is read as stored; only the small `[kv, cap, g·t]`
+        // product is transposed.
+        let s_cache = rlx_expr!((cache_k @ qg.transpose(~p_21)).transpose(~p_21).reshape(~sc));
+        let s_new = rlx_expr!((qg @ k_new.reshape(~n3).transpose(~p_kt)).reshape(~sn));
+        let raw = cat(&[&s_cache, &s_new], 2); // [h, t, n]
+        let p_hnd = [1usize, 0, 2];
+        // Relative bias: project r on the profile table, then gather by distance.
+        let (pr, pb) = ([1, dri, ext], [hi, dri, ext]);
+        let (ir, ib) = ([1, ti, ni], [hi, ti, ni]);
+        let table = rlx_expr!(r3.transpose(~p_hnd) @ proj.reshape(~pr).broadcast_to(~pb));
+        let idx = rlx_expr!(rel_idx.reshape(~ir).broadcast_to(~ib));
+        let bias = rlx_expr!(table.gather_elements(idx, 2) * keep);
+        let scores = rlx_expr!(raw * inv + bias + mask);
+        // The sink is one more logit per query with a zero value.
+        let (sink_col, p_10) = ([hi, ti, 1], [1usize, 0]);
+        let sinks = rlx_expr!(sinks.transpose(~p_10).reshape(~sink_col));
+        let probs = cat(&[&scores, &sinks], 2).softmax(-1).narrow(2, 0, n);
+        let pg_s = [kvi, gi * ti, ni];
+        let pg = probs.reshape(pg_s);
+        let (p_c, p_n) = (pg.narrow(2, 0, cap), pg.narrow(2, cap, t));
+        let og = rlx_expr!(
+            p_c @ cache_v + p_n @ v_new.reshape(~n3).transpose(~p_v)
+        ); // [kv, g·t, hd]
+        let (o4, p_o) = ([kvi, gi, ti, hdi], [2usize, 0, 1, 3]);
+        let out_flat = [ti, (h * hd) as i64];
+        let o = rlx_expr!(og.reshape(~o4).transpose(~p_o).reshape(~out_flat));
+        rlx_expr!(o * sigmoid(gate))
+    };
     let o = b.lin(&w("attn_output.weight"), &o)?;
-    let (o, tail_o) = b.conv(&o, &st_o, &w("attn_post_conv.weight"), None)?;
+    let (o, tail_o) = b.conv(&o, &st_o, &w("attn_post_conv.weight"), None, res)?;
     Ok((
         o,
         SlotRows {
@@ -893,19 +1427,86 @@ fn moe(b: &mut Builder<'_>, l: usize, x: &Tensor) -> Result<Tensor> {
     let cfg = b.cfg;
     let (k, inter) = (cfg.top_k, cfg.moe_inter);
     let w = |s: &str| format!("blk.{l}.{s}");
-    let logits = b.lin(&w("ffn_gate_inp.weight"), x)?; // [t, E]
-    let bias = b.w(&w("exp_probs_b.bias"), false)?;
+    let (tu, d_u) = (b.t(), cfg.hidden);
+    let (t, d) = (tu as i64, d_u as i64);
+    let tk = t * k as i64;
+    let ink2_fused = b.ink2_fused_enabled();
+    let (idx, wts) = if ink2_fused
+        && tu <= 16
+        && cfg.experts <= 128
+        && k <= 16
+        && !b.src.is_packed_linear(&w("ffn_gate_inp.weight"))
+    {
+        let rw = b.w(&w("ffn_gate_inp.weight"), true)?;
+        let bias = b.w(&w("exp_probs_b.bias"), false)?;
+        let mut attrs = Vec::with_capacity(20);
+        attrs.extend_from_slice(&(d_u as i32).to_le_bytes());
+        attrs.extend_from_slice(&(cfg.experts as i32).to_le_bytes());
+        attrs.extend_from_slice(&(k as i32).to_le_bytes());
+        attrs.extend_from_slice(&cfg.route_scale.to_le_bytes());
+        attrs.extend_from_slice(&(tu as i32).to_le_bytes());
+        let rout = b.s.custom_op_packed(
+            "ink2.moe_router",
+            attrs,
+            &[x, &rw, &bias],
+            f32s(&[2 * tk as usize]),
+        );
+        let idx = rout.narrow(0, 0, tk as usize).reshape([t, k as i64]);
+        let wts = rout
+            .narrow(0, tk as usize, tk as usize)
+            .reshape([t, k as i64]);
+        (idx, wts)
+    } else {
+        let logits = b.lin(&w("ffn_gate_inp.weight"), x)?; // [t, E]
+        let bias = b.w(&w("exp_probs_b.bias"), false)?;
+        let (tiny, route) = (b.c(1e-20), b.c(cfg.route_scale));
+        let scores = rlx_expr!(sigmoid(logits));
+        let idx = rlx_expr!((scores + bias).top_k(~k));
+        let picked = rlx_expr!(scores.gather_elements(idx, 1));
+        let ax1 = [1usize];
+        let wts = rlx_expr!(picked / (picked.sum(~ax1, true) + tiny) * route);
+        (idx, wts)
+    };
     let (gu, s_gu) = b.bank(&w("ffn_gate_up_exps.weight"))?;
     let (dn, s_dn) = b.bank(&w("ffn_down_exps.weight"))?;
-    let (tiny, route) = (b.c(1e-20), b.c(cfg.route_scale));
-    let (t, d) = (b.t() as i64, cfg.hidden as i64);
-    let tk = t * k as i64;
-
-    let scores = rlx_expr!(sigmoid(logits));
-    let idx = rlx_expr!((scores + bias).top_k(~k));
-    let picked = rlx_expr!(scores.gather_elements(idx, 1));
-    let ax1 = [1usize];
-    let wts = rlx_expr!(picked / (picked.sum(~ax1, true) + tiny) * route);
+    if ink2_fused
+        && tu > 4
+        && tu <= 1024
+        && d_u <= 2304
+        && d_u.is_multiple_of(128)
+        && inter <= 1152
+        && inter.is_multiple_of(64)
+        && cfg.experts <= 128
+        && tk as usize <= 8192
+        && let (Bank::Packed(w13, s13, _), Bank::Packed(w2, s2, _)) = (&gu, &dn)
+        && s13 == s2
+        && matches!(s13, QuantScheme::GgufNVFP4 | QuantScheme::GgufQ8_0)
+    {
+        let is_q8 = i32::from(*s13 == QuantScheme::GgufQ8_0);
+        let scale_mask = u32::from(s_gu.is_some()) | (u32::from(s_dn.is_some()) << 1);
+        let mut attrs = Vec::with_capacity(44);
+        attrs.extend_from_slice(&(tu as i32).to_le_bytes());
+        attrs.extend_from_slice(&(d_u as i32).to_le_bytes());
+        attrs.extend_from_slice(&(inter as i32).to_le_bytes());
+        attrs.extend_from_slice(&(cfg.experts as i32).to_le_bytes());
+        attrs.extend_from_slice(&(k as i32).to_le_bytes());
+        attrs.extend_from_slice(&0i32.to_le_bytes());
+        attrs.extend_from_slice(&is_q8.to_le_bytes());
+        attrs.extend_from_slice(&0i32.to_le_bytes());
+        attrs.extend_from_slice(&scale_mask.to_le_bytes());
+        attrs.extend_from_slice(&cfg.gate_softcap.to_le_bytes());
+        attrs.extend_from_slice(&cfg.up_softcap.to_le_bytes());
+        let mut ins: Vec<&Tensor> = vec![x, w13, w2, &idx, &wts];
+        if let Some(s) = &s_gu {
+            ins.push(s);
+        }
+        if let Some(s) = &s_dn {
+            ins.push(s);
+        }
+        return Ok(b
+            .s
+            .custom_op_packed("ink2.moe_ffn_prefill", attrs, &ins, f32s(&[tu, d_u])));
+    }
     // All k routed slots at once: row r = token r / k, slot r % k — one
     // gate/up and one down expert matmul per layer instead of k of each.
     let (rows, col, xb, xs) = ([tk], [tk, 1], [t, 1, d], [t, k as i64, d]);
@@ -913,42 +1514,78 @@ fn moe(b: &mut Builder<'_>, l: usize, x: &Tensor) -> Result<Tensor> {
     let eidx = rlx_expr!(idx.reshape(~rows));
     let xk = rlx_expr!(x.reshape(~xb).broadcast_to(~xs).reshape(~flat_x));
     let mut y = gu.issue(&xk, &eidx);
-    if let Some(s) = &s_gu {
-        y = rlx_expr!(y * s.gather(eidx, 0).reshape(~col));
-    }
-    let hidden = if b.fused_gpu_ops {
-        let mut attrs = Vec::with_capacity(16);
-        attrs.extend_from_slice(&(tk as u32).to_le_bytes());
-        attrs.extend_from_slice(&(inter as u32).to_le_bytes());
+    let hidden = if ink2_fused {
+        let mut attrs = Vec::with_capacity(20);
+        attrs.extend_from_slice(&(tk as i32).to_le_bytes());
+        attrs.extend_from_slice(&(inter as i32).to_le_bytes());
         attrs.extend_from_slice(&cfg.gate_softcap.to_le_bytes());
         attrs.extend_from_slice(&cfg.up_softcap.to_le_bytes());
+        attrs.extend_from_slice(&0i32.to_le_bytes());
+        let mut ins: Vec<&Tensor> = vec![&y];
+        if let Some(s) = &s_gu {
+            ins.push(s);
+            ins.push(&eidx);
+        }
         b.s.custom_op_packed(
-            OP_SOFTCAP_SWIGLU,
+            "ink2.softcap_swiglu",
             attrs,
-            &[&y],
+            &ins,
             f32s(&[tk as usize, inter]),
         )
     } else {
-        let (gate, up) = (y.narrow(1, 0, inter), y.narrow(1, inter, inter));
-        let a = b.softcap(&gate, cfg.gate_softcap);
-        let u = b.softcap(&up, cfg.up_softcap);
-        rlx_expr!(a * sigmoid(gate) * u)
+        if let Some(s) = &s_gu {
+            y = rlx_expr!(y * s.gather(eidx, 0).reshape(~col));
+        }
+        if b.fused_gpu_ops {
+            let mut attrs = Vec::with_capacity(16);
+            attrs.extend_from_slice(&(tk as u32).to_le_bytes());
+            attrs.extend_from_slice(&(inter as u32).to_le_bytes());
+            attrs.extend_from_slice(&cfg.gate_softcap.to_le_bytes());
+            attrs.extend_from_slice(&cfg.up_softcap.to_le_bytes());
+            b.s.custom_op_packed(
+                OP_SOFTCAP_SWIGLU,
+                attrs,
+                &[&y],
+                f32s(&[tk as usize, inter]),
+            )
+        } else {
+            let (gate, up) = (y.narrow(1, 0, inter), y.narrow(1, inter, inter));
+            let a = b.softcap(&gate, cfg.gate_softcap);
+            let u = b.softcap(&up, cfg.up_softcap);
+            rlx_expr!(a * sigmoid(gate) * u)
+        }
     };
     let mut y = dn.issue(&hidden, &eidx);
+    if ink2_fused {
+        let mut attrs = Vec::with_capacity(16);
+        attrs.extend_from_slice(&(k as i32).to_le_bytes());
+        attrs.extend_from_slice(&(d_u as i32).to_le_bytes());
+        attrs.extend_from_slice(&0i32.to_le_bytes());
+        attrs.extend_from_slice(&(tu as i32).to_le_bytes());
+        let mut ins: Vec<&Tensor> = vec![&y, &wts];
+        if let Some(s) = &s_dn {
+            ins.push(s);
+            ins.push(&eidx);
+        }
+        return Ok(b
+            .s
+            .custom_op_packed("ink2.moe_combine", attrs, &ins, f32s(&[tu, d_u])));
+    }
     if let Some(s) = &s_dn {
         y = rlx_expr!(y * s.gather(eidx, 0).reshape(~col));
     }
     let y = rlx_expr!(y * wts.reshape(~col));
+    let ax1 = [1usize];
     Ok(rlx_expr!(y.reshape(~xs).sum(~ax1, false)))
 }
 
-/// One layer application. `msgs` (`[t, 4, D]`) on looped passes ≥ 1.
+/// One layer application. `msgs` holds cross-pass messages on looped passes ≥ 1.
 fn layer(
     b: &mut Builder<'_>,
     app: Application,
     cur: Tensor,
     blocks: &mut Vec<Tensor>,
-    msgs: Option<&Tensor>,
+    msgs: Option<&LoopMsgs>,
     rows: &mut HashMap<usize, SlotRows>,
 ) -> Result<Tensor> {
     let cfg = b.cfg;
@@ -957,51 +1594,74 @@ fn layer(
     let w = |s: &str| format!("blk.{l}.{s}");
     let inp = cur.clone();
     let mut ins = [cur.clone(), cur.clone(), cur.clone()];
+    let mut pre_normed = false;
     if l > 0 {
-        let m = b.mix_key(blocks, &cur, &w("attn_res_query.weight"))?;
+        let norm_key = (swa && msgs.is_none()).then(|| w("attn_norm.weight"));
+        let m = b.mix_key_vec(
+            blocks,
+            &cur,
+            &w("attn_res_query.weight"),
+            norm_key.as_deref(),
+        )?;
+        pre_normed = norm_key.is_some();
         for (j, x) in ins.iter_mut().enumerate() {
-            *x = b.pick(&m, if swa { 0 } else { j });
+            *x = m[if swa { 0 } else { j }].clone();
         }
     }
     if let Some(m) = msgs {
+        let (t, d) = (b.t(), cfg.hidden);
         for (j, x) in ins.iter_mut().enumerate() {
-            let msg = b.pick(m, j);
-            *x = b.control(l, CTRL[j], x, &msg)?;
+            let (mt, off) = m.role(j, t, d);
+            *x = b.control(l, CTRL[j], x, mt, off)?;
         }
     }
     if swa {
-        let key = w("attn_norm.weight");
-        for x in ins.iter_mut() {
-            *x = b.rms_w(&key, x)?;
+        if !pre_normed {
+            let key = w("attn_norm.weight");
+            if msgs.is_none() {
+                let n = b.rms_w(&key, &ins[0])?;
+                ins = [n.clone(), n.clone(), n];
+            } else {
+                for x in ins.iter_mut() {
+                    *x = b.rms_w(&key, x)?;
+                }
+            }
         }
     } else {
         for (x, n) in ins.iter_mut().zip(["q", "k", "v"]) {
             *x = b.rms_w(&w(&format!("attn_{n}_inp_norm.weight")), x)?;
         }
     }
-    let (o, mut slot) = attention(b, app, &ins)?;
-    let cur = if l.is_multiple_of(cfg.block) {
+    let attn_res = (!l.is_multiple_of(cfg.block)).then_some(&inp);
+    let (cur, mut slot) = attention(b, app, &ins, attn_res)?;
+    if l.is_multiple_of(cfg.block) {
         blocks.push(inp);
-        o
-    } else {
-        rlx_expr!(inp + o)
-    };
-    let m = b.mix_key(blocks, &cur, &w("ffn_res_query.weight"))?;
-    let mut h = b.pick(&m, 0);
-    if let Some(m) = msgs {
-        let msg = b.pick(m, 3);
-        h = b.control(l, CTRL[3], &h, &msg)?;
     }
-    let h = b.rms_w(&w("ffn_norm.weight"), &h)?;
-    let h = moe(b, l, &h)?;
+    let ffn_norm_key = w("ffn_norm.weight");
+    let mut h = if let Some(m) = msgs {
+        let mixed = b
+            .mix_key_vec(blocks, &cur, &w("ffn_res_query.weight"), None)?
+            .pop()
+            .unwrap();
+        let (mt, off) = m.role(3, b.t(), cfg.hidden);
+        let h_ctrl = b.control(l, CTRL[3], &mixed, mt, off)?;
+        b.rms_w(&ffn_norm_key, &h_ctrl)?
+    } else {
+        b.mix_key_vec(blocks, &cur, &w("ffn_res_query.weight"), Some(&ffn_norm_key))?
+            .pop()
+            .unwrap()
+    };
+    h = moe(b, l, &h)?;
     let kvw = cfg.kv_width(l);
+    let km = cfg.conv_k - 1;
     let st_f = b
         .input(&slot_input(app.slot, "conv"))?
-        .narrow(1, 2 * kvw + cfg.hidden, cfg.hidden);
-    let (h, tail_f) = b.conv(&h, &st_f, &w("ffn_post_conv.weight"), None)?;
+        .narrow(0, km * (2 * kvw + cfg.hidden), km * cfg.hidden)
+        .reshape([km as i64, cfg.hidden as i64]);
+    let (out, tail_f) = b.conv(&h, &st_f, &w("ffn_post_conv.weight"), None, Some(&cur))?;
     slot.conv.push(tail_f);
     rows.insert(app.slot, slot);
-    Ok(rlx_expr!(cur + h))
+    Ok(out)
 }
 
 /// Build the chunk graph and gather the weights it binds.
@@ -1028,7 +1688,7 @@ pub fn build_chunk_graph_opts(
         ensure_inkling_fused_ops_registered();
     }
     let (t, d) = (shape.t, cfg.hidden);
-    let layout = ChunkLayout::new(cfg, shape);
+    let mut layout = ChunkLayout::new(cfg, shape);
     let mut b = Builder {
         s: GraphScope::new("inkling2_chunk"),
         src,
@@ -1040,10 +1700,12 @@ pub fn build_chunk_graph_opts(
         scalars: HashMap::new(),
         banks: HashMap::new(),
         fused: HashMap::new(),
+        attn_idx: HashMap::new(),
         cache_row: layout.slots.iter().map(|s| (s.slot, s.row)).collect(),
         kv_row: layout.kv_row,
         fused_gpu_ops,
     };
+    layout.token_major_kv = b.ink2_fused_enabled();
     b.declare(X_INPUT, &[t, d]);
     b.declare(RAW_INPUT, &[t, 1]);
     b.declare(TAU_INPUT, &[t, 1]);
@@ -1061,7 +1723,7 @@ pub fn build_chunk_graph_opts(
     b.declare(K_STATE, &[layout.cache_rows, layout.kv_row]);
     b.declare(V_STATE, &[layout.cache_rows, layout.kv_row]);
     for s in &layout.slots {
-        b.declare(&slot_input(s.slot, "conv"), &[cfg.conv_k - 1, s.channels]);
+        b.declare(&slot_input(s.slot, "conv"), &[(cfg.conv_k - 1) * s.channels]);
     }
 
     let x = b.input(X_INPUT)?;
@@ -1103,7 +1765,30 @@ pub fn build_chunk_graph_opts(
             let msgs = match &bank {
                 Some((bb, out)) => {
                     let key = format!("blk.{}.loop_msg_query.weight", a.layer);
-                    Some(b.mix_key(bb, out, &key)?)
+                    if b.ink2_fused_enabled() && bb.len() == 1 && d <= 3072 && d.is_multiple_of(4) {
+                        let q = b.w(&key, false)?;
+                        let (q0, q1, q2, q3) = (
+                            q.narrow(0, 0, 1),
+                            q.narrow(0, 1, 1),
+                            q.narrow(0, 2, 1),
+                            q.narrow(0, 3, 1),
+                        );
+                        let res_scale = 1.0f32 / (d as f32).sqrt();
+                        let mut attrs = Vec::with_capacity(16);
+                        attrs.extend_from_slice(&(d as i32).to_le_bytes());
+                        attrs.extend_from_slice(&1e-6f32.to_le_bytes());
+                        attrs.extend_from_slice(&res_scale.to_le_bytes());
+                        attrs.extend_from_slice(&(t as i32).to_le_bytes());
+                        let buf = b.s.custom_op_packed(
+                            "ink2.ar_mix_4q",
+                            attrs,
+                            &[&bb[0], out, &q0, &q1, &q2, &q3],
+                            f32s(&[4, t, d]),
+                        );
+                        Some(LoopMsgs::Packed(buf))
+                    } else {
+                        Some(LoopMsgs::Separate(b.mix_key_vec(bb, out, &key, None)?))
+                    }
                 }
                 None => None,
             };
@@ -1113,8 +1798,7 @@ pub fn build_chunk_graph_opts(
     }
 
     let q = b.w("output_res_query.weight", false)?;
-    let m = b.mix(&blocks, &cur, &q);
-    let mut hfin = b.pick(&m, 0);
+    let mut hfin = b.mix_vec(&blocks, &cur, &q, None).pop().unwrap();
     if !shape.all_logits {
         let last = b.input(LAST_INPUT)?;
         hfin = rlx_expr!(hfin.gather(last, 0));
@@ -1139,12 +1823,13 @@ pub fn build_chunk_graph_opts(
         let (kh, vh) = (r.k.reshape(hm), r.v.reshape(hm));
         new_k.push(b.pad_row(&kh, nr, hd));
         new_v.push(b.pad_row(&vh, nr, hd));
-        let tails: Vec<Tensor> = r
-            .conv
-            .iter()
-            .map(|xx| rlx_expr!(xx.gather(tail, 0)))
-            .collect();
-        parts.push(flat(&cat(&tails.iter().collect::<Vec<_>>(), 1)));
+        for c in &r.conv {
+            let tail_t = match c {
+                ConvTail::Ready(t) => t.clone(),
+                ConvTail::HistoryPlusX(xx) => rlx_expr!(xx.gather(tail, 0)),
+            };
+            parts.push(flat(&tail_t));
+        }
     }
     let out = cat(&parts.iter().collect::<Vec<_>>(), 1);
     let out_k = cat(&new_k.iter().collect::<Vec<_>>(), 0);

@@ -357,7 +357,7 @@ impl Inkling2Model {
                     so.row as u32,
                     shape.cap(so.kind) as u32,
                     so.kv_heads as u32,
-                    u32::from(so.kind == Kind::Swa),
+                    u32::from(so.kind == Kind::Swa) | (u32::from(built.1.token_major_kv) << 1),
                 ]
             })
             .collect();
@@ -580,7 +580,11 @@ impl Inkling2Model {
                                 Kind::Full => self.pos + j,
                             };
                             for h in 0..so.kv_heads {
-                                let row = so.row + h * cap + p;
+                                let row = if layout.token_major_kv {
+                                    so.row + p * so.kv_heads + h
+                                } else {
+                                    so.row + h * cap + p
+                                };
                                 let src = so.new_row + j * so.kv_heads + h;
                                 if !graph.feed_kv_row(src, row, w) {
                                     ok = false;
@@ -606,7 +610,11 @@ impl Inkling2Model {
                         Kind::Full => self.pos + j,
                     };
                     for h in 0..so.kv_heads {
-                        let row = so.row + h * cap + p;
+                        let row = if layout.token_major_kv {
+                            so.row + p * so.kv_heads + h
+                        } else {
+                            so.row + h * cap + p
+                        };
                         let src = so.new_row + j * so.kv_heads + h;
                         k[row * w..(row + 1) * w].copy_from_slice(&nk[src * w..][..w]);
                         v[row * w..(row + 1) * w].copy_from_slice(&nv[src * w..][..w]);
