@@ -6,13 +6,14 @@
 //! Canonical OpenAI HTTP server for RLX chat LMs (`RegistryBackend`).
 //!
 //! ```sh
-//! cargo run -p rlx-openai --release --features laguna,macos-gpu -- \
-//!   --host 127.0.0.1 --port 8080 \
-//!   --engine qwen3 --weights /path/qwen3 --model-id qwen3 --device metal \
-//!   --engine laguna --weights /path/Laguna.gguf --tokenizer-dir /path/tok \
-//!     --model-id laguna --device metal
+//! cargo run -p rlx-openai --release --features inkling2,qwen4exp,rocm -- \
+//!   --host 100.96.27.32 --port 8301 \
+//!   --engine inkling2 --weights /path/Inkling-2-Mini.gguf --model-id inkling2 --device rocm \
+//!   --engine qwen4exp --weights /path/Qwen4-35B-A3B-00001-of-00002.gguf \
+//!     --model-id qwen4exp --device rocm --ple-ram --host-embed
 //! ```
 
+mod adapters;
 mod load;
 
 use anyhow::{Context, Result, bail};
@@ -27,9 +28,10 @@ fn print_help() {
 Usage:
   rlx-openai [--host HOST] [--port N] [--max-tokens N] [--number-format FMT] \\
     --engine KIND --weights PATH [--tokenizer-dir DIR] [--model-id ID] \\
-      [--device cpu|metal|mlx|…] [--eos IDS] \\
+      [--device cpu|cuda|rocm|metal|mlx|…] [--eos IDS] \\
       [--continuous-batching] [--fused] [--max-batch N] [--batch-tokens N] [--kv-bits N] \\
-      [--prompt-cache-mb N] \\
+      [--prompt-cache-mb N] [--prefill-chunk N] \\
+      [--ple-table PATH] [--ple-ram] [--host-embed] [--single-sequence] \\
     [--engine KIND …]
 
 Kinds enabled in this build: {}
@@ -37,8 +39,15 @@ Kinds enabled in this build: {}
 --number-format FMT (f32, f16, bf16, f8, f6, f4, fNeXmY, …) applies to every
 engine in the process.
 
-Shared flags may appear anywhere. Per-engine flags apply to the preceding
-`--engine` until the next `--engine`.
+Per-engine flags apply to the preceding `--engine` until the next `--engine`:
+  --prefill-chunk N   Prefill positions per step (inkling2, qwen4exp).
+  --ple-table PATH    Explicit n-gram table GGUF shard (qwen4exp).
+  --ple-ram           Keep per_layer_token_embd.weight in host RAM (qwen4exp).
+  --host-embed        Keep token_embd.weight in host RAM (qwen4exp).
+  --single-sequence   Keep GatedDeltaNet scan state in-place on CPU/Metal/wgpu;
+                      forbids reset() after the first request (qwen4exp).
+
+Shared flags may appear anywhere.
 
 Prefer this binary over per-crate `--serve` / the Qwen3-only `rlx-serve` bin.
 ",
@@ -209,6 +218,50 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, Vec<EngineSpec>)> 
                     .ok_or_else(|| anyhow::anyhow!("--kv-bits must follow --engine KIND"))?;
                 spec.kv_bits = n;
             }
+            "--ple-table" => {
+                i += 1;
+                let path = args
+                    .get(i)
+                    .cloned()
+                    .context("--ple-table requires PATH")?;
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--ple-table must follow --engine KIND"))?;
+                spec.ple_table = Some(path.into());
+            }
+            "--ple-ram" => {
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--ple-ram must follow --engine KIND"))?;
+                spec.ple_ram = true;
+            }
+            "--host-embed" => {
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--host-embed must follow --engine KIND"))?;
+                spec.host_embed = true;
+            }
+            "--single-sequence" => {
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--single-sequence must follow --engine KIND"))?;
+                spec.single_sequence = true;
+            }
+            "--prefill-chunk" => {
+                i += 1;
+                let n: usize = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--prefill-chunk requires a value"))?
+                    .parse()
+                    .context("--prefill-chunk")?;
+                if n == 0 {
+                    bail!("--prefill-chunk must be >= 1");
+                }
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--prefill-chunk must follow --engine KIND"))?;
+                spec.prefill_chunk = Some(n);
+            }
             other => bail!("unknown arg {other} (see --help)"),
         }
         i += 1;
@@ -221,8 +274,16 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, Vec<EngineSpec>)> 
     Ok((host, port, max_tokens, engines))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(16 * 1024 * 1024)
+        .build()
+        .context("building Tokio runtime")?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         print_help();

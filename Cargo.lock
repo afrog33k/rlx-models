@@ -10259,6 +10259,7 @@ version = "0.2.20"
 dependencies = [
  "anyhow",
  "rlx-gemma",
+ "rlx-inkling",
  "rlx-kimi-k3",
  "rlx-laguna",
  "rlx-lfm",
@@ -10266,6 +10267,7 @@ dependencies = [
  "rlx-models-core",
  "rlx-qwen3",
  "rlx-qwen35",
+ "rlx-qwen4exp",
  "rlx-runtime",
  "rlx-serve",
  "rlx-text",

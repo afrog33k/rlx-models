@@ -15,7 +15,7 @@ readme = "README.md"
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 rlx-serve = { workspace = true }
-rlx-core = { workspace = true }
+rlx-core = { workspace = true, features = ["tokenizer"] }
 rlx-text = { workspace = true }
 rlx-runtime = { workspace = true }
 rlx-qwen3 = { workspace = true }
@@ -26,6 +26,8 @@ rlx-gemma = { workspace = true, optional = true }
 rlx-llama32 = { workspace = true, optional = true }
 rlx-lfm = { workspace = true, optional = true }
 rlx-kimi-k3 = { workspace = true, optional = true }
+rlx-inkling = { workspace = true, optional = true }
+rlx-qwen4exp = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -35,8 +37,19 @@ gemma = ["dep:rlx-gemma"]
 llama32 = ["dep:rlx-llama32"]
 lfm = ["dep:rlx-lfm"]
 kimi-k3 = ["dep:rlx-kimi-k3"]
+inkling2 = ["dep:rlx-inkling"]
+qwen4exp = ["dep:rlx-qwen4exp"]
 # All chat LM engines known to this binary.
-all-engines = ["laguna", "qwen35", "gemma", "llama32", "lfm", "kimi-k3"]
+all-engines = [
+    "laguna",
+    "qwen35",
+    "gemma",
+    "llama32",
+    "lfm",
+    "kimi-k3",
+    "inkling2",
+    "qwen4exp",
+]
 metal = [
     "rlx-qwen3/metal",
     "rlx-runtime/metal",
@@ -46,6 +59,8 @@ metal = [
     "rlx-llama32?/metal",
     "rlx-lfm?/metal",
     "rlx-kimi-k3?/metal",
+    "rlx-inkling?/metal",
+    "rlx-qwen4exp?/metal",
 ]
 mlx = [
     "rlx-qwen3/mlx",
@@ -56,6 +71,8 @@ mlx = [
     "rlx-llama32?/mlx",
     "rlx-lfm?/mlx",
     "rlx-kimi-k3?/mlx",
+    "rlx-inkling?/mlx",
+    "rlx-qwen4exp?/mlx",
 ]
 cuda = [
     "rlx-qwen3/cuda",
@@ -66,6 +83,20 @@ cuda = [
     "rlx-llama32?/cuda",
     "rlx-lfm?/cuda",
     "rlx-kimi-k3?/cuda",
+    "rlx-inkling?/cuda",
+    "rlx-qwen4exp?/cuda",
+]
+# Note: rlx-laguna does not define a `rocm` feature, so it is omitted here.
+rocm = [
+    "rlx-qwen3/rocm",
+    "rlx-runtime/rocm",
+    "rlx-qwen35?/rocm",
+    "rlx-gemma?/rocm",
+    "rlx-llama32?/rocm",
+    "rlx-lfm?/rocm",
+    "rlx-kimi-k3?/rocm",
+    "rlx-inkling?/rocm",
+    "rlx-qwen4exp?/rocm",
 ]
 gpu = [
     "rlx-qwen3/gpu",
@@ -76,6 +107,8 @@ gpu = [
     "rlx-llama32?/gpu",
     "rlx-lfm?/gpu",
     "rlx-kimi-k3?/gpu",
+    "rlx-inkling?/gpu",
+    "rlx-qwen4exp?/gpu",
 ]
 coreml = [
     "rlx-qwen3/coreml",
@@ -84,9 +117,13 @@ coreml = [
     "rlx-qwen35?/coreml",
     "rlx-gemma?/coreml",
     "rlx-llama32?/coreml",
+    "rlx-inkling?/coreml",
+    "rlx-qwen4exp?/coreml",
 ]
+nvidia-gpu = ["cuda"]
+amd-gpu = ["rocm"]
 macos-gpu = ["metal", "mlx", "gpu", "coreml"]
-all-backends = ["metal", "mlx", "cuda", "gpu", "coreml"]
+all-backends = ["metal", "mlx", "cuda", "rocm", "gpu", "coreml"]
 
 [[bin]]
 name = "rlx-openai"
