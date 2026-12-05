@@ -38,9 +38,9 @@
 
 use crate::inkling2::config::Inkling2Config;
 use crate::inkling2::flow::{
-    ChunkGraph, ChunkLayout, ChunkShape, K_STATE, Kind, LAST_INPUT, OUT_K, OUT_PACKED, OUT_V,
-    RAW_INPUT, TABLES, TAIL_INPUT, TAU_INPUT, V_STATE, X_INPUT, build_chunk_graph_opts,
-    slot_input, table_input,
+    ChunkGraph, ChunkLayout, ChunkShape, K_STATE, KV_LEN_INPUT, Kind, LAST_INPUT, OUT_K,
+    OUT_PACKED, OUT_V, RAW_INPUT, TABLES, TAIL_INPUT, TAU_INPUT, V_STATE, X_INPUT,
+    build_chunk_graph_with_gqa, gqa_decode_attn_supported, slot_input, table_input,
 };
 use crate::inkling2::source::Inkling2Source;
 use anyhow::{Result, bail};
@@ -131,6 +131,7 @@ pub struct Inkling2Model {
     /// Graphs whose state handles are registered (bound at least once).
     registered: std::collections::HashSet<ChunkShape>,
     resident_ok: bool,
+    linear_swa_kv: bool,
     /// Position held by each row, per kind (`None` = empty).
     rows: HashMap<Kind, Vec<Option<usize>>>,
     /// Pre-formatted `slot.{i}.conv` input names and `table` input names.
@@ -181,11 +182,22 @@ impl Inkling2Model {
             }
         }
         let scope = format!("inkling2:{}", source.path().display());
+        let fused_disabled = matches!(
+            std::env::var("RLX_INKLING_FUSED_OPS").as_deref(),
+            Ok("0") | Ok("false") | Ok("off")
+        );
+        let linear_swa_kv =
+            opts.device == Device::Cuda && gqa_decode_attn_supported(&cfg, !fused_disabled);
+        let cap_swa = if linear_swa_kv {
+            opts.context
+        } else {
+            cfg.window.min(opts.context)
+        };
         let probe = ChunkLayout::new(
             &cfg,
             ChunkShape {
                 t: 1,
-                cap_swa: cfg.window.min(opts.context),
+                cap_swa,
                 cap_full: opts.context,
                 all_logits: false,
             },
@@ -227,6 +239,7 @@ impl Inkling2Model {
             kv_row: probe.kv_row,
             registered: Default::default(),
             resident_ok,
+            linear_swa_kv,
             rows: HashMap::new(),
             conv_names,
             table_names,
@@ -292,6 +305,7 @@ impl Inkling2Model {
 
     fn cap(&self, kind: Kind) -> usize {
         match kind {
+            Kind::Swa if self.linear_swa_kv => self.opts.context,
             Kind::Swa => self.cfg.window.min(self.opts.context),
             Kind::Full => self.opts.context,
         }
@@ -342,7 +356,13 @@ impl Inkling2Model {
         );
         let fused_gpu_ops =
             matches!(self.opts.device, Device::Cuda | Device::Rocm) && !fused_disabled;
-        let chunk = build_chunk_graph_opts(&self.cfg, &self.source, shape, fused_gpu_ops)?;
+        let chunk = build_chunk_graph_with_gqa(
+            &self.cfg,
+            &self.source,
+            shape,
+            fused_gpu_ops,
+            self.linear_swa_kv,
+        )?;
         let device = self.opts.device;
         let built = rlx_runtime::with_param_sharing_scope(&self.scope, || {
             compile_chunk(chunk, device, &self.source)
@@ -352,12 +372,13 @@ impl Inkling2Model {
             .slots
             .iter()
             .map(|so| {
+                let is_swa_ring = so.kind == Kind::Swa && !built.1.linear_swa_kv;
                 [
                     so.new_row as u32,
                     so.row as u32,
                     shape.cap(so.kind) as u32,
                     so.kv_heads as u32,
-                    u32::from(so.kind == Kind::Swa) | (u32::from(built.1.token_major_kv) << 1),
+                    u32::from(is_swa_ring) | (u32::from(built.1.token_major_kv) << 1),
                 ]
             })
             .collect();
@@ -466,54 +487,58 @@ impl Inkling2Model {
         let t_res0 = profile_host.then(std::time::Instant::now);
         let resident = self.make_resident(shape)?;
         let t_tbl0 = profile_host.then(std::time::Instant::now);
+        let uses_kv_len = self.graphs[&shape].1.uses_kv_len;
         let active_kinds: Vec<Kind> = [Kind::Swa, Kind::Full]
             .into_iter()
             .filter(|k| self.table_bufs.contains_key(k))
             .collect();
-        for &kind in &active_kinds {
-            let rows = &self.rows[&kind];
-            let cap = rows.len();
-            let valid_cols = self.pos.min(cap);
-            let ext = self.extent[&kind];
-            let cols = cap + t;
-            let need = t * cols;
-            let [mask, rel, keep] = self.table_bufs.get_mut(&kind).unwrap();
-            mask.resize(need, MASKED);
-            mask[..need].fill(MASKED);
-            rel.resize(need, 0.0);
-            rel[..need].fill(0.0);
-            keep.resize(need, 0.0);
-            keep[..need].fill(0.0);
+        if !uses_kv_len {
+            for &kind in &active_kinds {
+                let rows = &self.rows[&kind];
+                let cap = rows.len();
+                let valid_cols = self.pos.min(cap);
+                let ext = self.extent[&kind];
+                let cols = cap + t;
+                let need = t * cols;
+                let [mask, rel, keep] = self.table_bufs.get_mut(&kind).unwrap();
+                mask.resize(need, MASKED);
+                mask[..need].fill(MASKED);
+                rel.resize(need, 0.0);
+                rel[..need].fill(0.0);
+                keep.resize(need, 0.0);
+                keep[..need].fill(0.0);
 
-            for i in 0..t {
-                let pq = self.pos + i;
-                let row_off = i * cols;
-                for (c, pk_opt) in rows[..valid_cols].iter().enumerate() {
-                    let Some(pk) = *pk_opt else { continue };
-                    if pk > pq || (kind == Kind::Swa && pq - pk >= window) {
-                        continue;
+                for i in 0..t {
+                    let pq = self.pos + i;
+                    let row_off = i * cols;
+                    for (c, pk_opt) in rows[..valid_cols].iter().enumerate() {
+                        let Some(pk) = *pk_opt else { continue };
+                        if pk > pq || (kind == Kind::Swa && pq - pk >= window) {
+                            continue;
+                        }
+                        let dist = pq - pk;
+                        let o = row_off + c;
+                        mask[o] = 0.0;
+                        rel[o] = dist.min(ext - 1) as f32;
+                        keep[o] = if dist < ext { 1.0 } else { 0.0 };
                     }
-                    let dist = pq - pk;
-                    let o = row_off + c;
-                    mask[o] = 0.0;
-                    rel[o] = dist.min(ext - 1) as f32;
-                    keep[o] = if dist < ext { 1.0 } else { 0.0 };
-                }
-                let start = if kind == Kind::Swa {
-                    (i + 1).saturating_sub(window)
-                } else {
-                    0
-                };
-                for j in start..=i {
-                    let dist = i - j;
-                    let o = row_off + cap + j;
-                    mask[o] = 0.0;
-                    rel[o] = dist.min(ext - 1) as f32;
-                    keep[o] = if dist < ext { 1.0 } else { 0.0 };
+                    let start = if kind == Kind::Swa {
+                        (i + 1).saturating_sub(window)
+                    } else {
+                        0
+                    };
+                    for j in start..=i {
+                        let dist = i - j;
+                        let o = row_off + cap + j;
+                        mask[o] = 0.0;
+                        rel[o] = dist.min(ext - 1) as f32;
+                        keep[o] = if dist < ext { 1.0 } else { 0.0 };
+                    }
                 }
             }
         }
 
+        let kv_len_bits = [f32::from_bits((self.pos + 1) as u32)];
         let mut inputs: Vec<(&str, &[f32])> = vec![
             (X_INPUT, &x),
             (RAW_INPUT, &raw),
@@ -523,11 +548,15 @@ impl Inkling2Model {
         if !shape.all_logits {
             inputs.push((LAST_INPUT, &last));
         }
-        for &kind in &active_kinds {
-            let names = &self.table_names[&kind];
-            let bufs = &self.table_bufs[&kind];
-            for (name, data) in names.iter().zip(bufs.iter()) {
-                inputs.push((name.as_str(), data.as_slice()));
+        if uses_kv_len {
+            inputs.push((KV_LEN_INPUT, &kv_len_bits));
+        } else {
+            for &kind in &active_kinds {
+                let names = &self.table_names[&kind];
+                let bufs = &self.table_bufs[&kind];
+                for (name, data) in names.iter().zip(bufs.iter()) {
+                    inputs.push((name.as_str(), data.as_slice()));
+                }
             }
         }
         for (s, name) in self.slots.iter().zip(&self.conv_names) {
@@ -576,8 +605,8 @@ impl Inkling2Model {
                         let cap = shape.cap(so.kind);
                         for j in 0..n {
                             let p = match so.kind {
-                                Kind::Swa => (self.pos + j) % cap,
-                                Kind::Full => self.pos + j,
+                                Kind::Swa if !layout.linear_swa_kv => (self.pos + j) % cap,
+                                Kind::Swa | Kind::Full => self.pos + j,
                             };
                             for h in 0..so.kv_heads {
                                 let row = if layout.token_major_kv {
@@ -606,8 +635,8 @@ impl Inkling2Model {
                 let cap = shape.cap(so.kind);
                 for j in 0..n {
                     let p = match so.kind {
-                        Kind::Swa => (self.pos + j) % cap,
-                        Kind::Full => self.pos + j,
+                        Kind::Swa if !layout.linear_swa_kv => (self.pos + j) % cap,
+                        Kind::Swa | Kind::Full => self.pos + j,
                     };
                     for h in 0..so.kv_heads {
                         let row = if layout.token_major_kv {
@@ -634,8 +663,8 @@ impl Inkling2Model {
             for i in 0..n {
                 let p = self.pos + i;
                 let row = match kind {
-                    Kind::Swa => p % cap,
-                    Kind::Full => p,
+                    Kind::Swa if !self.linear_swa_kv => p % cap,
+                    Kind::Swa | Kind::Full => p,
                 };
                 rows[row] = Some(p);
             }

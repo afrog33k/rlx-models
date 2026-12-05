@@ -57,6 +57,10 @@ const OP_CAUSAL_CONV_RESIDUAL: &str = "rlx.causal_conv_residual";
 const OP_L2_ROW_CLIP: &str = "rlx.l2_row_clip";
 const OP_SOFTCAP_SWIGLU: &str = "rlx.softcap_swiglu";
 const OP_TANH_GATE_BLEND: &str = "rlx.tanh_gate_blend";
+const OP_KV_APPEND_RING: &str = "inkling2.kv_append_ring";
+
+const KREG_GQA_FLAG_FUSED_REL_BIAS: u32 = 1 << 0;
+const KREG_GQA_FLAG_HAS_GATE: u32 = 1 << 1;
 
 struct InklingCustomOpIr {
     name: &'static str,
@@ -86,6 +90,7 @@ const INK2_FUSED_CUSTOM_OPS: &[(&str, usize)] = &[
     ("ink2.sconv4_y", 3),
     ("ink2.sconv4_shift", 2),
     ("ink2.sconv4_tail3", 3),
+    ("ink2.gqa_decode_attn", 7),
     ("ink2.gqa_verify_attn", 8),
     ("ink2.gqa_prompt_attn", 8),
     ("ink2.qkv_segmented", 4),
@@ -114,6 +119,10 @@ fn ensure_inkling_fused_ops_registered() {
         for &(name, n_inputs) in INK2_FUSED_CUSTOM_OPS {
             register_op(std::sync::Arc::new(InklingCustomOpIr { name, n_inputs }));
         }
+        register_op(std::sync::Arc::new(InklingCustomOpIr {
+            name: OP_KV_APPEND_RING,
+            n_inputs: 2,
+        }));
     });
 }
 
@@ -124,6 +133,9 @@ pub const RAW_INPUT: &str = "raw";
 pub const TAU_INPUT: &str = "tau";
 pub const TAIL_INPUT: &str = "conv_tail_idx";
 pub const LAST_INPUT: &str = "last_idx";
+/// 1-element scalar (`[1]` F32 whose 4 bytes carry `i32` `kv_len = pos + 1`)
+/// for `ink2.gqa_decode_attn` (`d_kv_len`).
+pub const KV_LEN_INPUT: &str = "kv_len";
 /// Additive mask, relative-bias distance index and in-extent flag, per kind.
 pub const TABLES: [&str; 3] = ["mask", "rel", "keep"];
 
@@ -232,6 +244,12 @@ pub struct ChunkLayout {
     /// When true, `K_STATE` / `V_STATE` slots are stored token-major (`[cap, kv, hd]`)
     /// instead of head-major (`[kv, cap, hd]`).
     pub token_major_kv: bool,
+    /// When true, sliding-window slots store rows linearly at `pos` (capacity
+    /// `opts.context`) rather than modulo `window`, as `ink2.gqa_decode_attn` requires.
+    pub linear_swa_kv: bool,
+    /// When true (`t == 1` with `ink2.gqa_decode_attn`), the graph reads [`KV_LEN_INPUT`]
+    /// and skips the `[t, cap + t]` `mask` / `rel` / `keep` table inputs.
+    pub uses_kv_len: bool,
 }
 
 impl ChunkLayout {
@@ -271,6 +289,8 @@ impl ChunkLayout {
             slots,
             total: off,
             token_major_kv: false,
+            linear_swa_kv: false,
+            uses_kv_len: false,
         }
     }
 }
@@ -343,6 +363,31 @@ struct Builder<'a> {
     cache_row: HashMap<usize, usize>,
     kv_row: usize,
     fused_gpu_ops: bool,
+    gqa_decode_attn: bool,
+}
+
+fn env_nonempty_enabled(key: &str) -> bool {
+    std::env::var(key)
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false)
+}
+
+/// True when `RLX_CUDA_INK2_FUSED_LIB`, `RLX_CUDA_GQA_ATTN_LIB`, and
+/// `fused_gpu_ops` are active and every layer's attention geometry matches
+/// `libkreg_gqa_attn_*` (`hd == 128`, `kv in {2, 4, 8}`, `h == 3 * kv`).
+pub fn gqa_decode_attn_supported(cfg: &Inkling2Config, fused_gpu_ops: bool) -> bool {
+    if !fused_gpu_ops
+        || !env_nonempty_enabled("RLX_CUDA_INK2_FUSED_LIB")
+        || !env_nonempty_enabled("RLX_CUDA_GQA_ATTN_LIB")
+    {
+        return false;
+    }
+    let max_hd = cfg.head_dim.iter().copied().max().unwrap_or(0);
+    max_hd == 128
+        && (0..cfg.layers).all(|l| {
+            let (h, kv, hd) = (cfg.heads[l], cfg.kv_heads[l], cfg.head_dim[l]);
+            hd == 128 && matches!(kv, 2 | 4 | 8) && h == kv * 3
+        })
 }
 
 impl Builder<'_> {
@@ -389,10 +434,24 @@ impl Builder<'_> {
     }
 
     fn ink2_fused_enabled(&self) -> bool {
-        self.fused_gpu_ops
-            && std::env::var("RLX_CUDA_INK2_FUSED_LIB")
-                .map(|v| !v.is_empty() && v != "0")
-                .unwrap_or(false)
+        self.fused_gpu_ops && env_nonempty_enabled("RLX_CUDA_INK2_FUSED_LIB")
+    }
+
+    fn gqa_decode_attn_enabled(&self) -> bool {
+        self.gqa_decode_attn && self.ink2_fused_enabled()
+    }
+
+    /// Emit a placeholder node later lowered to `Op::KvAppend { axis: 0, pos }`
+    /// so the new decode K/V row lands at `ring_last_slot` in-place inside the
+    /// resident ring without copying `[cap, kv, hd]`.
+    fn kv_append_ring(&mut self, cache: &Tensor, row: &Tensor, pos: usize) -> Tensor {
+        let sh = dims(cache);
+        self.s.custom_op_packed(
+            OP_KV_APPEND_RING,
+            (pos as u32).to_le_bytes().to_vec(),
+            &[cache, row],
+            f32s(&sh),
+        )
     }
 
     /// Cached packed `U8` weight param for a packed linear projection, if packed.
@@ -1242,12 +1301,9 @@ fn attention(
     let n = b.shape.cap(kind) + t;
     let w = |s: &str| format!("blk.{l}.{s}");
     let cap = b.shape.cap(kind);
-    let cache_k = b.cache(K_STATE, app.slot, cap, kv, hd)?; // [kv, cap, hd]
+    let cache_k = b.cache(K_STATE, app.slot, cap, kv, hd)?; // [cap, kv, hd] or [kv, cap, hd]
     let cache_v = b.cache(V_STATE, app.slot, cap, kv, hd)?;
     let state = b.input(&slot_input(app.slot, "conv"))?;
-    let mask = b.input(&table_input(kind, "mask"))?;
-    let rel_idx = b.input(&table_input(kind, "rel"))?;
-    let keep = b.input(&table_input(kind, "keep"))?;
     let km = cfg.conv_k - 1;
     let (st_k, st_v, st_o) = (
         state.narrow(0, 0, km * kvw).reshape([km as i64, kvw as i64]),
@@ -1322,7 +1378,14 @@ fn attention(
     let flat = [ti, kvw as i64];
     let (k_new, v_new) = (k3.reshape(flat), v3.reshape(flat));
     let groups = h / kv.max(1);
-    let use_fused_attn = b.ink2_fused_enabled()
+    let use_gqa_decode = b.gqa_decode_attn_enabled()
+        && t == 1
+        && hd == 128
+        && hd == b.kv_row
+        && matches!(kv, 2 | 4 | 8)
+        && h == kv * 3;
+    let use_fused_attn = !use_gqa_decode
+        && b.ink2_fused_enabled()
         && h.is_multiple_of(kv)
         && hd <= 128
         && (hd & 3) == 0
@@ -1331,7 +1394,42 @@ fn attention(
         } else {
             t * groups <= 64 && n <= 12288
         };
-    let o = if use_fused_attn {
+    let o = if use_gqa_decode {
+        let ring_last_slot = cap - 1;
+        let k_ring = b.kv_append_ring(&cache_k, &k3, ring_last_slot);
+        let v_ring = b.kv_append_ring(&cache_v, &v3, ring_last_slot);
+        let proj_pad = b.w_rel_bias_pad(&w("attn_rel_bias.weight"))?;
+        let ext = dims(&proj_pad)[1] as i64 - 1;
+        let r_flat = r3.reshape([h as i64, dri]);
+        let tab = rlx_expr!(r_flat @ proj_pad).reshape([hi, ext + 1]);
+        let kv_len = b.input(KV_LEN_INPUT)?;
+        let win = if kind == Kind::Swa {
+            cfg.window as i32
+        } else {
+            0
+        };
+        let qk_scale = 1.0f32 / (hd as f32).sqrt();
+        let flags = KREG_GQA_FLAG_FUSED_REL_BIAS | KREG_GQA_FLAG_HAS_GATE;
+        let mut attrs = Vec::with_capacity(36);
+        attrs.extend_from_slice(&(h as u32).to_le_bytes());
+        attrs.extend_from_slice(&(kv as u32).to_le_bytes());
+        attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+        attrs.extend_from_slice(&(ring_last_slot as i32).to_le_bytes());
+        attrs.extend_from_slice(&(cap as i32).to_le_bytes());
+        attrs.extend_from_slice(&(ext as i32).to_le_bytes());
+        attrs.extend_from_slice(&win.to_le_bytes());
+        attrs.extend_from_slice(&qk_scale.to_le_bytes());
+        attrs.extend_from_slice(&flags.to_le_bytes());
+        b.s.custom_op_packed(
+            "ink2.gqa_decode_attn",
+            attrs,
+            &[&q3, &k_ring, &v_ring, &tab, &sinks, &gate, &kv_len],
+            f32s(&[1, h * hd]),
+        )
+    } else if use_fused_attn {
+        let mask = b.input(&table_input(kind, "mask"))?;
+        let rel_idx = b.input(&table_input(kind, "rel"))?;
+        let keep = b.input(&table_input(kind, "keep"))?;
         let kf = cat(&[&cache_k, &k3], 0);
         let vf = cat(&[&cache_v, &v3], 0);
         let th_i = (t * h) as i64;
@@ -1361,6 +1459,9 @@ fn attention(
             f32s(&[t, h * hd]),
         )
     } else {
+        let mask = b.input(&table_input(kind, "mask"))?;
+        let rel_idx = b.input(&table_input(kind, "rel"))?;
+        let keep = b.input(&table_input(kind, "keep"))?;
         let (cache_k, cache_v) = if b.ink2_fused_enabled() {
             (cache_k.transpose([1, 0, 2]), cache_v.transpose([1, 0, 2]))
         } else {
@@ -1680,6 +1781,19 @@ pub fn build_chunk_graph_opts(
     shape: ChunkShape,
     fused_gpu_ops: bool,
 ) -> Result<ChunkGraph> {
+    let gqa_decode_attn = gqa_decode_attn_supported(cfg, fused_gpu_ops);
+    build_chunk_graph_with_gqa(cfg, src, shape, fused_gpu_ops, gqa_decode_attn)
+}
+
+/// Build the chunk graph with explicit control over both `fused_gpu_ops` and
+/// `ink2.gqa_decode_attn` (which is CUDA-only).
+pub fn build_chunk_graph_with_gqa(
+    cfg: &Inkling2Config,
+    src: &Inkling2Source,
+    shape: ChunkShape,
+    fused_gpu_ops: bool,
+    gqa_decode_attn: bool,
+) -> Result<ChunkGraph> {
     cfg.validate()?;
     if shape.t == 0 || shape.cap_swa == 0 || shape.cap_full == 0 {
         bail!("inkling2: chunk sizes must be positive, got {shape:?}");
@@ -1689,6 +1803,7 @@ pub fn build_chunk_graph_opts(
     }
     let (t, d) = (shape.t, cfg.hidden);
     let mut layout = ChunkLayout::new(cfg, shape);
+    let gqa_decode_attn = gqa_decode_attn && gqa_decode_attn_supported(cfg, fused_gpu_ops);
     let mut b = Builder {
         s: GraphScope::new("inkling2_chunk"),
         src,
@@ -1704,8 +1819,12 @@ pub fn build_chunk_graph_opts(
         cache_row: layout.slots.iter().map(|s| (s.slot, s.row)).collect(),
         kv_row: layout.kv_row,
         fused_gpu_ops,
+        gqa_decode_attn,
     };
+    let use_gqa_decode = b.gqa_decode_attn_enabled() && t == 1;
     layout.token_major_kv = b.ink2_fused_enabled();
+    layout.linear_swa_kv = b.gqa_decode_attn_enabled();
+    layout.uses_kv_len = use_gqa_decode;
     b.declare(X_INPUT, &[t, d]);
     b.declare(RAW_INPUT, &[t, 1]);
     b.declare(TAU_INPUT, &[t, 1]);
@@ -1713,10 +1832,14 @@ pub fn build_chunk_graph_opts(
     if !shape.all_logits {
         b.declare(LAST_INPUT, &[1]);
     }
-    for kind in [Kind::Swa, Kind::Full] {
-        if (0..cfg.layers).any(|l| Kind::of(cfg, l) == kind) {
-            for tb in TABLES {
-                b.declare(&table_input(kind, tb), &[t, shape.cap(kind) + t]);
+    if use_gqa_decode {
+        b.declare(KV_LEN_INPUT, &[1]);
+    } else {
+        for kind in [Kind::Swa, Kind::Full] {
+            if (0..cfg.layers).any(|l| Kind::of(cfg, l) == kind) {
+                for tb in TABLES {
+                    b.declare(&table_input(kind, tb), &[t, shape.cap(kind) + t]);
+                }
             }
         }
     }
@@ -1841,8 +1964,19 @@ pub fn build_chunk_graph_opts(
         ..
     } = b;
     s.set_outputs([out.id(), out_k.id(), out_v.id()]);
+    let mut graph = s.finish();
+    if use_gqa_decode {
+        for node in graph.nodes_mut() {
+            if let rlx_ir::Op::Custom { name, attrs, .. } = &node.op
+                && name == OP_KV_APPEND_RING
+            {
+                let pos = u32::from_le_bytes(attrs[0..4].try_into().unwrap()) as usize;
+                node.op = rlx_ir::Op::KvAppend { axis: 0, pos };
+            }
+        }
+    }
     Ok(ChunkGraph {
-        graph: s.finish(),
+        graph,
         params,
         packed,
         layout,
