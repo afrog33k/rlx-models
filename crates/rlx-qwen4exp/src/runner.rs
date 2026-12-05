@@ -238,6 +238,13 @@ pub struct Qwen4ExpRunner {
     layout: crate::decode::DecodeLayout,
     prefill_layout: Option<crate::decode::DecodeLayout>,
     kv_handles_dirty: bool,
+    scope: String,
+}
+
+fn next_param_scope(path: &Path) -> String {
+    static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_SCOPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("qwen4exp:{}:{id}", path.display())
 }
 
 impl Qwen4ExpRunner {
@@ -300,7 +307,8 @@ impl Qwen4ExpRunner {
                 scan,
                 dec_opts,
             )?;
-            let mut r = Self::assemble(cfg, &opts, cap, built, 1)?;
+            let scope = next_param_scope(path);
+            let mut r = Self::assemble(cfg, &opts, cap, built, 1, &scope)?;
             r.embed_host = embed_host;
             r
         };
@@ -320,10 +328,9 @@ impl Qwen4ExpRunner {
                 scan,
                 pre_opts,
             )?;
-            me.prefill = Some(Graph {
-                compiled: compile_built(model, opts.device)?,
-                chunk,
-            });
+            let compiled =
+                rlx_runtime::with_param_sharing_scope(&me.scope, || compile_built(model, opts.device))?;
+            me.prefill = Some(Graph { compiled, chunk });
             me.prefill_layout = Some(layout);
         }
 
@@ -393,7 +400,8 @@ impl Qwen4ExpRunner {
                 last_row_logits: false,
             },
         )?;
-        Self::assemble(cfg, &opts, cap, built, 1)
+        let scope = next_param_scope(Path::new("source"));
+        Self::assemble(cfg, &opts, cap, built, 1, &scope)
     }
 
     /// Like [`Self::from_source`], with a second source for the chunked
@@ -445,11 +453,11 @@ impl Qwen4ExpRunner {
                 last_row_logits: true,
             },
         )?;
-        let mut me = Self::assemble(cfg, &opts, cap, decode, 1)?;
-        me.prefill = Some(Graph {
-            compiled: compile_built(pmodel, opts.device)?,
-            chunk,
-        });
+        let scope = next_param_scope(Path::new("sources"));
+        let mut me = Self::assemble(cfg, &opts, cap, decode, 1, &scope)?;
+        let compiled =
+            rlx_runtime::with_param_sharing_scope(&me.scope, || compile_built(pmodel, opts.device))?;
+        me.prefill = Some(Graph { compiled, chunk });
         me.prefill_layout = Some(plarge);
         Ok(me)
     }
@@ -666,9 +674,11 @@ impl Qwen4ExpRunner {
         cap: usize,
         built: (rlx_flow::BuiltModel, crate::decode::DecodeLayout),
         chunk: usize,
+        scope: &str,
     ) -> Result<Self> {
         let (model, layout) = built;
-        let compiled = compile_built(model, opts.device)?;
+        let compiled =
+            rlx_runtime::with_param_sharing_scope(scope, || compile_built(model, opts.device))?;
         let scan = opts.scan.unwrap_or(ScanState::Portable);
         let names = DecodeNames::new(&cfg);
         let session = if chunk == 1 {
@@ -696,6 +706,7 @@ impl Qwen4ExpRunner {
             layout,
             prefill_layout: None,
             kv_handles_dirty: true,
+            scope: scope.to_string(),
         })
     }
 
