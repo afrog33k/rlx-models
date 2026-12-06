@@ -128,6 +128,7 @@ pub const LAST_ROW_INPUT: &str = "last_row";
 pub struct DecodeStepOpts {
     pub host_embed: bool,
     pub resident_kv: bool,
+    pub resident_conv: bool,
     pub last_row_logits: bool,
 }
 
@@ -137,6 +138,7 @@ pub struct DecodeLayout {
     /// Width of the leading logits / hidden / residual block.
     pub head_width: usize,
     /// Per linear layer, in layer order: `(offset, conv_width, scan_width)`.
+    /// `conv_width` is still recorded when `resident_conv` is true, and
     /// `scan_width` is 0 under [`ScanState::InPlace`].
     pub gdn: Vec<(usize, usize, usize)>,
     /// Per attention layer, in layer order: `(offset, kv_width)` — the `k` row
@@ -147,6 +149,15 @@ pub struct DecodeLayout {
     /// True when attention K/V rows are emitted as separate side outputs for
     /// resident GPU handle updates rather than packed into `outputs[0]`.
     pub resident_kv: bool,
+    /// True when GDN and PLE convolution states are emitted as separate side
+    /// outputs for resident GPU handle updates rather than packed into `outputs[0]`.
+    pub resident_conv: bool,
+    /// 1-based extra output `(k_idx, v_idx)` pairs per attention layer when `resident_kv`.
+    pub kv_out_indices: Vec<(usize, usize)>,
+    /// 1-based extra output index per GDN layer when `resident_conv`.
+    pub gdn_conv_out_indices: Vec<usize>,
+    /// 1-based extra output index per PLE layer when `resident_conv`.
+    pub ple_conv_out_indices: Vec<usize>,
     /// True when chunked logits projection slices only `LAST_ROW_INPUT`.
     pub last_row_logits: bool,
     /// Total packed width.
@@ -161,7 +172,7 @@ impl DecodeLayout {
         chunk: usize,
         scan_mode: ScanState,
     ) -> Self {
-        Self::build_with(cfg, per_token_head, chunk, scan_mode, false, false)
+        Self::build_with(cfg, per_token_head, chunk, scan_mode, false, false, false)
     }
 
     fn build_with(
@@ -170,6 +181,7 @@ impl DecodeLayout {
         chunk: usize,
         scan_mode: ScanState,
         resident_kv: bool,
+        resident_conv: bool,
         last_row_logits: bool,
     ) -> Self {
         let head_width = if last_row_logits && chunk > 1 {
@@ -183,11 +195,20 @@ impl DecodeLayout {
         let kv_w = cfg.num_key_value_heads * cfg.head_dim * chunk;
         let ple_w = cfg.ple_conv_state_len() * cfg.hc_dim();
         let mut off = head_width;
+        let mut next_side_out: usize = 1;
         let (mut gdn, mut attn, mut ple) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut kv_out_indices, mut gdn_conv_out_indices, mut ple_conv_out_indices) =
+            (Vec::new(), Vec::new(), Vec::new());
         for i in 0..cfg.num_hidden_layers {
             if cfg.ple_layer_index(i).is_some() {
-                ple.push((off, ple_w));
-                off += ple_w;
+                if resident_conv {
+                    ple_conv_out_indices.push(next_side_out);
+                    next_side_out += 1;
+                    ple.push((0, ple_w));
+                } else {
+                    ple.push((off, ple_w));
+                    off += ple_w;
+                }
             }
             match cfg.layer_kind(i) {
                 LayerKind::Linear => {
@@ -196,11 +217,20 @@ impl DecodeLayout {
                     } else {
                         scan_w
                     };
-                    gdn.push((off, conv_w, sw));
-                    off += conv_w + sw;
+                    if resident_conv {
+                        gdn_conv_out_indices.push(next_side_out);
+                        next_side_out += 1;
+                        gdn.push((0, conv_w, sw));
+                        off += sw;
+                    } else {
+                        gdn.push((off, conv_w, sw));
+                        off += conv_w + sw;
+                    }
                 }
                 LayerKind::Indexed => {
                     if resident_kv {
+                        kv_out_indices.push((next_side_out, next_side_out + 1));
+                        next_side_out += 2;
                         attn.push((0, kv_w));
                     } else {
                         attn.push((off, kv_w));
@@ -215,6 +245,10 @@ impl DecodeLayout {
             attn,
             ple,
             resident_kv,
+            resident_conv,
+            kv_out_indices,
+            gdn_conv_out_indices,
+            ple_conv_out_indices,
             last_row_logits,
             total: off,
         }
@@ -306,6 +340,7 @@ pub fn build_qwen4exp_step_flow_with(
         DecodeStepOpts {
             host_embed,
             resident_kv: false,
+            resident_conv: false,
             last_row_logits: false,
         },
     )
@@ -340,6 +375,7 @@ pub fn build_qwen4exp_step_flow_with_fused(
 ) -> Result<(BuiltModel, DecodeLayout)> {
     let host_embed = opts.host_embed;
     let resident_kv = opts.resident_kv && chunk == 1;
+    let resident_conv = opts.resident_conv && chunk == 1;
     let last_row_logits = opts.last_row_logits && chunk > 1 && matches!(output, OutputKind::Logits);
     cfg.validate()?;
     if chunk == 0 {
@@ -377,6 +413,7 @@ pub fn build_qwen4exp_step_flow_with_fused(
         chunk,
         scan_mode,
         resident_kv,
+        resident_conv,
         last_row_logits,
     );
 
@@ -495,8 +532,12 @@ pub fn build_qwen4exp_step_flow_with_fused(
                     emit_ple_with_state(emit, &prefix, x, emb, ple, Some(st_in), chunk_in)?;
                 x = out;
                 let next = next.expect("a PLE state in gives a state out");
-                let mut gb = HirMut::new(emit.hir());
-                packed.push(gb.reshape_(next, vec![1, ple_w as i64]));
+                if resident_conv {
+                    kv_side_sink.lock().unwrap().push(next);
+                } else {
+                    let mut gb = HirMut::new(emit.hir());
+                    packed.push(gb.reshape_(next, vec![1, ple_w as i64]));
+                }
             }
 
             // ── token mixer ──
@@ -533,7 +574,11 @@ pub fn build_qwen4exp_step_flow_with_fused(
                     )?;
                     let next = next.expect("a GDN state in gives a state out");
                     let mut gb = HirMut::new(emit.hir());
-                    packed.push(gb.reshape_(next.conv, vec![1, conv_w as i64]));
+                    if resident_conv {
+                        kv_side_sink.lock().unwrap().push(next.conv);
+                    } else {
+                        packed.push(gb.reshape_(next.conv, vec![1, conv_w as i64]));
+                    }
                     if scan_mode == ScanState::Portable {
                         packed.push(gb.reshape_(next.scan, vec![1, scan_w as i64]));
                     }
@@ -716,9 +761,24 @@ impl DecodeSession {
     /// Bytes of state moved in+out per token — the portability tax of threading
     /// state through I/O instead of mutating it in place.
     pub fn state_bytes(&self) -> usize {
-        let gdn: usize = self.gdn.iter().map(|(c, s)| c.len() + s.len()).sum();
-        let attn: usize = self.attn.iter().map(|(k, v)| k.len() + v.len()).sum();
-        let ple: usize = self.ple.iter().map(|v| v.len()).sum();
+        let gdn: usize = self
+            .gdn
+            .iter()
+            .map(|(c, s)| {
+                let c_len = if self.layout.resident_conv { 0 } else { c.len() };
+                c_len + s.len()
+            })
+            .sum();
+        let attn: usize = if self.layout.resident_kv {
+            0
+        } else {
+            self.attn.iter().map(|(k, v)| k.len() + v.len()).sum()
+        };
+        let ple: usize = if self.layout.resident_conv {
+            0
+        } else {
+            self.ple.iter().map(|v| v.len()).sum()
+        };
         (gdn + attn + ple + self.mask.len()) * 4
     }
 
@@ -871,17 +931,31 @@ impl DecodeSession {
         names: &'a DecodeNames,
         include_kv: bool,
     ) -> Vec<(&'a str, &'a [f32])> {
+        self.inputs_for_resident(cfg, names, include_kv, true)
+    }
+
+    pub fn inputs_for_resident<'a>(
+        &'a self,
+        cfg: &Qwen4ExpConfig,
+        names: &'a DecodeNames,
+        include_kv: bool,
+        include_conv: bool,
+    ) -> Vec<(&'a str, &'a [f32])> {
         let mut v: Vec<(&str, &[f32])> = Vec::new();
         let (mut gi, mut ai, mut pi) = (0usize, 0usize, 0usize);
         for i in 0..cfg.num_hidden_layers {
             if cfg.ple_layer_index(i).is_some() {
-                v.push((names.ple[pi].as_str(), self.ple[pi].as_slice()));
+                if include_conv {
+                    v.push((names.ple[pi].as_str(), self.ple[pi].as_slice()));
+                }
                 pi += 1;
             }
             match cfg.layer_kind(i) {
                 LayerKind::Linear => {
                     let (c, s) = &self.gdn[gi];
-                    v.push((names.gdn[gi][0].as_str(), c.as_slice()));
+                    if include_conv {
+                        v.push((names.gdn[gi][0].as_str(), c.as_slice()));
+                    }
                     if !s.is_empty() {
                         v.push((names.gdn[gi][1].as_str(), s.as_slice()));
                     }
@@ -906,6 +980,16 @@ impl DecodeSession {
     pub fn attn_cache(&self, layer_idx: usize) -> (&[f32], &[f32]) {
         let (k, v) = &self.attn[layer_idx];
         (k.as_slice(), v.as_slice())
+    }
+
+    /// Host-tracked GatedDeltaNet convolution window for linear layer `layer_idx`.
+    pub fn gdn_conv(&self, layer_idx: usize) -> &[f32] {
+        self.gdn[layer_idx].0.as_slice()
+    }
+
+    /// Host-tracked PLE convolution window for PLE layer `layer_idx`.
+    pub fn ple_conv(&self, layer_idx: usize) -> &[f32] {
+        self.ple[layer_idx].as_slice()
     }
 
     /// Host-tracked GatedDeltaNet scan state for linear layer `layer_idx`
@@ -935,13 +1019,19 @@ impl DecodeSession {
         }
         for (li, &(off, conv_w, scan_w)) in self.layout.gdn.iter().enumerate() {
             let (c, s) = &mut self.gdn[li];
-            c.copy_from_slice(&packed[off..off + conv_w]);
-            if scan_w > 0 {
-                s.copy_from_slice(&packed[off + conv_w..off + conv_w + scan_w]);
+            if !self.layout.resident_conv {
+                c.copy_from_slice(&packed[off..off + conv_w]);
+                if scan_w > 0 {
+                    s.copy_from_slice(&packed[off + conv_w..off + conv_w + scan_w]);
+                }
+            } else if scan_w > 0 {
+                s.copy_from_slice(&packed[off..off + scan_w]);
             }
         }
-        for (li, &(off, w)) in self.layout.ple.iter().enumerate() {
-            self.ple[li].copy_from_slice(&packed[off..off + w]);
+        if !self.layout.resident_conv {
+            for (li, &(off, w)) in self.layout.ple.iter().enumerate() {
+                self.ple[li].copy_from_slice(&packed[off..off + w]);
+            }
         }
         // The cache rows for this step's tokens go to slots `pos..pos+real`,
         // and the mask turns them on. Storing at `pos` rather than appending at
@@ -979,6 +1069,12 @@ impl DecodeSession {
             bail!(
                 "qwen4exp: DecodeSession::snapshot requires host-tracked KV \
                  (resident GPU KV handles cannot be rewound via DecodeSession alone)"
+            );
+        }
+        if self.layout.resident_conv {
+            bail!(
+                "qwen4exp: DecodeSession::snapshot requires host-tracked conv \
+                 (resident GPU conv handles cannot be rewound via DecodeSession alone)"
             );
         }
         Ok(DecodeSnapshot {
@@ -1152,5 +1248,36 @@ mod tests {
         s.commit(&packed).unwrap();
         s.commit(&packed).unwrap();
         assert!(s.commit(&packed).is_err());
+    }
+
+    #[test]
+    fn resident_kv_and_conv_drop_packed_states_and_assign_disjoint_side_outputs() {
+        let cfg = tiny_config(2048);
+        let layout = DecodeLayout::build_with(
+            &cfg,
+            cfg.vocab_size,
+            1,
+            ScanState::InPlace,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(layout.total, layout.head_width);
+        let mut indices: Vec<usize> = Vec::new();
+        indices.extend(layout.ple_conv_out_indices.iter().copied());
+        indices.extend(layout.gdn_conv_out_indices.iter().copied());
+        for &(k, v) in &layout.kv_out_indices {
+            indices.push(k);
+            indices.push(v);
+        }
+        indices.sort_unstable();
+        let expected: Vec<usize> = (1..=indices.len()).collect();
+        assert_eq!(indices, expected);
+        assert_eq!(layout.ple_conv_out_indices.len(), layout.ple.len());
+        assert_eq!(layout.gdn_conv_out_indices.len(), layout.gdn.len());
+        assert_eq!(layout.kv_out_indices.len(), layout.attn.len());
+
+        let s = DecodeSession::new(&cfg, layout, 8);
+        assert_eq!(s.state_bytes(), (8 + 1) * 4);
     }
 }

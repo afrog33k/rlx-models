@@ -439,11 +439,13 @@ impl Qwen4ExpRunner {
         let dec_opts = DecodeStepOpts {
             host_embed: opts.host_embed,
             resident_kv,
+            resident_conv: resident_kv,
             last_row_logits: false,
         };
         let pre_opts = DecodeStepOpts {
             host_embed: opts.host_embed,
             resident_kv: false,
+            resident_conv: false,
             last_row_logits: opts.mtp.is_none(),
         };
 
@@ -543,6 +545,7 @@ impl Qwen4ExpRunner {
             let verify_opts = DecodeStepOpts {
                 host_embed: opts.host_embed,
                 resident_kv: false,
+                resident_conv: false,
                 last_row_logits: false,
             };
             let mut verify_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
@@ -701,6 +704,7 @@ impl Qwen4ExpRunner {
             DecodeStepOpts {
                 host_embed: false,
                 resident_kv,
+                resident_conv: resident_kv,
                 last_row_logits: false,
             },
             crate::common::qwen4_fused_ops_for(opts.device),
@@ -748,6 +752,7 @@ impl Qwen4ExpRunner {
             DecodeStepOpts {
                 host_embed: false,
                 resident_kv,
+                resident_conv: resident_kv,
                 last_row_logits: false,
             },
             fused_gpu_ops,
@@ -763,6 +768,7 @@ impl Qwen4ExpRunner {
             DecodeStepOpts {
                 host_embed: false,
                 resident_kv: false,
+                resident_conv: false,
                 last_row_logits: true,
             },
             fused_gpu_ops,
@@ -1374,17 +1380,51 @@ impl Qwen4ExpRunner {
 
         self.session.set_real_len(real)?;
         let use_resident_kv = which == StepGraph::Decode && self.layout.resident_kv;
-        if use_resident_kv && self.kv_handles_dirty {
-            for ai in 0..self.names.attn.len() {
-                let (k_buf, v_buf) = self.session.attn_cache(ai);
-                let kn = &self.names.attn[ai][0];
-                let vn = &self.names.attn[ai][1];
-                if !self.decode.compiled.bind_gpu_handle(kn, k_buf)
-                    || !self.decode.compiled.bind_gpu_handle(vn, v_buf)
-                    || !self.decode.compiled.register_kv_row_feed(kn, 1 + 2 * ai)
-                    || !self.decode.compiled.register_kv_row_feed(vn, 2 + 2 * ai)
-                {
-                    bail!("qwen4exp: resident GPU KV binding failed on layer {ai}");
+        let use_resident_conv = which == StepGraph::Decode && self.layout.resident_conv;
+        if (use_resident_kv || use_resident_conv) && self.kv_handles_dirty {
+            if use_resident_kv {
+                for ai in 0..self.names.attn.len() {
+                    let (k_buf, v_buf) = self.session.attn_cache(ai);
+                    let kn = &self.names.attn[ai][0];
+                    let vn = &self.names.attn[ai][1];
+                    let (k_out, v_out) = self.layout.kv_out_indices[ai];
+                    if !self.decode.compiled.bind_gpu_handle(kn, k_buf)
+                        || !self.decode.compiled.bind_gpu_handle(vn, v_buf)
+                        || !self.decode.compiled.register_kv_row_feed(kn, k_out)
+                        || !self.decode.compiled.register_kv_row_feed(vn, v_out)
+                    {
+                        bail!("qwen4exp: resident GPU KV binding failed on layer {ai}");
+                    }
+                }
+            }
+            if use_resident_conv {
+                for gi in 0..self.names.gdn.len() {
+                    let cn = &self.names.gdn[gi][0];
+                    if !self
+                        .decode
+                        .compiled
+                        .bind_gpu_handle(cn, self.session.gdn_conv(gi))
+                        || !self
+                            .decode
+                            .compiled
+                            .set_gpu_handle_feed(cn, self.layout.gdn_conv_out_indices[gi])
+                    {
+                        bail!("qwen4exp: resident GPU GDN conv binding failed on linear layer {gi}");
+                    }
+                }
+                for pi in 0..self.names.ple.len() {
+                    let pn = &self.names.ple[pi];
+                    if !self
+                        .decode
+                        .compiled
+                        .bind_gpu_handle(pn, self.session.ple_conv(pi))
+                        || !self
+                            .decode
+                            .compiled
+                            .set_gpu_handle_feed(pn, self.layout.ple_conv_out_indices[pi])
+                    {
+                        bail!("qwen4exp: resident GPU PLE conv binding failed on PLE layer {pi}");
+                    }
                 }
             }
             self.kv_handles_dirty = false;
@@ -1415,9 +1455,14 @@ impl Qwen4ExpRunner {
         for (name, buf) in &ple_bufs {
             inputs.push((name.as_str(), buf.as_slice()));
         }
-        inputs.extend(self.session.inputs_for(&self.cfg, &self.names, !use_resident_kv));
+        inputs.extend(self.session.inputs_for_resident(
+            &self.cfg,
+            &self.names,
+            !use_resident_kv,
+            !use_resident_conv,
+        ));
 
-        let out = if use_resident_kv {
+        let out = if use_resident_kv || use_resident_conv {
             let write_pos = self.session.position();
             let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
             let outs = graph.compiled.run_read_outputs(&inputs, Some(&[0]));
@@ -1425,7 +1470,7 @@ impl Qwen4ExpRunner {
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("qwen4exp: the step graph produced no output"))?;
             let out = self.session.commit(packed)?.to_vec();
-            if !graph.compiled.feed_kv_row(0, write_pos, kv_w) {
+            if use_resident_kv && !graph.compiled.feed_kv_row(0, write_pos, kv_w) {
                 bail!("qwen4exp: feed_kv_row failed at pos {write_pos}");
             }
             out

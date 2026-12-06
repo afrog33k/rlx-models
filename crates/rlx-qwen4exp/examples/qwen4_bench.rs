@@ -103,6 +103,7 @@ fn run_prefill_only_chunk(
         DecodeStepOpts {
             host_embed,
             resident_kv: false,
+            resident_conv: false,
             last_row_logits: true,
         },
     )?;
