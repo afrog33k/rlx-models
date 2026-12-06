@@ -64,7 +64,9 @@ use rlx_ir::hir::HirMut;
 use rlx_ir::op::{Activation, BinaryOp, Op};
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
-use crate::common::{ChunkInputs, act, carried_conv1d, grouped_rms_norm, linear, scalar};
+use crate::common::{
+    ChunkInputs, act, carried_conv1d_with_padded, grouped_rms_norm, linear, scalar,
+};
 use crate::config::{PleHash, Qwen4ExpConfig};
 
 /// Graph-input prefix for the host-gathered n-gram embeddings.
@@ -695,6 +697,12 @@ pub fn emit_ple(
 /// reference keeps for a PLE layer. (The third is the token history the hash
 /// needs, which lives on the host: see
 /// [`ngram_rows_with_history`].)
+#[derive(Debug, Clone, Copy)]
+pub struct PleStateOut {
+    pub next: HirNodeId,
+    pub padded: HirNodeId,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn emit_ple_with_state(
     emit: &mut Emit<'_>,
@@ -705,6 +713,21 @@ pub fn emit_ple_with_state(
     conv_state: Option<HirNodeId>,
     chunk: ChunkInputs,
 ) -> Result<(HirNodeId, Option<HirNodeId>)> {
+    let (out, state) =
+        emit_ple_with_state_padded(emit, prefix, hidden, emb, d, conv_state, chunk)?;
+    Ok((out, state.map(|s| s.next)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_ple_with_state_padded(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    hidden: HirNodeId,
+    emb: HirNodeId,
+    d: PleDims,
+    conv_state: Option<HirNodeId>,
+    chunk: ChunkInputs,
+) -> Result<(HirNodeId, Option<PleStateOut>)> {
     let f = DType::F32;
     let (s, si) = (d.seq, d.seq as i64);
     let (h, hi) = (d.streams, d.streams as i64);
@@ -816,7 +839,7 @@ pub fn emit_ple_with_state(
     };
     let (conv, next_conv) = match conv_state {
         Some(st) => {
-            let (c, next) = carried_conv1d(
+            let (c, next, padded) = carried_conv1d_with_padded(
                 emit,
                 &format!("{prefix}.ple_conv1d.weight"),
                 conv_in,
@@ -830,7 +853,7 @@ pub fn emit_ple_with_state(
             // `carried_conv1d` is the raw convolution; the SiLU that
             // `dilated_causal_conv1d` folds in has to be applied here.
             let mut gb = HirMut::new(emit.hir());
-            (gb.silu(c), Some(next))
+            (gb.silu(c), Some(PleStateOut { next, padded }))
         }
         None => (
             dilated_causal_conv1d(

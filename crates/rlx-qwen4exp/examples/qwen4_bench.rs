@@ -104,7 +104,9 @@ fn run_prefill_only_chunk(
             host_embed,
             resident_kv: false,
             resident_conv: false,
+            verify_resident: false,
             last_row_logits: true,
+            tap_layers: Vec::new(),
         },
     )?;
     let mut compiled = rlx_core::flow_util::compile_built(built, device)?;
@@ -250,6 +252,7 @@ fn main() -> Result<()> {
     let mut prefill_only_chunk: Option<usize> = None;
     let mut host_embed = false;
     let mut ple_ram = false;
+    let mut dflash: Option<String> = None;
     let mut single_sequence = false;
     let mut pp_sweep = false;
     let mut pp_only: Option<usize> = None;
@@ -259,6 +262,7 @@ fn main() -> Result<()> {
             "--gguf" => gguf = Some(args.next().context("--gguf requires a path")?),
             "--ple-table" => ple_table = Some(args.next().context("--ple-table requires a path")?),
             "--mtp" => mtp = Some(args.next().context("--mtp requires a path")?),
+            "--dflash" => dflash = Some(args.next().context("--dflash requires a path")?),
             "--mtp-k" => {
                 mtp_k = args
                     .next()
@@ -298,6 +302,7 @@ fn main() -> Result<()> {
                         .parse()?,
                 )
             }
+            other if !other.starts_with('-') && gguf.is_none() => gguf = Some(arg),
             other => bail!("unknown flag {other:?}"),
         }
     }
@@ -329,6 +334,66 @@ fn main() -> Result<()> {
     }
     if let Some(ref p) = mtp {
         opts = opts.mtp(p).mtp_k(mtp_k);
+    }
+
+    if let Some(ref dflash_dir) = dflash {
+        #[cfg(feature = "tokenizer")]
+        let prompt_ids = {
+            let tok = rlx_qwen4exp::Qwen4Tokenizer::open(&gguf);
+            tok.encode_chat(
+                &[rlx_qwen4exp::ChatTurn::user(&prompt)],
+                rlx_qwen4exp::ReasoningEffort::Off,
+                true,
+            )?
+        };
+        #[cfg(not(feature = "tokenizer"))]
+        let prompt_ids: Vec<u32> = vec![9707, 11];
+
+        let t_open = Instant::now();
+        let mut df = rlx_qwen4exp::dflash::Qwen4DflashRunner::open(&gguf, dflash_dir, opts)?;
+        let open_s = t_open.elapsed().as_secs_f64();
+        eprintln!(
+            "[qwen4-dflash] opened in {open_s:.2}s: layers={} hidden={} experts={}x{} active={}",
+            df.config().num_hidden_layers,
+            df.config().hidden_size,
+            df.config().num_experts,
+            df.config().num_experts_per_tok,
+            df.config().num_experts_per_tok,
+        );
+        let (generated, stats) = df.generate_greedy(&prompt_ids, n_new, |tok| {
+            tok != rlx_qwen4exp::QWEN4_IM_END_TOKEN_ID && tok != rlx_qwen4exp::QWEN4_BOS_TOKEN_ID
+        })?;
+        let first = generated.first().copied().unwrap_or(0);
+        #[cfg(feature = "tokenizer")]
+        let decoded = rlx_qwen4exp::Qwen4Tokenizer::open(&gguf).decode(&generated, false)?;
+        #[cfg(not(feature = "tokenizer"))]
+        let decoded = format!("{generated:?}");
+        eprintln!(
+            "[qwen4-dflash] prompt_len={} first_token={first} tap_shift={} capture_layers={:?} rounds={} drafted={} accepted={} emitted={} al={:.3} accept_rate={:.3} prefill_ms={:.2} draft_ms={:.2} verify_ms={:.2} commit_ms={:.2} inject_ms={:.2} warm_tok_s={:.2}",
+            prompt_ids.len(),
+            stats.tap_shift,
+            stats.capture_layers,
+            stats.rounds,
+            stats.drafted,
+            stats.accepted,
+            stats.emitted,
+            stats.al,
+            stats.acceptance_rate,
+            stats.prefill_ms,
+            stats.draft_ms,
+            stats.verify_ms,
+            stats.commit_ms,
+            stats.inject_ms,
+            stats.warm_tok_s,
+        );
+        println!("prompt_ids={prompt_ids:?}");
+        println!("generated_ids={generated:?}");
+        println!("generated_text={decoded:?}");
+        println!(
+            "qwen4_dflash: device={:?} rounds={} emitted={} al={:.3} warm_tok_s={:.2}",
+            device, stats.rounds, stats.emitted, stats.al, stats.warm_tok_s
+        );
+        return Ok(());
     }
 
     let t_open = Instant::now();

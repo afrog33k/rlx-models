@@ -78,11 +78,11 @@ use crate::attention::{AttnCache, AttnDims, emit_attention_with_cache};
 use crate::common::ChunkInputs;
 use crate::config::{LayerKind, PleHash, Qwen4ExpConfig};
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
-use crate::gdn::{GdnDims, GdnState, emit_gdn_with_state};
+use crate::gdn::{GdnDims, GdnState, emit_gdn_with_state_opts};
 use crate::hc::{HcDims, emit_hc_combine_with, emit_hc_mix_with, emit_hc_split};
 use crate::indexer::QsaDims;
 use crate::moe::{MoeDims, emit_moe_with};
-use crate::ple::{PleDims, emit_ple_with_state, ple_embed_input};
+use crate::ple::{PleDims, emit_ple_with_state_padded, ple_embed_input};
 
 /// Where the GatedDeltaNet scan state lives between decode steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,12 +124,14 @@ pub const CONV_SHIFT_INPUT: &str = "conv_shift";
 /// `[1]` — last valid token index (`real_len - 1`) when `last_row_logits` is enabled.
 pub const LAST_ROW_INPUT: &str = "last_row";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecodeStepOpts {
     pub host_embed: bool,
     pub resident_kv: bool,
     pub resident_conv: bool,
+    pub verify_resident: bool,
     pub last_row_logits: bool,
+    pub tap_layers: Vec<usize>,
 }
 
 /// Byte offsets and widths of everything packed into the decode output.
@@ -139,7 +141,7 @@ pub struct DecodeLayout {
     pub head_width: usize,
     /// Per linear layer, in layer order: `(offset, conv_width, scan_width)`.
     /// `conv_width` is still recorded when `resident_conv` is true, and
-    /// `scan_width` is 0 under [`ScanState::InPlace`].
+    /// `scan_width` is 0 under [`ScanState::InPlace`] or `verify_resident`.
     pub gdn: Vec<(usize, usize, usize)>,
     /// Per attention layer, in layer order: `(offset, kv_width)` — the `k` row
     /// is at `offset`, the `v` row at `offset + kv_width`.
@@ -152,12 +154,21 @@ pub struct DecodeLayout {
     /// True when GDN and PLE convolution states are emitted as separate side
     /// outputs for resident GPU handle updates rather than packed into `outputs[0]`.
     pub resident_conv: bool,
+    /// True when chunked speculative verification exports padded conv histories,
+    /// per-token GDN scan checkpoints, and KV rows on side outputs for O(1) GPU commit.
+    pub verify_resident: bool,
     /// 1-based extra output `(k_idx, v_idx)` pairs per attention layer when `resident_kv`.
     pub kv_out_indices: Vec<(usize, usize)>,
     /// 1-based extra output index per GDN layer when `resident_conv`.
     pub gdn_conv_out_indices: Vec<usize>,
+    /// 1-based extra output indices `[chunk]` of GDN scan checkpoints per GDN layer when `verify_resident`.
+    pub gdn_scan_ckpt_out_indices: Vec<Vec<usize>>,
     /// 1-based extra output index per PLE layer when `resident_conv`.
     pub ple_conv_out_indices: Vec<usize>,
+    /// 1-based extra output index of concatenated residual taps `[1, chunk, tap_width]`.
+    pub taps_out_index: Option<usize>,
+    /// Width (`tap_layers.len() * hidden_size`) of each token's residual tap row.
+    pub tap_width: usize,
     /// True when chunked logits projection slices only `LAST_ROW_INPUT`.
     pub last_row_logits: bool,
     /// Total packed width.
@@ -172,9 +183,20 @@ impl DecodeLayout {
         chunk: usize,
         scan_mode: ScanState,
     ) -> Self {
-        Self::build_with(cfg, per_token_head, chunk, scan_mode, false, false, false)
+        Self::build_with(
+            cfg,
+            per_token_head,
+            chunk,
+            scan_mode,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_with(
         cfg: &Qwen4ExpConfig,
         per_token_head: usize,
@@ -182,13 +204,17 @@ impl DecodeLayout {
         scan_mode: ScanState,
         resident_kv: bool,
         resident_conv: bool,
+        verify_resident: bool,
         last_row_logits: bool,
+        tap_layers: &[usize],
     ) -> Self {
         let head_width = if last_row_logits && chunk > 1 {
             per_token_head
         } else {
             per_token_head * chunk
         };
+        let kv_resident = resident_kv || verify_resident;
+        let conv_resident = resident_conv || verify_resident;
         let conv_w = (cfg.ssm_conv_kernel - 1) * cfg.gdn_conv_dim();
         let scan_w = cfg.n_v_heads() * cfg.ssm_state_size * cfg.ssm_state_size;
         // One row per token in the chunk — a chunk of N appends N cache cells.
@@ -197,11 +223,15 @@ impl DecodeLayout {
         let mut off = head_width;
         let mut next_side_out: usize = 1;
         let (mut gdn, mut attn, mut ple) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut kv_out_indices, mut gdn_conv_out_indices, mut ple_conv_out_indices) =
-            (Vec::new(), Vec::new(), Vec::new());
+        let (
+            mut kv_out_indices,
+            mut gdn_conv_out_indices,
+            mut gdn_scan_ckpt_out_indices,
+            mut ple_conv_out_indices,
+        ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for i in 0..cfg.num_hidden_layers {
             if cfg.ple_layer_index(i).is_some() {
-                if resident_conv {
+                if conv_resident {
                     ple_conv_out_indices.push(next_side_out);
                     next_side_out += 1;
                     ple.push((0, ple_w));
@@ -212,15 +242,22 @@ impl DecodeLayout {
             }
             match cfg.layer_kind(i) {
                 LayerKind::Linear => {
-                    let sw = if scan_mode == ScanState::InPlace {
+                    let sw = if scan_mode == ScanState::InPlace || verify_resident {
                         0
                     } else {
                         scan_w
                     };
-                    if resident_conv {
+                    if conv_resident {
                         gdn_conv_out_indices.push(next_side_out);
                         next_side_out += 1;
-                        gdn.push((0, conv_w, sw));
+                    }
+                    if verify_resident {
+                        let ckpts: Vec<usize> = (0..chunk).map(|k| next_side_out + k).collect();
+                        next_side_out += chunk;
+                        gdn_scan_ckpt_out_indices.push(ckpts);
+                    }
+                    if conv_resident {
+                        gdn.push((if sw > 0 { off } else { 0 }, conv_w, sw));
                         off += sw;
                     } else {
                         gdn.push((off, conv_w, sw));
@@ -228,7 +265,7 @@ impl DecodeLayout {
                     }
                 }
                 LayerKind::Indexed => {
-                    if resident_kv {
+                    if kv_resident {
                         kv_out_indices.push((next_side_out, next_side_out + 1));
                         next_side_out += 2;
                         attn.push((0, kv_w));
@@ -239,16 +276,27 @@ impl DecodeLayout {
                 }
             }
         }
+        let tap_width = tap_layers.len() * cfg.hidden_size;
+        let taps_out_index = if tap_layers.is_empty() {
+            None
+        } else {
+            let idx = next_side_out;
+            Some(idx)
+        };
         Self {
             head_width,
             gdn,
             attn,
             ple,
-            resident_kv,
-            resident_conv,
+            resident_kv: kv_resident,
+            resident_conv: conv_resident,
+            verify_resident,
             kv_out_indices,
             gdn_conv_out_indices,
+            gdn_scan_ckpt_out_indices,
             ple_conv_out_indices,
+            taps_out_index,
+            tap_width,
             last_row_logits,
             total: off,
         }
@@ -341,7 +389,9 @@ pub fn build_qwen4exp_step_flow_with(
             host_embed,
             resident_kv: false,
             resident_conv: false,
+            verify_resident: false,
             last_row_logits: false,
+            tap_layers: Vec::new(),
         },
     )
 }
@@ -374,10 +424,23 @@ pub fn build_qwen4exp_step_flow_with_fused(
     fused_gpu_ops: bool,
 ) -> Result<(BuiltModel, DecodeLayout)> {
     let host_embed = opts.host_embed;
-    let resident_kv = opts.resident_kv && chunk == 1;
-    let resident_conv = opts.resident_conv && chunk == 1;
+    let verify_resident = opts.verify_resident;
+    let resident_kv = (opts.resident_kv && chunk == 1) || verify_resident;
+    let resident_conv = (opts.resident_conv && chunk == 1) || verify_resident;
     let last_row_logits = opts.last_row_logits && chunk > 1 && matches!(output, OutputKind::Logits);
+    let tap_layers = opts.tap_layers.clone();
     cfg.validate()?;
+    if verify_resident && scan_mode != ScanState::Portable {
+        bail!("qwen4exp: verify_resident requires ScanState::Portable input handles");
+    }
+    for &tl in &tap_layers {
+        if tl >= cfg.num_hidden_layers {
+            bail!(
+                "qwen4exp: tap_layer {tl} out of range for {} layers",
+                cfg.num_hidden_layers
+            );
+        }
+    }
     if chunk == 0 {
         bail!("qwen4exp: chunk must be >= 1");
     }
@@ -414,7 +477,9 @@ pub fn build_qwen4exp_step_flow_with_fused(
         scan_mode,
         resident_kv,
         resident_conv,
+        verify_resident,
         last_row_logits,
+        &tap_layers,
     );
 
     let hc = HcDims::from_config(cfg, chunk);
@@ -521,6 +586,7 @@ pub fn build_qwen4exp_step_flow_with_fused(
         // Hyper-connections carry no state across tokens, only across depth, so
         // the split is exactly prefill's.
         let mut x = emit_hc_split(emit, embed, hc);
+        let mut captured_taps: Vec<Option<HirNodeId>> = vec![None; tap_layers.len()];
 
         for (i, kind) in kinds.iter().enumerate() {
             let prefix = format!("blk.{i}");
@@ -529,14 +595,16 @@ pub fn build_qwen4exp_step_flow_with_fused(
                 let emb = emit.flow_input(&ple_embed_input(pi))?.hir_id();
                 let st_in = emit.flow_input(&ple_state_input(i))?.hir_id();
                 let (out, next) =
-                    emit_ple_with_state(emit, &prefix, x, emb, ple, Some(st_in), chunk_in)?;
+                    emit_ple_with_state_padded(emit, &prefix, x, emb, ple, Some(st_in), chunk_in)?;
                 x = out;
-                let next = next.expect("a PLE state in gives a state out");
-                if resident_conv {
-                    kv_side_sink.lock().unwrap().push(next);
+                let st_out = next.expect("a PLE state in gives a state out");
+                if verify_resident {
+                    kv_side_sink.lock().unwrap().push(st_out.padded);
+                } else if resident_conv {
+                    kv_side_sink.lock().unwrap().push(st_out.next);
                 } else {
                     let mut gb = HirMut::new(emit.hir());
-                    packed.push(gb.reshape_(next, vec![1, ple_w as i64]));
+                    packed.push(gb.reshape_(st_out.next, vec![1, ple_w as i64]));
                 }
             }
 
@@ -549,6 +617,11 @@ pub fn build_qwen4exp_step_flow_with_fused(
                 true,
                 fused_gpu_ops,
             )?;
+            for (ti, &tl) in tap_layers.iter().enumerate() {
+                if tl == i {
+                    captured_taps[ti] = Some(gates.mixed);
+                }
+            }
             let branch = match kind {
                 LayerKind::Linear => {
                     let state = GdnState {
@@ -564,23 +637,35 @@ pub fn build_qwen4exp_step_flow_with_fused(
                             ),
                         },
                     };
-                    let (out, next) = emit_gdn_with_state(
+                    let (out, next) = emit_gdn_with_state_opts(
                         emit,
                         &prefix,
                         gates.mixed,
                         gdn,
                         Some(state),
                         chunk_in,
+                        verify_resident,
                     )?;
                     let next = next.expect("a GDN state in gives a state out");
                     let mut gb = HirMut::new(emit.hir());
-                    if resident_conv {
-                        kv_side_sink.lock().unwrap().push(next.conv);
+                    if verify_resident {
+                        let padded_conv = next
+                            .padded_conv
+                            .expect("verify_resident exports padded_conv");
+                        let mut sink = kv_side_sink.lock().unwrap();
+                        sink.push(padded_conv);
+                        for ckpt in next.scan_checkpoints {
+                            sink.push(ckpt);
+                        }
                     } else {
-                        packed.push(gb.reshape_(next.conv, vec![1, conv_w as i64]));
-                    }
-                    if scan_mode == ScanState::Portable {
-                        packed.push(gb.reshape_(next.scan, vec![1, scan_w as i64]));
+                        if resident_conv {
+                            kv_side_sink.lock().unwrap().push(next.conv);
+                        } else {
+                            packed.push(gb.reshape_(next.conv, vec![1, conv_w as i64]));
+                        }
+                        if scan_mode == ScanState::Portable {
+                            packed.push(gb.reshape_(next.scan, vec![1, scan_w as i64]));
+                        }
                     }
                     out
                 }
@@ -661,6 +746,20 @@ pub fn build_qwen4exp_step_flow_with_fused(
             }
         };
 
+        if !tap_layers.is_empty() {
+            let nodes: Vec<HirNodeId> = captured_taps
+                .into_iter()
+                .map(|n| n.expect("validated tap layer"))
+                .collect();
+            let mut gb = HirMut::new(emit.hir());
+            let taps = if nodes.len() == 1 {
+                nodes[0]
+            } else {
+                gb.concat_(nodes, 2)
+            };
+            kv_side_sink.lock().unwrap().push(taps);
+        }
+
         let mut gb = HirMut::new(emit.hir());
         let mut all = vec![head];
         all.extend(packed);
@@ -728,8 +827,14 @@ impl DecodeSession {
         chunk: usize,
     ) -> Self {
         let conv_w = (cfg.ssm_conv_kernel - 1) * cfg.gdn_conv_dim();
-        // Zero-width when the graph keeps the scan state in a param.
-        let scan_w = layout.gdn.first().map(|&(_, _, s)| s).unwrap_or(0);
+        // Zero-width when the graph keeps the scan state in a param; preserve a
+        // host mirror buffer under `verify_resident` so post-prefill state can
+        // be uploaded into the resident GPU handle.
+        let scan_w = if layout.verify_resident {
+            cfg.n_v_heads() * cfg.ssm_state_size * cfg.ssm_state_size
+        } else {
+            layout.gdn.first().map(|&(_, _, s)| s).unwrap_or(0)
+        };
         let kv_row = cfg.num_key_value_heads * cfg.head_dim;
         let ple_w = cfg.ple_conv_state_len() * cfg.hc_dim();
         let mut mask = vec![0f32; cap + chunk];
@@ -761,6 +866,9 @@ impl DecodeSession {
     /// Bytes of state moved in+out per token — the portability tax of threading
     /// state through I/O instead of mutating it in place.
     pub fn state_bytes(&self) -> usize {
+        if self.layout.verify_resident {
+            return self.mask.len() * 4;
+        }
         let gdn: usize = self
             .gdn
             .iter()
@@ -830,8 +938,10 @@ impl DecodeSession {
         self.chunk = chunk;
         for ((_, s), &(_, _, scan_w)) in self.gdn.iter_mut().zip(&layout.gdn) {
             if scan_w == 0 {
-                s.clear();
-                s.shrink_to_fit();
+                if !layout.verify_resident {
+                    s.clear();
+                    s.shrink_to_fit();
+                }
             } else if s.len() != scan_w {
                 s.clear();
                 s.resize(scan_w, 0.0);
@@ -956,7 +1066,7 @@ impl DecodeSession {
                     if include_conv {
                         v.push((names.gdn[gi][0].as_str(), c.as_slice()));
                     }
-                    if !s.is_empty() {
+                    if !s.is_empty() && (include_conv || !self.layout.verify_resident) {
                         v.push((names.gdn[gi][1].as_str(), s.as_slice()));
                     }
                     gi += 1;
@@ -1051,6 +1161,46 @@ impl DecodeSession {
         }
         self.pos += real;
         Ok(&packed[..self.layout.head_width])
+    }
+
+    /// Advance host-side position, mask, and n-gram history after
+    /// `committed_tokens` have been committed on-device under `verify_resident`.
+    pub fn advance_resident(&mut self, committed_tokens: &[u32]) -> Result<()> {
+        let n = committed_tokens.len();
+        if self.pos + n > self.cap {
+            bail!(
+                "qwen4exp: advance_resident({n}) at pos {} exceeds capacity {}",
+                self.pos,
+                self.cap
+            );
+        }
+        for (i, &tok) in committed_tokens.iter().enumerate() {
+            self.mask[self.pos + i] = 1.0;
+            self.push_token(tok);
+        }
+        self.pos += n;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attn_cache_mut(&mut self, layer_idx: usize) -> (&mut [f32], &mut [f32]) {
+        let (k, v) = &mut self.attn[layer_idx];
+        (k.as_mut_slice(), v.as_mut_slice())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gdn_conv_mut(&mut self, layer_idx: usize) -> &mut [f32] {
+        self.gdn[layer_idx].0.as_mut_slice()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gdn_scan_mut(&mut self, layer_idx: usize) -> &mut [f32] {
+        self.gdn[layer_idx].1.as_mut_slice()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ple_conv_mut(&mut self, layer_idx: usize) -> &mut [f32] {
+        self.ple[layer_idx].as_mut_slice()
     }
 
     /// Capture the session's mutable state (`pos`, GDN conv+scan, attention KV,
@@ -1261,6 +1411,8 @@ mod tests {
             true,
             true,
             false,
+            false,
+            &[],
         );
         assert_eq!(layout.total, layout.head_width);
         let mut indices: Vec<usize> = Vec::new();
@@ -1279,5 +1431,264 @@ mod tests {
 
         let s = DecodeSession::new(&cfg, layout, 8);
         assert_eq!(s.state_bytes(), (8 + 1) * 4);
+    }
+
+    #[test]
+    fn verify_resident_layout_assigns_checkpoints_and_taps_disjointly() {
+        let cfg = tiny_config(2048);
+        let chunk = 4usize;
+        let taps = [1usize, 3usize];
+        let layout = DecodeLayout::build_with(
+            &cfg,
+            cfg.vocab_size,
+            chunk,
+            ScanState::Portable,
+            false,
+            false,
+            true,
+            false,
+            &taps,
+        );
+        assert_eq!(layout.total, layout.head_width);
+        assert!(layout.verify_resident);
+        assert!(layout.resident_kv);
+        assert!(layout.resident_conv);
+        assert_eq!(layout.tap_width, taps.len() * cfg.hidden_size);
+        let mut indices: Vec<usize> = Vec::new();
+        indices.extend(layout.ple_conv_out_indices.iter().copied());
+        indices.extend(layout.gdn_conv_out_indices.iter().copied());
+        for ckpts in &layout.gdn_scan_ckpt_out_indices {
+            assert_eq!(ckpts.len(), chunk);
+            indices.extend(ckpts.iter().copied());
+        }
+        for &(k, v) in &layout.kv_out_indices {
+            indices.push(k);
+            indices.push(v);
+        }
+        indices.push(layout.taps_out_index.expect("expected taps output"));
+        indices.sort_unstable();
+        let expected: Vec<usize> = (1..=indices.len()).collect();
+        assert_eq!(indices, expected);
+    }
+
+    #[test]
+    fn verify_resident_chunk4_reproduces_step_by_step_for_all_commits() {
+        use crate::config::PleHash;
+        use crate::ple::{DensePleTable, PleRowSource, ngram_embeddings, ple_embed_input};
+        use crate::rope::{mrope_tables, text_section_pos};
+        use rlx_core::flow_util::compile_built;
+        use rlx_runtime::Device;
+
+        let cfg = tiny_config(2048);
+        let cap = 16usize;
+        let chunk = 4usize;
+        let taps = [1usize, 3usize];
+        let prefix = [3u32, 11, 7];
+        let draft = [19u32, 5, 13, 2];
+        let next_tok = 23u32;
+
+        let ple_rows_count = PleHash::derive(&cfg, 0).padded_rows as usize;
+        let hd = cfg.ple_head_dim;
+        let mut tbl = DensePleTable {
+            data: (0..ple_rows_count * hd)
+                .map(|i| ((i % 97) as f32 - 48.0) * 0.004)
+                .collect(),
+            rows: ple_rows_count,
+            head_dim: hd,
+        };
+        let hash = PleHash::derive(&cfg, 0);
+        let make_weights = || {
+            let mut t = crate::synth::synth_tensors(&cfg, 11);
+            t.remove("per_layer_token_embd.weight");
+            WeightMap::from_tensors(t)
+        };
+
+        let mut w_ref = make_weights();
+        let (ref_built, ref_layout) = build_qwen4exp_step_flow_opts(
+            &cfg,
+            &mut WeightMapSource(&mut w_ref),
+            cap,
+            1,
+            OutputKind::Logits,
+            ScanState::Portable,
+            DecodeStepOpts {
+                tap_layers: taps.to_vec(),
+                ..Default::default()
+            },
+        )
+        .expect("build ref");
+        let ref_names = DecodeNames::new(&cfg);
+        let mut ref_compiled = compile_built(ref_built, Device::Cpu).expect("compile ref");
+
+        let mut w_ver = make_weights();
+        let (ver_built, ver_layout) = build_qwen4exp_step_flow_opts(
+            &cfg,
+            &mut WeightMapSource(&mut w_ver),
+            cap,
+            chunk,
+            OutputKind::Logits,
+            ScanState::Portable,
+            DecodeStepOpts {
+                verify_resident: true,
+                tap_layers: taps.to_vec(),
+                ..Default::default()
+            },
+        )
+        .expect("build verify_resident");
+        let mut ver_compiled =
+            compile_built(ver_built, Device::Cpu).expect("compile verify_resident");
+
+        let ple_idx = (0..cfg.num_hidden_layers)
+            .find_map(|i| cfg.ple_layer_index(i))
+            .expect("tiny_config must have a PLE layer");
+        let ple_in_name = ple_embed_input(ple_idx);
+
+        let step_ref = |compiled: &mut rlx_runtime::CompiledGraph,
+                        session: &mut DecodeSession,
+                        tok: u32,
+                        tbl: &mut DensePleTable|
+         -> (Vec<f32>, Vec<f32>) {
+            let pos = session.position();
+            let positions = [text_section_pos(pos)];
+            let (cos, sin) = mrope_tables(&cfg, 1, Some(&positions));
+            let hist = session.ngram_history().to_vec();
+            let emb = ngram_embeddings(&hash, &[tok], &hist, hd, |r| tbl.row(r)).unwrap();
+            let id = [tok as f32];
+            session.set_real_len(1).unwrap();
+            let mut inputs: Vec<(&str, &[f32])> = vec![
+                ("input_ids", &id),
+                (ROPE_COS_INPUT, &cos),
+                (ROPE_SIN_INPUT, &sin),
+                (ple_in_name.as_str(), &emb),
+            ];
+            inputs.extend(session.inputs(&cfg, &ref_names));
+            let outs = compiled.run(&inputs);
+            let logits = session.commit(&outs[0]).unwrap().to_vec();
+            session.push_token(tok);
+            let taps_vec = ref_layout
+                .taps_out_index
+                .map(|idx| outs[idx].clone())
+                .unwrap_or_default();
+            (logits, taps_vec)
+        };
+
+        let mut base_session = DecodeSession::new(&cfg, ref_layout.clone(), cap);
+        for &tok in &prefix {
+            step_ref(&mut ref_compiled, &mut base_session, tok, &mut tbl);
+        }
+        let snap = base_session.snapshot().unwrap();
+
+        let kv_w = cfg.num_key_value_heads * cfg.head_dim;
+        let gdn_conv_dim = cfg.gdn_conv_dim();
+        let ple_conv_dim = cfg.hc_dim();
+
+        for commit in 1..=chunk {
+            let mut ref_sess = DecodeSession::new(&cfg, ref_layout.clone(), cap);
+            ref_sess.rollback(&snap);
+            let mut ref_logits = Vec::new();
+            let mut ref_taps = Vec::new();
+            for &tok in &draft[..commit] {
+                let (lg, tp) = step_ref(&mut ref_compiled, &mut ref_sess, tok, &mut tbl);
+                ref_logits.push(lg);
+                ref_taps.push(tp);
+            }
+            let (ref_next_logits, _) =
+                step_ref(&mut ref_compiled, &mut ref_sess, next_tok, &mut tbl);
+
+            // Seed verify_resident session from the exact post-prefill state.
+            let mut ver_sess = DecodeSession::new(&cfg, ref_layout.clone(), cap);
+            ver_sess.rollback(&snap);
+            ver_sess.set_chunk(ver_layout.clone(), chunk).unwrap();
+            let start_pos = ver_sess.position();
+            let positions: Vec<[usize; 4]> = (0..chunk).map(|i| text_section_pos(start_pos + i)).collect();
+            let (cos, sin) = mrope_tables(&cfg, chunk, Some(&positions));
+            let hist = ver_sess.ngram_history().to_vec();
+            let emb = ngram_embeddings(&hash, &draft, &hist, hd, |r| tbl.row(r)).unwrap();
+            let ids: Vec<f32> = draft.iter().map(|&t| t as f32).collect();
+            ver_sess.set_real_len(chunk).unwrap();
+            let mut ver_inputs: Vec<(&str, &[f32])> = vec![
+                ("input_ids", &ids),
+                (ROPE_COS_INPUT, &cos),
+                (ROPE_SIN_INPUT, &sin),
+                (ple_in_name.as_str(), &emb),
+            ];
+            // Supply all state buffers directly since CPU compiled graph reads inputs by slice.
+            ver_inputs.extend(ver_sess.inputs(&cfg, &ref_names));
+            let outs = ver_compiled.run(&ver_inputs);
+
+            let ver_logits = &outs[0];
+            for row in 0..commit {
+                let got = &ver_logits[row * cfg.vocab_size..(row + 1) * cfg.vocab_size];
+                let max_diff = got
+                    .iter()
+                    .zip(&ref_logits[row])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-4,
+                    "commit={commit} row={row} logits max_diff={max_diff}"
+                );
+            }
+
+            let taps_idx = ver_layout.taps_out_index.expect("verify taps index");
+            let ver_taps = &outs[taps_idx];
+            let ref_tap_w = ref_layout.tap_width;
+            for row in 0..commit {
+                let got = &ver_taps[row * ver_layout.tap_width..(row + 1) * ver_layout.tap_width];
+                let max_diff = got
+                    .iter()
+                    .zip(&ref_taps[row])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert_eq!(got.len(), ref_tap_w);
+                assert!(
+                    max_diff < 1e-4,
+                    "commit={commit} row={row} taps max_diff={max_diff}"
+                );
+            }
+
+            // Simulate GPU D2D slice copy rollback onto ref_sess, then run `next_tok`.
+            let mut rolled = DecodeSession::new(&cfg, ref_layout.clone(), cap);
+            rolled.rollback(&snap);
+            for (gi, &conv_idx) in ver_layout.gdn_conv_out_indices.iter().enumerate() {
+                let padded = &outs[conv_idx];
+                let dst = rolled.gdn_conv_mut(gi);
+                let len = dst.len();
+                let off = commit * gdn_conv_dim;
+                dst.copy_from_slice(&padded[off..off + len]);
+            }
+            for (gi, ckpts) in ver_layout.gdn_scan_ckpt_out_indices.iter().enumerate() {
+                let ckpt = &outs[ckpts[commit - 1]];
+                let dst = rolled.gdn_scan_mut(gi);
+                dst.copy_from_slice(ckpt);
+            }
+            for (pi, &conv_idx) in ver_layout.ple_conv_out_indices.iter().enumerate() {
+                let padded = &outs[conv_idx];
+                let dst = rolled.ple_conv_mut(pi);
+                let len = dst.len();
+                let off = commit * ple_conv_dim;
+                dst.copy_from_slice(&padded[off..off + len]);
+            }
+            for (ai, &(k_idx, v_idx)) in ver_layout.kv_out_indices.iter().enumerate() {
+                let (k_dst, v_dst) = rolled.attn_cache_mut(ai);
+                let k_src = &outs[k_idx];
+                let v_src = &outs[v_idx];
+                let start = start_pos * kv_w;
+                let span = commit * kv_w;
+                k_dst[start..start + span].copy_from_slice(&k_src[..span]);
+                v_dst[start..start + span].copy_from_slice(&v_src[..span]);
+            }
+            rolled.advance_resident(&draft[..commit]).unwrap();
+            let (got_next_logits, _) = step_ref(&mut ref_compiled, &mut rolled, next_tok, &mut tbl);
+            let max_diff = got_next_logits
+                .iter()
+                .zip(&ref_next_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "commit={commit} post-rollback next_tok logits max_diff={max_diff}"
+            );
+        }
     }
 }

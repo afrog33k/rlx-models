@@ -576,6 +576,26 @@ pub fn carried_conv1d(
     dilation: usize,
     shift: Option<HirNodeId>,
 ) -> Result<(HirNodeId, HirNodeId)> {
+    let (conv, next, _padded) =
+        carried_conv1d_with_padded(emit, key, x, state, seq, channels, k, dilation, shift)?;
+    Ok((conv, next))
+}
+
+/// [`carried_conv1d`] also returning the `[1, hist + seq, channels]` concatenated
+/// history buffer so a resident speculative-verify pass can slice any prefix
+/// window `[commit .. commit + hist]` in O(1) without re-running the conv.
+#[allow(clippy::too_many_arguments)]
+pub fn carried_conv1d_with_padded(
+    emit: &mut Emit<'_>,
+    key: &str,
+    x: HirNodeId,     // [1, seq, channels]
+    state: HirNodeId, // [1, hist, channels]
+    seq: usize,
+    channels: usize,
+    k: usize,
+    dilation: usize,
+    shift: Option<HirNodeId>,
+) -> Result<(HirNodeId, HirNodeId, HirNodeId)> {
     let hist = (k - 1) * dilation;
     let w = emit.load_param(key, false)?;
     // The window-base indices, hoisted before the graph borrow.
@@ -612,5 +632,5 @@ pub fn carried_conv1d(
         }
         _ => gb.narrow_(padded, 1, seq, hist),
     };
-    Ok((acc.expect("conv kernel >= 1"), next))
+    Ok((acc.expect("conv kernel >= 1"), next, padded))
 }

@@ -396,6 +396,11 @@ pub struct DecoderOutputs {
     /// `scores [batch, block-1, top_k, top_k]`. Feed to
     /// [`crate::selector::walk_lattice`].
     pub selector: Option<(usize, usize)>,
+    /// DFlash2 + `host_embed`: indices of `cand [batch, block, top_k]`,
+    /// `unary [batch, block, top_k]`, and `hgate [batch, block, selector_rank]`
+    /// so the bilinear codebook scoring runs on host without storing
+    /// `selector_predecessor.weight` / `selector_successor.weight` on device.
+    pub host_selector: Option<(usize, usize, usize)>,
     /// Index of the first `block_k_0`; layer `i`'s K/V are at
     /// `kv_base + 2*i` and `kv_base + 2*i + 1`.
     pub kv_base: usize,
@@ -441,6 +446,20 @@ pub fn build_decoder_graph(
     past_seq: usize,
     packed: &mut Packed,
 ) -> Result<(Graph, Params, DecoderOutputs)> {
+    build_decoder_graph_with_opts(cfg, weights, batch, block, past_seq, false, packed)
+}
+
+/// [`build_decoder_graph`] with optional host-side embedding lookup (`noise_embeds`
+/// input instead of on-device `token_embd.weight` gather).
+pub fn build_decoder_graph_with_opts(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    block: usize,
+    past_seq: usize,
+    host_embed: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params, DecoderOutputs)> {
     reject_d2t(weights)?;
 
     let mut g = Graph::new("dflash_decoder");
@@ -460,7 +479,6 @@ pub fn build_decoder_graph(
     let zero_h = zero_beta(&mut g, &mut params, "dflash.zero_beta.hidden", h);
     let zero_dh = zero_beta(&mut g, &mut params, "dflash.zero_beta.head_dim", dh);
 
-    let tokens = g.input("noise_tokens", Shape::new(&[batch, block], f));
     let cos = g.input("rope_cos", Shape::new(&[block, half], f));
     let sin = g.input("rope_sin", Shape::new(&[block, half], f));
     let attn_mask = g.input("attn_mask", Shape::new(&[batch, total], f));
@@ -479,17 +497,22 @@ pub fn build_decoder_graph(
     // `[vocab, hidden]`. (`output.weight` below is the opposite: `mm` wants
     // `[hidden, vocab]`, so that one does get transposed.)
     let mut shared_params: Vec<String> = Vec::new();
-    let tok_embd = load_shared_raw(
-        &mut g,
-        &mut params,
-        weights,
-        "token_embd.weight",
-        Shape::new(&[v_sz, h], f),
-        &mut shared_params,
-    );
-    let flat_tokens = g.reshape_(tokens, vec![(batch * block) as i64]);
-    let embedded = g.gather_(tok_embd, flat_tokens, 0);
-    let mut x = g.reshape_(embedded, vec![batch as i64, block as i64, h as i64]);
+    let mut x = if host_embed {
+        g.input("noise_embeds", Shape::new(&[batch, block, h], f))
+    } else {
+        let tokens = g.input("noise_tokens", Shape::new(&[batch, block], f));
+        let tok_embd = load_shared_raw(
+            &mut g,
+            &mut params,
+            weights,
+            "token_embd.weight",
+            Shape::new(&[v_sz, h], f),
+            &mut shared_params,
+        );
+        let flat_tokens = g.reshape_(tokens, vec![(batch * block) as i64]);
+        let embedded = g.gather_(tok_embd, flat_tokens, 0);
+        g.reshape_(embedded, vec![batch as i64, block as i64, h as i64])
+    };
     if let Some(scale) = cfg.embedding_scale {
         let s = g.constant(scale as f64, f);
         x = g.mul(x, s);
@@ -655,34 +678,61 @@ pub fn build_decoder_graph(
         };
 
         let inter = cfg.intermediate_size;
-        let (gw, gs) = load_proj(
-            &mut g,
-            &mut params,
-            packed,
-            weights,
-            &format!("{p}.ffn_gate.weight"),
-        )?;
-        let (uw, us) = load_proj(
-            &mut g,
-            &mut params,
-            packed,
-            weights,
-            &format!("{p}.ffn_up.weight"),
-        )?;
-        let gate = emit_proj(
-            &mut g,
-            normed,
-            gw,
-            gs,
-            Shape::new(&[batch, block, inter], f),
-        );
-        let up = emit_proj(
-            &mut g,
-            normed,
-            uw,
-            us,
-            Shape::new(&[batch, block, inter], f),
-        );
+        let gate_key = format!("{p}.ffn_gate.weight");
+        let up_key = format!("{p}.ffn_up.weight");
+        let (gate, up) = if weights.packed_meta(&gate_key).is_none()
+            && weights.packed_meta(&up_key).is_none()
+        {
+            let (g_data, g_shape) = weights
+                .take_transposed(&gate_key)
+                .map_err(|e| anyhow!("dflash: missing weight {gate_key}: {e}"))?;
+            let (u_data, u_shape) = weights
+                .take_transposed(&up_key)
+                .map_err(|e| anyhow!("dflash: missing weight {up_key}: {e}"))?;
+            if g_shape != [h, inter] || u_shape != [h, inter] {
+                bail!(
+                    "dflash: unexpected gate/up transposed shapes {g_shape:?}/{u_shape:?} (want [{h}, {inter}])"
+                );
+            }
+            let mut gu_data = Vec::with_capacity(h * 2 * inter);
+            for r in 0..h {
+                gu_data.extend_from_slice(&g_data[r * inter..(r + 1) * inter]);
+                gu_data.extend_from_slice(&u_data[r * inter..(r + 1) * inter]);
+            }
+            let gu_name = format!("{p}.ffn_gate_up.weight");
+            let gu_w = g.param(&gu_name, Shape::new(&[h, 2 * inter], DType::F32));
+            params.insert(gu_name, gu_data);
+            let gu = g.mm(normed, gu_w);
+            let slice_shape = Shape::new(&[batch, block, inter], f);
+            let gate = g.add_node(
+                Op::Slice {
+                    axis: 2,
+                    start: 0,
+                    len: inter,
+                    step: 1,
+                },
+                vec![gu],
+                slice_shape.clone(),
+            );
+            let up = g.add_node(
+                Op::Slice {
+                    axis: 2,
+                    start: inter,
+                    len: inter,
+                    step: 1,
+                },
+                vec![gu],
+                slice_shape,
+            );
+            (gate, up)
+        } else {
+            let (gw, gs) = load_proj(&mut g, &mut params, packed, weights, &gate_key)?;
+            let (uw, us) = load_proj(&mut g, &mut params, packed, weights, &up_key)?;
+            (
+                emit_proj(&mut g, normed, gw, gs, Shape::new(&[batch, block, inter], f)),
+                emit_proj(&mut g, normed, uw, us, Shape::new(&[batch, block, inter], f)),
+            )
+        };
         let act = {
             let s = g.silu(gate);
             g.mul(s, up)
@@ -739,10 +789,40 @@ pub fn build_decoder_graph(
         logits: None,
         hidden: 0,
         selector: None,
+        host_selector: None,
         kv_base: 0,
         shared_params,
     };
     match d2 {
+        Some(c) if host_embed => {
+            let (hw, hs) = load_proj(
+                &mut g,
+                &mut params,
+                packed,
+                weights,
+                "selector_hidden.weight",
+            )?;
+            let hgate = emit_proj(
+                &mut g,
+                hidden,
+                hw,
+                hs,
+                Shape::new(&[batch, block, c.selector_rank], f),
+            );
+            let k = c.selector_top_k;
+            let cand = g.add_node(
+                Op::TopK { k },
+                vec![logits],
+                Shape::new(&[batch, block, k], f),
+            );
+            let unary = g.gather_elements(logits, cand, 2);
+            outs.push(cand);
+            outs.push(unary);
+            outs.push(hgate);
+            meta.host_selector = Some((0, 1, 2));
+            meta.hidden = 3;
+            outs.push(hidden);
+        }
         Some(c) => {
             let (cand, scores) = emit_selector_weights(
                 &mut g,

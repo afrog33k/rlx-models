@@ -307,13 +307,13 @@ pub struct Qwen4ExpRunner {
     last_hc: Option<Vec<f32>>,
 }
 
-fn next_param_scope(path: &Path) -> String {
+pub(crate) fn next_param_scope(path: &Path) -> String {
     static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT_SCOPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("qwen4exp:{}:{id}", path.display())
 }
 
-fn with_weight_source<T>(
+pub(crate) fn with_weight_source<T>(
     cfg: &Qwen4ExpConfig,
     loader: &mut dyn rlx_core::weight_loader::WeightLoader,
     packed: bool,
@@ -385,7 +385,7 @@ impl WeightSource for FallbackWeightSource<'_> {
     }
 }
 
-fn host_embeds_for(
+pub(crate) fn host_embeds_for(
     embed_host: Option<&[f32]>,
     vocab_size: usize,
     hidden_size: usize,
@@ -440,13 +440,17 @@ impl Qwen4ExpRunner {
             host_embed: opts.host_embed,
             resident_kv,
             resident_conv: resident_kv,
+            verify_resident: false,
             last_row_logits: false,
+            tap_layers: Vec::new(),
         };
         let pre_opts = DecodeStepOpts {
             host_embed: opts.host_embed,
             resident_kv: false,
             resident_conv: false,
+            verify_resident: false,
             last_row_logits: opts.mtp.is_none(),
+            tap_layers: Vec::new(),
         };
 
         let mut me = {
@@ -546,7 +550,9 @@ impl Qwen4ExpRunner {
                 host_embed: opts.host_embed,
                 resident_kv: false,
                 resident_conv: false,
+                verify_resident: false,
                 last_row_logits: false,
+                tap_layers: Vec::new(),
             };
             let mut verify_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
                 .with_context(|| format!("qwen4exp: re-opening {path:?} for MTP verify"))?;
@@ -705,7 +711,9 @@ impl Qwen4ExpRunner {
                 host_embed: false,
                 resident_kv,
                 resident_conv: resident_kv,
+                verify_resident: false,
                 last_row_logits: false,
+                tap_layers: Vec::new(),
             },
             crate::common::qwen4_fused_ops_for(opts.device),
         )?;
@@ -753,7 +761,9 @@ impl Qwen4ExpRunner {
                 host_embed: false,
                 resident_kv,
                 resident_conv: resident_kv,
+                verify_resident: false,
                 last_row_logits: false,
+                tap_layers: Vec::new(),
             },
             fused_gpu_ops,
         )?;
@@ -769,7 +779,9 @@ impl Qwen4ExpRunner {
                 host_embed: false,
                 resident_kv: false,
                 resident_conv: false,
+                verify_resident: false,
                 last_row_logits: true,
+                tap_layers: Vec::new(),
             },
             fused_gpu_ops,
         )?;
@@ -1526,14 +1538,14 @@ impl LmRunner for Qwen4ExpRunner {
     }
 }
 
-fn path_str(p: &Path) -> Result<&str> {
+pub(crate) fn path_str(p: &Path) -> Result<&str> {
     p.to_str()
         .ok_or_else(|| anyhow::anyhow!("qwen4exp: {p:?} is not valid UTF-8"))
 }
 
 /// Probe sibling split GGUF shards (`-00001-of-000NN.gguf` -> `-00002-of-000NN.gguf`, …)
 /// for [`PLE_TABLE_TENSOR`] when shard 1 does not carry it directly.
-fn discover_split_ple_shard(first_shard: &Path, head_dim: usize) -> Option<std::path::PathBuf> {
+pub(crate) fn discover_split_ple_shard(first_shard: &Path, head_dim: usize) -> Option<std::path::PathBuf> {
     let name = first_shard.file_name()?.to_str()?;
     let stem = name.strip_suffix(".gguf")?;
     let of_pos = stem.rfind("-of-")?;

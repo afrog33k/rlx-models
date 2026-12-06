@@ -264,6 +264,11 @@ pub fn hf_to_dflash_name(hf: &str) -> Option<String> {
         "hidden_norm.weight" => return Some("enc.output_norm.weight".into()),
         "norm.weight" => return Some("output_norm.weight".into()),
         "d2t" => return Some("d2t".into()),
+        "candidate_selector.hidden_projection.weight" => return Some("selector_hidden.weight".into()),
+        "candidate_selector.predecessor_codebook" => {
+            return Some("selector_predecessor.weight".into());
+        }
+        "candidate_selector.successor_codebook" => return Some("selector_successor.weight".into()),
         _ => {}
     }
 
@@ -288,9 +293,13 @@ pub fn hf_to_dflash_name(hf: &str) -> Option<String> {
         "mlp.down_proj.weight" => "ffn_down.weight",
         // DFlash2 conv / selector, for whenever a safetensors DFlash2 lands.
         "attention_conv.base_kernel" => "attn_conv_base",
-        "attention_conv.kernel_projection" => "attn_conv_proj.weight",
+        "attention_conv.kernel_projection" | "attention_conv.kernel_projection.weight" => {
+            "attn_conv_proj.weight"
+        }
         "mlp_conv.base_kernel" => "ffn_conv_base",
-        "mlp_conv.kernel_projection" => "ffn_conv_proj.weight",
+        "mlp_conv.kernel_projection" | "mlp_conv.kernel_projection.weight" => {
+            "ffn_conv_proj.weight"
+        }
         _ => return None,
     };
     Some(format!("blk.{idx}.{suffix}"))
@@ -376,14 +385,18 @@ impl DflashConfig {
             // `"sliding_window": null` is the common case and means "no window".
             sliding_window: usize_at("sliding_window").filter(|w| *w > 0),
             mask_token_id: d["mask_token_id"].as_u64().map(|x| x as u32),
-            sample_from_anchor: d["sample_from_anchor"].as_bool().unwrap_or(true),
+            sample_from_anchor: d["sample_from_anchor"]
+                .as_bool()
+                .unwrap_or(dflash2.is_none()),
             dflash2,
             logit_scale: v["output_multiplier"]
                 .as_f64()
+                .or_else(|| d["output_multiplier"].as_f64())
                 .map(|x| x as f32)
                 .filter(|x| *x != 0.0),
             final_logit_softcapping: v["final_logit_softcapping"]
                 .as_f64()
+                .or_else(|| d["final_logit_softcapping"].as_f64())
                 .map(|x| x as f32)
                 .filter(|x| *x != 0.0),
             embedding_scale: v["input_embedding_scale"]
@@ -521,5 +534,64 @@ mod tests {
                 "mapper never emits {want}"
             );
         }
+    }
+
+    #[test]
+    fn parses_qwen4_dflash2_hf_config_and_all_tensor_names() {
+        let j = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "block_size": 8,
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "vocab_size": 248320,
+            "sliding_window": 2048,
+            "dflash_config": {
+                "block_size": 8,
+                "target_layer_ids": [19, 23, 27, 31, 35],
+                "mask_token_id": 248077,
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "output_multiplier": 1.0,
+                "final_logit_softcapping": null
+            }
+        });
+        let cfg = DflashConfig::from_hf_json(&j).unwrap();
+        assert_eq!(cfg.block_size, 8);
+        assert_eq!(cfg.target_layers, vec![19, 23, 27, 31, 35]);
+        assert_eq!(cfg.mask_token_id, Some(248077));
+        assert!(!cfg.sample_from_anchor);
+        assert_eq!(cfg.logit_scale, Some(1.0));
+        let d2 = cfg.dflash2.expect("expected dflash2 config");
+        assert_eq!(d2.conv_kernel_size, 2);
+        assert_eq!(d2.conv_group_size, 16);
+        assert_eq!(d2.selector_rank, 256);
+        assert_eq!(d2.selector_top_k, 16);
+
+        assert_eq!(
+            hf_to_dflash_name("candidate_selector.hidden_projection.weight").as_deref(),
+            Some("selector_hidden.weight")
+        );
+        assert_eq!(
+            hf_to_dflash_name("candidate_selector.predecessor_codebook").as_deref(),
+            Some("selector_predecessor.weight")
+        );
+        assert_eq!(
+            hf_to_dflash_name("candidate_selector.successor_codebook").as_deref(),
+            Some("selector_successor.weight")
+        );
+        assert_eq!(
+            hf_to_dflash_name("layers.0.attention_conv.kernel_projection.weight").as_deref(),
+            Some("blk.0.attn_conv_proj.weight")
+        );
+        assert_eq!(
+            hf_to_dflash_name("layers.4.mlp_conv.kernel_projection.weight").as_deref(),
+            Some("blk.4.ffn_conv_proj.weight")
+        );
     }
 }

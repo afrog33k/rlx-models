@@ -10802,6 +10802,7 @@ dependencies = [
  "anyhow",
  "rlx-cli",
  "rlx-cpu",
+ "rlx-dflash",
  "rlx-distributed",
  "rlx-flow",
  "rlx-gguf",

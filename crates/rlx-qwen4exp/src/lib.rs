@@ -146,6 +146,7 @@ pub mod attention;
 pub mod common;
 pub mod config;
 pub mod decode;
+pub mod dflash;
 pub mod flow;
 pub mod gdn;
 pub mod hc;

@@ -77,9 +77,10 @@ use rlx_runtime::spec_decode::{AcceptDecision, SparseDist, speculative_accept_sp
 use rlx_runtime::{CompiledGraph, Device, Session};
 
 use crate::builder::{
-    DecoderOutputs, build_decoder_graph, build_encoder_graph, build_kv_inject_graph, rope_tables,
+    DecoderOutputs, build_decoder_graph_with_opts, build_encoder_graph, build_kv_inject_graph,
+    rope_tables,
 };
-use crate::config::DflashConfig;
+use crate::config::{DflashConfig, hf_to_dflash_name};
 use crate::selector::{SelectorLattice, SelectorSampling, walk_lattice};
 use crate::speculate::SpecStats;
 
@@ -192,6 +193,9 @@ pub struct DrafterOptions {
     /// Drop a draft shorter than this rather than spend a target forward on it.
     pub n_min: usize,
     pub seed: u64,
+    /// Feed pre-gathered `[batch, block, hidden]` noise embeddings from the host
+    /// instead of uploading `token_embd.weight` onto the device.
+    pub host_embed: bool,
 }
 
 impl Default for DrafterOptions {
@@ -203,7 +207,92 @@ impl Default for DrafterOptions {
             sampling: SelectorSampling::Greedy,
             n_min: 1,
             seed: 0x5eed,
+            host_embed: false,
         }
+    }
+}
+
+/// Adapts an HF safetensors drafter [`WeightLoader`] via [`hf_to_dflash_name`],
+/// optionally forwarding `"output.weight"` from a target [`WeightLoader`] so
+/// quantized LM heads remain packed instead of expanding to F32.
+pub struct HfDflashLoader {
+    draft: Box<dyn WeightLoader>,
+    target: Option<Box<dyn WeightLoader>>,
+    map: HashMap<String, String>,
+}
+
+impl HfDflashLoader {
+    pub fn new(draft: Box<dyn WeightLoader>, target: Option<Box<dyn WeightLoader>>) -> Self {
+        let map = draft
+            .remaining_keys()
+            .into_iter()
+            .filter_map(|k| hf_to_dflash_name(&k).map(|v| (v, k)))
+            .collect();
+        Self { draft, target, map }
+    }
+
+    fn src(&self, key: &str) -> Result<&str> {
+        self.map
+            .get(key)
+            .map(String::as_str)
+            .with_context(|| format!("dflash: HF checkpoint has no tensor for {key}"))
+    }
+}
+
+impl WeightLoader for HfDflashLoader {
+    fn len(&self) -> usize {
+        self.map.len() + usize::from(self.target.is_some())
+    }
+    fn remaining_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.map.keys().cloned().collect();
+        if self.target.is_some() {
+            keys.push("output.weight".to_string());
+        }
+        keys
+    }
+    fn take(&mut self, key: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+        if key == "output.weight"
+            && let Some(ref mut tgt) = self.target
+        {
+            return tgt.take("output.weight");
+        }
+        let s = self.src(key)?.to_string();
+        self.draft.take(&s)
+    }
+    fn take_transposed(&mut self, key: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+        if key == "output.weight"
+            && let Some(ref mut tgt) = self.target
+        {
+            return tgt.take_transposed("output.weight");
+        }
+        let s = self.src(key)?.to_string();
+        self.draft.take_transposed(&s)
+    }
+    fn packed_meta(&self, key: &str) -> Option<(rlx_ir::quant::QuantScheme, Vec<usize>)> {
+        if key == "output.weight" {
+            return self
+                .target
+                .as_ref()
+                .and_then(|t| t.packed_meta("output.weight"));
+        }
+        None
+    }
+    fn tensor_bytes_borrowed(&self, key: &str) -> Option<&[u8]> {
+        if key == "output.weight" {
+            return self
+                .target
+                .as_ref()
+                .and_then(|t| t.tensor_bytes_borrowed("output.weight"));
+        }
+        None
+    }
+    fn read_tensor_bytes_into(&self, key: &str, buf: &mut Vec<u8>) -> Result<bool> {
+        if key == "output.weight"
+            && let Some(ref tgt) = self.target
+        {
+            return tgt.read_tensor_bytes_into("output.weight", buf);
+        }
+        Ok(false)
     }
 }
 
@@ -329,6 +418,11 @@ pub struct DflashDrafter {
     rng: Philox4x32,
     /// Shared params still waiting on the target's copy.
     missing_shared: Vec<String>,
+    /// Host-resident embedding table when [`DrafterOptions::host_embed`] is enabled.
+    host_embed: Option<std::sync::Arc<Vec<f32>>>,
+    /// Host-resident DFlash2 selector codebooks `(sel_prev, sel_next)` when
+    /// [`DrafterOptions::host_embed`] is enabled (`[vocab, selector_rank]` each).
+    host_selector_codebooks: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 impl DflashDrafter {
@@ -377,8 +471,15 @@ impl DflashDrafter {
         let mut cap = opts.min_bucket.max(1);
         loop {
             let mut packed = HashMap::new();
-            let (g, p, meta) =
-                build_decoder_graph(&cfg, &mut w, 1, cfg.block_size, cap, &mut packed)?;
+            let (g, p, meta) = build_decoder_graph_with_opts(
+                &cfg,
+                &mut w,
+                1,
+                cfg.block_size,
+                cap,
+                opts.host_embed,
+                &mut packed,
+            )?;
             let mut c = Session::new(device).compile(g);
             bind(&mut c, p, &packed, &w)?;
             if decoders.is_empty() {
@@ -390,6 +491,18 @@ impl DflashDrafter {
             }
             cap *= 2;
         }
+
+        let host_selector_codebooks = if opts.host_embed && cfg.dflash2.is_some() {
+            let (prev, _) = w
+                .take("selector_predecessor.weight")
+                .context("dflash: loading selector_predecessor.weight on host")?;
+            let (next, _) = w
+                .take("selector_successor.weight")
+                .context("dflash: loading selector_successor.weight on host")?;
+            Some((prev, next))
+        } else {
+            None
+        };
 
         let n_layers = cfg.num_hidden_layers;
         Ok(Self {
@@ -403,7 +516,13 @@ impl DflashDrafter {
             cache: vec![Vec::new(); n_layers * 2],
             n_past: 0,
             missing_shared,
+            host_embed: None,
+            host_selector_codebooks,
         })
+    }
+
+    pub fn set_host_embed(&mut self, table: std::sync::Arc<Vec<f32>>) {
+        self.host_embed = Some(table);
     }
 
     pub fn n_past(&self) -> usize {
@@ -551,13 +670,41 @@ impl DflashDrafter {
         let names: Vec<String> = (0..self.cfg.num_hidden_layers)
             .flat_map(|i| [format!("past_k_{i}"), format!("past_v_{i}")])
             .collect();
-        let mut inputs: Vec<(&str, &[f32])> = vec![
-            ("noise_tokens", tokens.as_slice()),
-            ("rope_cos", cos.as_slice()),
-            ("rope_sin", sin.as_slice()),
-            ("attn_mask", attn.as_slice()),
-        ];
-        if self.cfg.dflash2.is_some() {
+        let mut noise_embeds: Vec<f32> = Vec::new();
+        let mut inputs: Vec<(&str, &[f32])> = if self.opts.host_embed {
+            let table = self.host_embed.as_ref().context(
+                "dflash: DrafterOptions::host_embed requires set_host_embed() before propose()",
+            )?;
+            let h = self.cfg.hidden_size;
+            let a_off = (anchor as usize) * h;
+            let m_off = (mask_id as usize) * h;
+            if a_off + h > table.len() || m_off + h > table.len() {
+                bail!(
+                    "dflash: host_embed table too short ({}) for token anchor={anchor} mask={mask_id} (h={h})",
+                    table.len()
+                );
+            }
+            noise_embeds.resize(block * h, 0.0);
+            noise_embeds[..h].copy_from_slice(&table[a_off..a_off + h]);
+            for pos in 1..block {
+                noise_embeds[pos * h..(pos + 1) * h].copy_from_slice(&table[m_off..m_off + h]);
+            }
+            vec![
+                ("noise_embeds", noise_embeds.as_slice()),
+                ("rope_cos", cos.as_slice()),
+                ("rope_sin", sin.as_slice()),
+                ("attn_mask", attn.as_slice()),
+            ]
+        } else {
+            vec![
+                ("noise_tokens", tokens.as_slice()),
+                ("rope_cos", cos.as_slice()),
+                ("rope_sin", sin.as_slice()),
+                ("attn_mask", attn.as_slice()),
+            ]
+        };
+        let need_anchor_input = self.decoders[idx].2.selector.is_some();
+        if need_anchor_input {
             inputs.push(("anchor_ids", &anchor_in));
         }
         for (i, n) in names.iter().enumerate() {
@@ -567,30 +714,40 @@ impl DflashDrafter {
         let (_, decoder, meta) = &mut self.decoders[idx];
         let out = decoder.run(&inputs);
 
-        match (meta.selector, meta.logits) {
-            (Some((ci, si)), _) => {
+        let lattice = match (meta.selector, meta.host_selector, meta.logits) {
+            (Some((ci, si)), _, _) => {
                 let d2 = self.cfg.dflash2.expect("selector implies dflash2");
-                let lattice = SelectorLattice {
+                SelectorLattice {
                     batch: 1,
                     block,
                     top_k: d2.selector_top_k,
                     cand_ids: out[ci].iter().map(|v| *v as u32).collect(),
                     scores: out[si].clone(),
-                };
-                let mut blocks =
-                    walk_lattice(&lattice, self.opts.sampling, self.opts.n_min, &mut self.rng);
-                let b = blocks.remove(0);
-                let dists = b
-                    .dists
-                    .into_iter()
-                    .map(|d| SparseDist {
-                        ids: d.ids,
-                        probs: d.probs,
-                    })
-                    .collect();
-                Ok((b.tokens, dists))
+                }
             }
-            (None, Some(li)) => {
+            (_, Some((ci, ui, hi)), _) => {
+                let d2 = self.cfg.dflash2.expect("host_selector implies dflash2");
+                let (sel_prev, sel_next) = self
+                    .host_selector_codebooks
+                    .as_ref()
+                    .context("dflash: host_selector requires host selector codebooks")?;
+                let k = d2.selector_top_k;
+                let rank = d2.selector_rank;
+                let cand_ids: Vec<u32> = out[ci].iter().map(|v| *v as u32).collect();
+                let unary = &out[ui];
+                let hgate = &out[hi];
+                let scores = score_host_lattice(
+                    anchor, block, k, rank, &cand_ids, unary, hgate, sel_prev, sel_next,
+                )?;
+                SelectorLattice {
+                    batch: 1,
+                    block,
+                    top_k: k,
+                    cand_ids,
+                    scores,
+                }
+            }
+            (_, _, Some(li)) => {
                 // DFlash v1: no lattice, so each slot is its own argmax and
                 // there is no proposal distribution to verify against.
                 let v = self.cfg.vocab_size;
@@ -609,11 +766,69 @@ impl DflashDrafter {
                 if tokens.len() < self.opts.n_min {
                     tokens.clear();
                 }
-                Ok((tokens, Vec::new()))
+                return Ok((tokens, Vec::new()));
             }
             _ => bail!("dflash: decoder produced neither logits nor a lattice"),
+        };
+
+        let mut blocks =
+            walk_lattice(&lattice, self.opts.sampling, self.opts.n_min, &mut self.rng);
+        let b = blocks.remove(0);
+        let dists = b
+            .dists
+            .into_iter()
+            .map(|d| SparseDist {
+                ids: d.ids,
+                probs: d.probs,
+            })
+            .collect();
+        Ok((b.tokens, dists))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_host_lattice(
+    anchor: u32,
+    block: usize,
+    k: usize,
+    rank: usize,
+    cand_ids: &[u32],
+    unary: &[f32],
+    hgate: &[f32],
+    sel_prev: &[f32],
+    sel_next: &[f32],
+) -> Result<Vec<f32>> {
+    let mut scores = vec![0.0f32; (block - 1) * k * k];
+    for pos in 1..block {
+        let h_row = &hgate[pos * rank..(pos + 1) * rank];
+        let base = (pos - 1) * k * k;
+        let a_count = if pos == 1 { 1 } else { k };
+        for a in 0..a_count {
+            let pid = if pos == 1 {
+                anchor as usize
+            } else {
+                cand_ids[(pos - 1) * k + a] as usize
+            };
+            let a_row = sel_prev
+                .get(pid * rank..(pid + 1) * rank)
+                .with_context(|| format!("dflash: predecessor token {pid} out of sel_prev range"))?;
+            for b in 0..k {
+                let nid = cand_ids[pos * k + b] as usize;
+                let b_row = sel_next
+                    .get(nid * rank..(nid + 1) * rank)
+                    .with_context(|| format!("dflash: successor token {nid} out of sel_next range"))?;
+                let dot: f32 = (0..rank).map(|r| (a_row[r] * h_row[r]) * b_row[r]).sum();
+                scores[base + a * k + b] = dot + unary[pos * k + b];
+            }
+        }
+        if pos == 1 {
+            let (first_row, rest) = scores[base..base + k * k].split_at_mut(k);
+            for dst in rest.chunks_exact_mut(k) {
+                dst.copy_from_slice(first_row);
+            }
         }
     }
+    Ok(scores)
 }
 
 /// Drives a [`DflashDrafter`] against a [`DflashTarget`].
@@ -1210,5 +1425,57 @@ mod tests {
         let d = greedy_accept(&[5, 6], &target);
         assert_eq!(d.accepted, vec![5, 6]);
         assert_eq!(d.corrected, Some(7), "bonus from the extra slot");
+    }
+
+    #[test]
+    fn host_embed_dflash2_selector_matches_device_selector_exactly() {
+        let d2 = crate::config::Dflash2Config {
+            conv_kernel_size: 2,
+            conv_group_size: 2,
+            selector_rank: 4,
+            selector_top_k: 4,
+        };
+        let cfg = crate::builder::tests::cfg(Some(d2));
+        let tap_dim = cfg.fused_input_dim();
+        let (embed_table, _) = crate::builder::tests::synth(&cfg)
+            .take("token_embd.weight")
+            .unwrap();
+        let embed_arc = std::sync::Arc::new(embed_table);
+
+        let mut w_dev = crate::builder::tests::synth(&cfg);
+        let mut d_dev = DflashDrafter::new(
+            cfg.clone(),
+            &mut w_dev,
+            DrafterOptions {
+                max_context: 64,
+                min_bucket: 32,
+                host_embed: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut w_host = crate::builder::tests::synth(&cfg);
+        let mut d_host = DflashDrafter::new(
+            cfg,
+            &mut w_host,
+            DrafterOptions {
+                max_context: 64,
+                min_bucket: 32,
+                host_embed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        d_host.set_host_embed(embed_arc);
+
+        let taps = vec![0.05f32; 3 * tap_dim];
+        d_dev.inject(&taps).unwrap();
+        d_host.inject(&taps).unwrap();
+
+        let (toks_dev, _) = d_dev.propose(7).unwrap();
+        let (toks_host, _) = d_host.propose(7).unwrap();
+        assert_eq!(toks_host, toks_dev);
+        assert!(!toks_host.is_empty());
     }
 }
