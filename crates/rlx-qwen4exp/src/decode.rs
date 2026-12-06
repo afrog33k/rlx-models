@@ -161,8 +161,10 @@ pub struct DecodeLayout {
     pub kv_out_indices: Vec<(usize, usize)>,
     /// 1-based extra output index per GDN layer when `resident_conv`.
     pub gdn_conv_out_indices: Vec<usize>,
-    /// 1-based extra output indices `[chunk]` of GDN scan checkpoints per GDN layer when `verify_resident`.
-    pub gdn_scan_ckpt_out_indices: Vec<Vec<usize>>,
+    /// 1-based extra output index per GDN layer holding packed `[out, checkpoints]` when `verify_resident`.
+    pub gdn_scan_ckpt_out_indices: Vec<usize>,
+    /// Leading output elements `[1, chunk, n_v_heads, state_size]` before checkpoints in packed GDN output.
+    pub gdn_scan_out_elems: usize,
     /// 1-based extra output index per PLE layer when `resident_conv`.
     pub ple_conv_out_indices: Vec<usize>,
     /// 1-based extra output index of concatenated residual taps `[1, chunk, tap_width]`.
@@ -252,9 +254,8 @@ impl DecodeLayout {
                         next_side_out += 1;
                     }
                     if verify_resident {
-                        let ckpts: Vec<usize> = (0..chunk).map(|k| next_side_out + k).collect();
-                        next_side_out += chunk;
-                        gdn_scan_ckpt_out_indices.push(ckpts);
+                        gdn_scan_ckpt_out_indices.push(next_side_out);
+                        next_side_out += 1;
                     }
                     if conv_resident {
                         gdn.push((if sw > 0 { off } else { 0 }, conv_w, sw));
@@ -294,6 +295,7 @@ impl DecodeLayout {
             kv_out_indices,
             gdn_conv_out_indices,
             gdn_scan_ckpt_out_indices,
+            gdn_scan_out_elems: chunk * cfg.n_v_heads() * cfg.ssm_state_size,
             ple_conv_out_indices,
             taps_out_index,
             tap_width,
@@ -654,9 +656,10 @@ pub fn build_qwen4exp_step_flow_with_fused(
                             .expect("verify_resident exports padded_conv");
                         let mut sink = kv_side_sink.lock().unwrap();
                         sink.push(padded_conv);
-                        for ckpt in next.scan_checkpoints {
-                            sink.push(ckpt);
-                        }
+                        sink.push(
+                            next.scan_ckpt_packed
+                                .expect("verify_resident exports scan_ckpt_packed"),
+                        );
                     } else {
                         if resident_conv {
                             kv_side_sink.lock().unwrap().push(next.conv);
@@ -1457,10 +1460,7 @@ mod tests {
         let mut indices: Vec<usize> = Vec::new();
         indices.extend(layout.ple_conv_out_indices.iter().copied());
         indices.extend(layout.gdn_conv_out_indices.iter().copied());
-        for ckpts in &layout.gdn_scan_ckpt_out_indices {
-            assert_eq!(ckpts.len(), chunk);
-            indices.extend(ckpts.iter().copied());
-        }
+        indices.extend(layout.gdn_scan_ckpt_out_indices.iter().copied());
         for &(k, v) in &layout.kv_out_indices {
             indices.push(k);
             indices.push(v);
@@ -1657,10 +1657,11 @@ mod tests {
                 let off = commit * gdn_conv_dim;
                 dst.copy_from_slice(&padded[off..off + len]);
             }
-            for (gi, ckpts) in ver_layout.gdn_scan_ckpt_out_indices.iter().enumerate() {
-                let ckpt = &outs[ckpts[commit - 1]];
+            for (gi, &ckpt_idx) in ver_layout.gdn_scan_ckpt_out_indices.iter().enumerate() {
+                let packed = &outs[ckpt_idx];
                 let dst = rolled.gdn_scan_mut(gi);
-                dst.copy_from_slice(ckpt);
+                let off = ver_layout.gdn_scan_out_elems + (commit - 1) * dst.len();
+                dst.copy_from_slice(&packed[off..off + dst.len()]);
             }
             for (pi, &conv_idx) in ver_layout.ple_conv_out_indices.iter().enumerate() {
                 let padded = &outs[conv_idx];

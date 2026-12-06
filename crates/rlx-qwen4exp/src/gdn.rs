@@ -111,8 +111,8 @@ pub struct GdnStateOut {
     pub scan: HirNodeId,
     /// `[1, hist + seq, conv_dim]` concatenated history buffer when exported.
     pub padded_conv: Option<HirNodeId>,
-    /// Per-step post-update scan checkpoints `S_1 .. S_seq` when `save_checkpoints` is enabled.
-    pub scan_checkpoints: Vec<HirNodeId>,
+    /// Packed `[out, checkpoints]` tensor (`out_elems + out_elems * state_size`) when `save_checkpoints` is enabled.
+    pub scan_ckpt_packed: Option<HirNodeId>,
 }
 
 impl GdnDims {
@@ -358,7 +358,7 @@ pub fn emit_gdn_with_state_opts(
     let q_l2 = l2_norm(emit, &format!("{prefix}.gdn.q_l2"), q4, n, d.eps);
     let k_l2 = l2_norm(emit, &format!("{prefix}.gdn.k_l2"), k4, n, d.eps);
 
-    let (scan, next_scan, scan_checkpoints) = {
+    let (scan, next_scan, scan_ckpt_packed) = {
         let mut gb = HirMut::new(emit.hir());
         let factor = nv / nk;
         let q_rep = tile_heads(&mut gb, q_l2, factor);
@@ -366,48 +366,21 @@ pub fn emit_gdn_with_state_opts(
         let out_shape = Shape::new(&[1, s, nv, n], f);
         match state {
             Some(st) if save_checkpoints => {
-                let zero = scalar_in(&mut gb, 0.0);
-                let one = scalar_in(&mut gb, 1.0);
-                let dep_q = gb.sum(q_rep, vec![0, 1, 2, 3], false);
-                let z_dep = gb.mul(dep_q, zero);
-                let keep_0 = gb.add(one, z_dep);
-                let mut cur_slot = gb.mul(st.scan, keep_0);
-                let mut y_steps = Vec::with_capacity(s);
-                let mut ckpts = Vec::with_capacity(s);
-                let step_shape = Shape::new(&[1, 1, nv, n], f);
-                for t in 0..s {
-                    let q_t = gb.narrow_(q_rep, 1, t, 1);
-                    let k_t = gb.narrow_(k_rep, 1, t, 1);
-                    let v_t = gb.narrow_(v4, 1, t, 1);
-                    let g_t = gb.narrow_(gate_g, 1, t, 1);
-                    let b_t = gb.narrow_(beta, 1, t, 1);
-                    let y_t = gb.gated_delta_net_carry(
-                        q_t,
-                        k_t,
-                        v_t,
-                        g_t,
-                        b_t,
-                        cur_slot,
-                        n,
-                        step_shape.clone(),
-                    );
-                    y_steps.push(y_t);
-                    let total_t = gb.sum(y_t, vec![0, 1, 2, 3], false);
-                    let z_tot = gb.mul(total_t, zero);
-                    let keep_t = gb.add(one, z_tot);
-                    let s_ckpt = gb.mul(cur_slot, keep_t);
-                    ckpts.push(s_ckpt);
-                    if t + 1 < s {
-                        cur_slot = gb.mul(s_ckpt, keep_t);
-                    }
-                }
-                let y = if y_steps.len() == 1 {
-                    y_steps[0]
-                } else {
-                    gb.concat_(y_steps, 1)
-                };
-                let last = ckpts.last().copied();
-                (y, last, ckpts)
+                let out_elems = s * nv * n;
+                let ckpt_elems = out_elems * n;
+                let packed = gb.gated_delta_net_carry(
+                    q_rep,
+                    k_rep,
+                    v4,
+                    gate_g,
+                    beta,
+                    st.scan,
+                    n,
+                    Shape::new(&[out_elems + ckpt_elems], f),
+                );
+                let out_flat = gb.narrow_(packed, 0, 0, out_elems);
+                let y = gb.reshape_(out_flat, vec![1, si, nv as i64, n as i64]);
+                (y, Some(st.scan), Some(packed))
             }
             Some(st) => {
                 // No pre-scale on q: the op applies `state^-0.5` itself.
@@ -425,12 +398,12 @@ pub fn emit_gdn_with_state_opts(
                 let one = scalar_in(&mut gb, 1.0);
                 let dep = gb.mul(total, zero);
                 let keep = gb.add(one, dep);
-                (y, Some(gb.mul(st.scan, keep)), Vec::new())
+                (y, Some(gb.mul(st.scan, keep)), None)
             }
             None => (
                 gb.gated_delta_net(q_rep, k_rep, v4, gate_g, beta, n, out_shape),
                 None,
-                Vec::new(),
+                None,
             ),
         }
     };
@@ -463,7 +436,7 @@ pub fn emit_gdn_with_state_opts(
             conv,
             scan,
             padded_conv,
-            scan_checkpoints,
+            scan_ckpt_packed,
         }),
         _ => None,
     };

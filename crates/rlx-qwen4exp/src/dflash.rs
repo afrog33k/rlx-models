@@ -167,11 +167,12 @@ impl Qwen4DflashTarget {
             }
 
             let scan_len = self.session.gdn_scan(gi).len();
-            let ckpt_out = self.verify_layout.gdn_scan_ckpt_out_indices[gi][commit - 1];
+            let ckpt_out = self.verify_layout.gdn_scan_ckpt_out_indices[gi];
+            let ckpt_src = self.verify_layout.gdn_scan_out_elems + (commit - 1) * scan_len;
             if !self.verify.copy_output_to_handle(
                 &self.names.gdn[gi][1],
                 ckpt_out,
-                0,
+                ckpt_src,
                 0,
                 scan_len,
             ) {
