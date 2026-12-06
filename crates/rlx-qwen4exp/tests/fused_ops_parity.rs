@@ -14,7 +14,7 @@ use rlx_flow::{MapWeights, ModelFlow};
 use rlx_ir::{DType, Op, Shape};
 use rlx_qwen4exp::common::{
     OP_HC_COMBINE, OP_HC_GROUPED_RMS_NORM, OP_HC_LO_SILU, OP_HC_MIX_COLLAPSE, OP_MOE_COMBINE,
-    OP_SWIGLU2, parse_fused_ops_env, qwen4_fused_ops_for,
+    OP_SWIGLU2, parse_fused_ops_env, qwen4_fused_ops_env_enabled, qwen4_fused_ops_for,
 };
 use rlx_qwen4exp::decode::{
     DecodeNames, DecodeSession, DecodeStepOpts, ScanState, build_qwen4exp_step_flow_with_fused,
@@ -75,17 +75,20 @@ fn det_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
 }
 
 #[test]
-fn non_cuda_devices_and_env_disable_keep_portable_fallback() {
+fn non_cuda_rocm_devices_and_env_disable_keep_portable_fallback() {
     for d in [
         Device::Cpu,
         Device::Metal,
         Device::Gpu,
         Device::Mlx,
         Device::Vulkan,
-        Device::Rocm,
         Device::Ane,
     ] {
-        assert!(!qwen4_fused_ops_for(d), "{d:?} must not enable CUDA ops");
+        assert!(!qwen4_fused_ops_for(d), "{d:?} must keep portable ops");
+    }
+    if qwen4_fused_ops_env_enabled() {
+        assert!(qwen4_fused_ops_for(Device::Cuda));
+        assert!(qwen4_fused_ops_for(Device::Rocm));
     }
     assert!(parse_fused_ops_env(None));
     assert!(parse_fused_ops_env(Some("1")));

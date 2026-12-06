@@ -101,8 +101,18 @@ use crate::rope::{mrope_tables, text_section_pos};
 /// everything else gets [`ScanState::Portable`].
 pub fn scan_state_for(device: Device) -> ScanState {
     match device {
-        Device::Cpu | Device::Metal | Device::Gpu => ScanState::InPlace,
+        Device::Cpu | Device::Metal | Device::Gpu | Device::Cuda | Device::Rocm => {
+            ScanState::InPlace
+        }
         _ => ScanState::Portable,
+    }
+}
+
+fn resolve_scan(opts: &RunnerOptions) -> ScanState {
+    match opts.scan {
+        Some(s) => s,
+        None if opts.mtp.is_some() => ScanState::Portable,
+        None => scan_state_for(opts.device),
     }
 }
 
@@ -141,10 +151,9 @@ pub struct RunnerOptions {
     /// Read quantized weights packed (fused `DequantMatMul`, no f32 weight
     /// materialized). Ignored for an already-f32 checkpoint.
     pub packed: bool,
-    /// `None` keeps the scan state portable, so the runner can be [`reset`] and
-    /// re-driven. `Some` is taken verbatim — see [`scan_state_for`].
-    ///
-    /// [`reset`]: Qwen4ExpRunner::reset
+    /// `None` uses [`scan_state_for`]`(device)` (unless `mtp` is set, which
+    /// defaults to [`ScanState::Portable`] until on-device rollback is wired).
+    /// `Some` is taken verbatim.
     pub scan: Option<ScanState>,
     /// Where the n-gram table lives, when it is not in the file being opened.
     ///
@@ -411,7 +420,7 @@ impl Qwen4ExpRunner {
     ) -> Result<Self> {
         let path = path.as_ref();
         let cap = Self::resolve_cap(&cfg, &opts)?;
-        let scan = opts.scan.unwrap_or(ScanState::Portable);
+        let scan = resolve_scan(&opts);
         if opts.mtp.is_some() && scan == ScanState::InPlace {
             bail!(
                 "qwen4exp: speculative MTP requires ScanState::Portable \
@@ -479,6 +488,10 @@ impl Qwen4ExpRunner {
             let mut loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
                 .with_context(|| format!("qwen4exp: re-opening {path:?} for prefill"))?;
             let chunk = opts.prefill_chunk;
+            // Chunked prefill runs only a handful of chunks per prompt and its
+            // compiled graph lives in a separate arena from decode; keeping it
+            // `Portable` lets it return the post-prefill scan state so we can
+            // hand it off to an `InPlace` decode graph via `set_param`.
             let (model, layout) = Self::build(
                 &me.cfg,
                 loader.as_mut(),
@@ -486,7 +499,7 @@ impl Qwen4ExpRunner {
                 cap,
                 chunk,
                 trunk_output,
-                scan,
+                ScanState::Portable,
                 pre_opts,
                 crate::common::qwen4_fused_ops_for(opts.device),
             )?;
@@ -674,7 +687,7 @@ impl Qwen4ExpRunner {
             );
         }
         let cap = Self::resolve_cap(&cfg, &opts)?;
-        let scan = opts.scan.unwrap_or(ScanState::Portable);
+        let scan = resolve_scan(&opts);
         let resident_kv = scan == ScanState::InPlace
             && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
         let mut split = SplitMergedSource::new(&cfg, weights);
@@ -720,7 +733,7 @@ impl Qwen4ExpRunner {
             bail!("qwen4exp: from_sources is for prefill_chunk >= 2; use from_source");
         }
         let cap = Self::resolve_cap(&cfg, &opts)?;
-        let scan = opts.scan.unwrap_or(ScanState::Portable);
+        let scan = resolve_scan(&opts);
         let resident_kv = scan == ScanState::InPlace
             && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
         let mut split_dec = SplitMergedSource::new(&cfg, decode_weights);
@@ -746,7 +759,7 @@ impl Qwen4ExpRunner {
             cap,
             chunk,
             OutputKind::Logits,
-            scan,
+            ScanState::Portable,
             DecodeStepOpts {
                 host_embed: false,
                 resident_kv: false,
@@ -817,17 +830,16 @@ impl Qwen4ExpRunner {
         self.ple_bytes_transferred
     }
 
-    /// Clear the cache and the n-gram history.
-    ///
-    /// Fails under [`ScanState::InPlace`]: the scan param is zeroed at compile
-    /// time and cannot be re-zeroed, so the only honest reset is a rebuild.
+    /// Clear the cache, the n-gram history, and any on-device GDN scan state.
     pub fn reset(&mut self) -> Result<()> {
         if self.scan == ScanState::InPlace {
-            bail!(
-                "qwen4exp: this runner keeps the scan state on the device \
-                 (RunnerOptions::single_sequence), which cannot be re-zeroed \
-                 without rebuilding the graph — open a new runner per sequence"
-            );
+            let scan_w = self.cfg.n_v_heads() * self.cfg.ssm_state_size * self.cfg.ssm_state_size;
+            if scan_w > 0 && !self.names.gdn.is_empty() {
+                let zeros = vec![0.0f32; scan_w];
+                for [_, scan_name] in &self.names.gdn {
+                    self.decode.compiled.set_param(scan_name, &zeros);
+                }
+            }
         }
         self.session = DecodeSession::new(&self.cfg, self.layout.clone(), self.cap);
         self.consumed = 0;
@@ -861,6 +873,13 @@ impl Qwen4ExpRunner {
         }
         let chunk = self.prefill.as_ref().map(|g| g.chunk).unwrap_or(1);
         if chunk > 1 {
+            if self.scan == ScanState::InPlace && self.consumed > 0 {
+                bail!(
+                    "qwen4exp: chunked prefill after consumed tokens ({}) is unsupported \
+                     under ScanState::InPlace — call reset() first",
+                    self.consumed
+                );
+            }
             let layout = self
                 .prefill_layout
                 .clone()
@@ -869,6 +888,13 @@ impl Qwen4ExpRunner {
         }
         let out = self.prefill_chunks(ids, chunk);
         if chunk > 1 {
+            if out.is_ok() && self.scan == ScanState::InPlace {
+                for (i, [_, scan_name]) in self.names.gdn.iter().enumerate() {
+                    self.decode
+                        .compiled
+                        .set_param(scan_name, self.session.gdn_scan(i));
+                }
+            }
             // Back onto the one-token layout even if a chunk failed, so the
             // session is never left parsing the wrong graph's output.
             self.session.set_chunk(self.layout.clone(), 1)?;
@@ -1233,7 +1259,7 @@ impl Qwen4ExpRunner {
         let (model, layout) = built;
         let compiled =
             rlx_runtime::with_param_sharing_scope(scope, || compile_built(model, opts.device))?;
-        let scan = opts.scan.unwrap_or(ScanState::Portable);
+        let scan = resolve_scan(opts);
         let names = DecodeNames::new(&cfg);
         let session = if chunk == 1 {
             DecodeSession::new(&cfg, layout.clone(), cap)

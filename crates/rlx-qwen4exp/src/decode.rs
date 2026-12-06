@@ -768,6 +768,15 @@ impl DecodeSession {
         self.pad = vec![1.0; chunk];
         self.shift = [0.0];
         self.chunk = chunk;
+        for ((_, s), &(_, _, scan_w)) in self.gdn.iter_mut().zip(&layout.gdn) {
+            if scan_w == 0 {
+                s.clear();
+                s.shrink_to_fit();
+            } else if s.len() != scan_w {
+                s.clear();
+                s.resize(scan_w, 0.0);
+            }
+        }
         self.layout = layout;
         Ok(())
     }
@@ -897,6 +906,12 @@ impl DecodeSession {
     pub fn attn_cache(&self, layer_idx: usize) -> (&[f32], &[f32]) {
         let (k, v) = &self.attn[layer_idx];
         (k.as_slice(), v.as_slice())
+    }
+
+    /// Host-tracked GatedDeltaNet scan state for linear layer `layer_idx`
+    /// (empty under [`ScanState::InPlace`]).
+    pub fn gdn_scan(&self, layer_idx: usize) -> &[f32] {
+        self.gdn[layer_idx].1.as_slice()
     }
 
     /// Consume a step's packed output: store the new states and return the

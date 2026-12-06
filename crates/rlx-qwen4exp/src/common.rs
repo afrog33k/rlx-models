@@ -43,10 +43,13 @@ pub fn qwen4_fused_ops_env_enabled() -> bool {
     parse_fused_ops_env(std::env::var("RLX_QWEN4_FUSED_OPS").ok().as_deref())
 }
 
-/// True when `device` supports the Phase-1 native CUDA fused ops and
+/// True when `device` supports the Phase-1 native CUDA/ROCm fused ops and
 /// `RLX_QWEN4_FUSED_OPS` is not disabled.
 pub fn qwen4_fused_ops_for(device: rlx_runtime::Device) -> bool {
-    matches!(device, rlx_runtime::Device::Cuda) && qwen4_fused_ops_env_enabled()
+    matches!(
+        device,
+        rlx_runtime::Device::Cuda | rlx_runtime::Device::Rocm
+    ) && qwen4_fused_ops_env_enabled()
 }
 
 #[derive(Clone, Copy)]

@@ -214,36 +214,96 @@ fn a_ple_model_without_its_table_is_refused() {
     );
 }
 
-/// `reset` re-runs a sequence from scratch — and refuses when the scan state
-/// lives on the device, where it cannot be re-zeroed.
+/// `reset` re-runs a sequence from scratch on both portable and in-place
+/// runners (zeroing on-device GDN scan state via `set_param`).
 #[test]
-fn reset_restarts_a_portable_runner_and_refuses_an_in_place_one() {
+fn reset_restarts_a_portable_runner_and_an_in_place_one() {
     let cfg = cfg();
-    let mut run = runner(&cfg, RunnerOptions::new(dev()));
+    let mut portable_opts = RunnerOptions::new(dev());
+    portable_opts.scan = Some(ScanState::Portable);
+    let mut run = runner(&cfg, portable_opts);
     let first = run.prefill_logits(&TOKENS[..2]).expect("prefill");
+    let first_dec = run.decode_logits(TOKENS[2]).expect("decode");
     run.reset().expect("portable reset");
     assert_eq!(run.position(), 0);
     let again = run.prefill_logits(&TOKENS[..2]).expect("re-prefill");
-    assert_eq!(first, again, "a reset runner must replay identically");
+    let again_dec = run.decode_logits(TOKENS[2]).expect("re-decode");
+    assert_eq!(first, again, "a reset portable runner must replay identically");
+    assert_eq!(first_dec, again_dec);
 
     let mut single = runner(&cfg, RunnerOptions::new(dev()).single_sequence());
-    if scan_state_for(dev()) == ScanState::InPlace {
-        let err = single.reset().expect_err("in-place state cannot be reset");
-        assert!(format!("{err:#}").contains("rebuilding"), "{err:#}");
-    } else {
-        single.reset().expect("portable on this device");
-    }
+    let s_first = single.prefill_logits(&TOKENS[..2]).expect("in-place prefill");
+    let s_first_dec = single.decode_logits(TOKENS[2]).expect("in-place decode");
+    single.reset().expect("in-place reset");
+    assert_eq!(single.position(), 0);
+    let s_again = single
+        .prefill_logits(&TOKENS[..2])
+        .expect("in-place re-prefill");
+    let s_again_dec = single.decode_logits(TOKENS[2]).expect("in-place re-decode");
+    assert_eq!(
+        s_first, s_again,
+        "a reset in-place runner must replay prefill identically"
+    );
+    assert_eq!(
+        s_first_dec, s_again_dec,
+        "a reset in-place runner must replay decode identically"
+    );
 }
 
 /// The scan-state policy is the one the backends actually support.
 #[test]
 fn the_scan_state_policy_matches_the_backends() {
-    for d in [Device::Cpu, Device::Metal, Device::Gpu] {
+    for d in [
+        Device::Cpu,
+        Device::Metal,
+        Device::Gpu,
+        Device::Cuda,
+        Device::Rocm,
+    ] {
         assert_eq!(scan_state_for(d), ScanState::InPlace, "{d:?}");
     }
-    // MLX and CoreML substitute state into a per-eval env: it freezes at zero.
-    for d in [Device::Mlx, Device::Ane, Device::Cuda, Device::Vulkan] {
+    // MLX, CoreML, and Vulkan keep portable I/O scan state.
+    for d in [Device::Mlx, Device::Ane, Device::Vulkan] {
         assert_eq!(scan_state_for(d), ScanState::Portable, "{d:?}");
+    }
+}
+
+/// Chunked prefill (Portable) hands off its GDN scan state cleanly into an
+/// `InPlace` decode runner via `set_param`.
+#[test]
+fn a_chunked_prefill_with_in_place_decode_continues_into_decode() {
+    let cfg = cfg();
+    let chunk = 4;
+    let cap = 16;
+
+    let mut opts_c = RunnerOptions::new(dev())
+        .prefill_chunk(chunk)
+        .single_sequence();
+    opts_c.cap = cap;
+    let mut wd = weights(&cfg);
+    let mut wp = weights(&cfg);
+    let mut chunked = Qwen4ExpRunner::from_sources(
+        cfg.clone(),
+        &mut rlx_core::flow_util::WeightMapSource(&mut wd),
+        &mut rlx_core::flow_util::WeightMapSource(&mut wp),
+        opts_c,
+    )
+    .expect("build chunked in-place runner")
+    .with_ple_rows(Box::new(table(&cfg)));
+
+    let mut opts_1 = RunnerOptions::new(dev()).single_sequence();
+    opts_1.cap = cap;
+    let mut single = runner(&cfg, opts_1);
+
+    let a = chunked.prefill_logits(&TOKENS).expect("chunked prefill");
+    let b = single.prefill_logits(&TOKENS).expect("single prefill");
+    close(&a, &b, "in-place chunked prefill");
+    assert_eq!(chunked.position(), TOKENS.len());
+
+    for (i, tok) in [4u32, 77u32].into_iter().enumerate() {
+        let a = chunked.decode_logits(tok).expect("chunked decode");
+        let b = single.decode_logits(tok).expect("single decode");
+        close(&a, &b, &format!("in-place decode step {i}"));
     }
 }
 
@@ -327,7 +387,7 @@ fn a_capacity_that_cannot_hold_a_chunk_is_refused() {
     .expect("cap + chunk past the budget must be rejected");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("indexer_budget") && msg.contains("prefill chunk"),
+        msg.contains("indexer_budget") && msg.contains("step chunk"),
         "{msg}"
     );
 }
