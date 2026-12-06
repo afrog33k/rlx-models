@@ -61,6 +61,7 @@ const OP_KV_APPEND_RING: &str = "inkling2.kv_append_ring";
 
 const KREG_GQA_FLAG_FUSED_REL_BIAS: u32 = 1 << 0;
 const KREG_GQA_FLAG_HAS_GATE: u32 = 1 << 1;
+const KREG_GQA_FLAG_ONTHEFLY_REL_PROJ: u32 = 1 << 6;
 
 struct InklingCustomOpIr {
     name: &'static str,
@@ -395,14 +396,22 @@ fn env_nonempty_enabled(key: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// True when `RLX_CUDA_INK2_FUSED_LIB`, `RLX_CUDA_GQA_ATTN_LIB`, and
-/// `fused_gpu_ops` are active and every layer's attention geometry matches
+fn rocm_ink2_fused_enabled() -> bool {
+    env_nonempty_enabled("RLX_ROCM_INK2_FUSED_LIB")
+}
+
+fn rocm_gqa_attn_enabled() -> bool {
+    env_nonempty_enabled("RLX_ROCM_GQA_ATTN_LIB")
+}
+
+/// True when `RLX_{CUDA,ROCM}_INK2_FUSED_LIB`, `RLX_{CUDA,ROCM}_GQA_ATTN_LIB`,
+/// and `fused_gpu_ops` are active and every layer's attention geometry matches
 /// `libkreg_gqa_attn_*` (`hd == 128`, `kv in {2, 4, 8}`, `h == 3 * kv`).
 pub fn gqa_decode_attn_supported(cfg: &Inkling2Config, fused_gpu_ops: bool) -> bool {
-    if !fused_gpu_ops
-        || !env_nonempty_enabled("RLX_CUDA_INK2_FUSED_LIB")
-        || !env_nonempty_enabled("RLX_CUDA_GQA_ATTN_LIB")
-    {
+    let cuda_ok = env_nonempty_enabled("RLX_CUDA_INK2_FUSED_LIB")
+        && env_nonempty_enabled("RLX_CUDA_GQA_ATTN_LIB");
+    let rocm_ok = rocm_ink2_fused_enabled() && rocm_gqa_attn_enabled();
+    if !fused_gpu_ops || (!cuda_ok && !rocm_ok) {
         return false;
     }
     let max_hd = cfg.head_dim.iter().copied().max().unwrap_or(0);
@@ -463,11 +472,24 @@ impl Builder<'_> {
     }
 
     fn ink2_fused_enabled(&self) -> bool {
+        self.fused_gpu_ops
+            && (env_nonempty_enabled("RLX_CUDA_INK2_FUSED_LIB") || rocm_ink2_fused_enabled())
+    }
+
+    fn cuda_fused_only(&self) -> bool {
         self.fused_gpu_ops && env_nonempty_enabled("RLX_CUDA_INK2_FUSED_LIB")
     }
 
     fn gqa_decode_attn_enabled(&self) -> bool {
         self.gqa_decode_attn && self.ink2_fused_enabled()
+    }
+
+    fn rocm_gqa_prompt_enabled(&self) -> bool {
+        self.gqa_decode_attn
+            && self.fused_gpu_ops
+            && !self.cuda_fused_only()
+            && rocm_ink2_fused_enabled()
+            && rocm_gqa_attn_enabled()
     }
 
     /// Emit a placeholder node later lowered to `Op::KvAppend { axis: 0, pos }`
@@ -604,7 +626,7 @@ impl Builder<'_> {
         let mut out: Vec<Option<Tensor>> = vec![None; req.len()];
         let mut groups: Vec<(rlx_ir::NodeId, Vec<usize>)> = Vec::new();
         let mut q8_groups: Vec<(rlx_ir::NodeId, Vec<usize>)> = Vec::new();
-        let use_qkv_seg = self.ink2_fused_enabled() && self.t() > 16 && self.t() <= 2048;
+        let use_qkv_seg = self.cuda_fused_only() && self.t() > 16 && self.t() <= 2048;
         for (i, (key, x)) in req.iter().enumerate() {
             if self.src.is_packed_linear(key) {
                 let mut batched = false;
@@ -1102,25 +1124,27 @@ impl Builder<'_> {
                 .s
                 .custom_op_packed("ink2.sconv4_y", attrs, &ins, f32s(&[t, c]));
             let tail = if t == 1 {
-                self.s.custom_op_packed(
+                ConvTail::Ready(self.s.custom_op_packed(
                     "ink2.sconv4_shift",
                     (c as i32).to_le_bytes().to_vec(),
                     &[state, x],
                     f32s(&[3, c]),
-                )
-            } else {
+                ))
+            } else if self.cuda_fused_only() {
                 let tail_in = self.input(TAIL_INPUT)?;
                 let mut t_attrs = Vec::with_capacity(8);
                 t_attrs.extend_from_slice(&(c as i32).to_le_bytes());
                 t_attrs.extend_from_slice(&(t as i32).to_le_bytes());
-                self.s.custom_op_packed(
+                ConvTail::Ready(self.s.custom_op_packed(
                     "ink2.sconv4_tail3",
                     t_attrs,
                     &[state, x, &tail_in],
                     f32s(&[3, c]),
-                )
+                ))
+            } else {
+                ConvTail::HistoryPlusX(cat(&[state, x], 0))
             };
-            return Ok((out, ConvTail::Ready(tail)));
+            return Ok((out, tail));
         }
         let w = self.w(wkey, true)?; // [K, C]
         let xx = cat(&[state, x], 0);
@@ -1222,7 +1246,7 @@ impl Builder<'_> {
                 po.extend_from_slice(&(m_off as i32).to_le_bytes());
                 let (from_scratch, zeta) = if t > 16 {
                     (0i32, rlx_expr!(joined @ w_down))
-                } else if r <= 64 {
+                } else if r <= 64 && self.cuda_fused_only() {
                     let mut ga = Vec::with_capacity(12);
                     ga.extend_from_slice(&((2 * d) as i32).to_le_bytes());
                     ga.extend_from_slice(&(r as i32).to_le_bytes());
@@ -1413,8 +1437,16 @@ fn attention(
         && hd == b.kv_row
         && matches!(kv, 2 | 4 | 8)
         && h == kv * 3;
+    let use_rocm_gqa_prompt = !use_gqa_decode
+        && b.rocm_gqa_prompt_enabled()
+        && t > 1
+        && hd == 128
+        && hd == b.kv_row
+        && matches!(kv, 2 | 4 | 8)
+        && h == kv * 3;
     let use_fused_attn = !use_gqa_decode
-        && b.ink2_fused_enabled()
+        && !use_rocm_gqa_prompt
+        && b.cuda_fused_only()
         && h.is_multiple_of(kv)
         && hd <= 128
         && (hd & 3) == 0
@@ -1455,6 +1487,65 @@ fn attention(
             &[&q3, &k_ring, &v_ring, &tab, &sinks, &gate, &kv_len],
             f32s(&[1, h * hd]),
         )
+    } else if use_rocm_gqa_prompt {
+        let proj_pad = b.w_rel_bias_pad(&w("attn_rel_bias.weight"))?;
+        let ext = dims(&proj_pad)[1] as i64 - 1;
+        let kv_len = b.input(KV_LEN_INPUT)?;
+        let win = if kind == Kind::Swa {
+            cfg.window as i32
+        } else {
+            0
+        };
+        let qk_scale = 1.0f32 / (hd as f32).sqrt();
+        let onthefly_rel = t >= 64
+            && dr == 16
+            && env_nonempty_enabled("RLX_ROCM_KERNEL_ALLOW_INEXACT")
+            && !matches!(
+                std::env::var("RLX_INK2_FUSED_ATTN_ONTHEFLY_REL").as_deref(),
+                Ok("0") | Ok("false") | Ok("off")
+            );
+        let mut flags = KREG_GQA_FLAG_FUSED_REL_BIAS | KREG_GQA_FLAG_HAS_GATE;
+        if onthefly_rel {
+            flags |= KREG_GQA_FLAG_ONTHEFLY_REL_PROJ;
+        }
+        let tab_or_r3 = if onthefly_rel {
+            r3
+        } else {
+            let th_i = (t * h) as i64;
+            let r_flat = r3.reshape([th_i, dri]);
+            rlx_expr!(r_flat @ proj_pad).reshape([ti, hi, ext + 1])
+        };
+        let mut attrs = Vec::with_capacity(40);
+        attrs.extend_from_slice(&(h as u32).to_le_bytes());
+        attrs.extend_from_slice(&(kv as u32).to_le_bytes());
+        attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+        attrs.extend_from_slice(&(cap as i32).to_le_bytes());
+        attrs.extend_from_slice(&(cap as i32).to_le_bytes());
+        attrs.extend_from_slice(&(ext as i32).to_le_bytes());
+        attrs.extend_from_slice(&win.to_le_bytes());
+        attrs.extend_from_slice(&qk_scale.to_le_bytes());
+        attrs.extend_from_slice(&flags.to_le_bytes());
+        attrs.extend_from_slice(&0i32.to_le_bytes());
+        let op_name = if t > 16 {
+            "ink2.gqa_prompt_attn"
+        } else {
+            "ink2.gqa_verify_attn"
+        };
+        let mut ins: Vec<&Tensor> = vec![
+            &q3,
+            &cache_k,
+            &cache_v,
+            &tab_or_r3,
+            &sinks,
+            &gate,
+            &kv_len,
+            &k3,
+            &v3,
+        ];
+        if onthefly_rel {
+            ins.push(&proj_pad);
+        }
+        b.s.custom_op_packed(op_name, attrs, &ins, f32s(&[t, h * hd]))
     } else if use_fused_attn {
         let mask = b.input(&table_input(kind, "mask"))?;
         let rel_idx = b.input(&table_input(kind, "rel"))?;
@@ -1599,7 +1690,7 @@ fn moe(b: &mut Builder<'_>, l: usize, x: &Tensor) -> Result<Tensor> {
     };
     let (gu, s_gu) = b.bank(&w("ffn_gate_up_exps.weight"))?;
     let (dn, s_dn) = b.bank(&w("ffn_down_exps.weight"))?;
-    if ink2_fused
+    if b.cuda_fused_only()
         && tu > 4
         && tu <= 1024
         && d_u <= 2304
@@ -1867,9 +1958,11 @@ pub fn build_chunk_graph_with_gqa(
         gqa_decode_attn,
     };
     let use_gqa_decode = b.gqa_decode_attn_enabled() && t == 1;
+    let use_rocm_gqa_prompt = b.rocm_gqa_prompt_enabled() && t > 1;
+    let uses_kv_len = use_gqa_decode || use_rocm_gqa_prompt;
     layout.token_major_kv = b.ink2_fused_enabled();
     layout.linear_swa_kv = b.gqa_decode_attn_enabled();
-    layout.uses_kv_len = use_gqa_decode;
+    layout.uses_kv_len = uses_kv_len;
     b.declare(X_INPUT, &[t, d]);
     b.declare(RAW_INPUT, &[t, 1]);
     b.declare(TAU_INPUT, &[t, 1]);
@@ -1877,7 +1970,7 @@ pub fn build_chunk_graph_with_gqa(
     if !shape.all_logits {
         b.declare(LAST_INPUT, &[1]);
     }
-    if use_gqa_decode {
+    if uses_kv_len {
         b.declare(KV_LEN_INPUT, &[1]);
     } else {
         for kind in [Kind::Swa, Kind::Full] {

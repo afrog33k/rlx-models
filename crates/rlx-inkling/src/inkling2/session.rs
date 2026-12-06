@@ -189,8 +189,8 @@ impl Inkling2Model {
             std::env::var("RLX_INKLING_FUSED_OPS").as_deref(),
             Ok("0") | Ok("false") | Ok("off")
         );
-        let linear_swa_kv =
-            opts.device == Device::Cuda && gqa_decode_attn_supported(&cfg, !fused_disabled);
+        let linear_swa_kv = matches!(opts.device, Device::Cuda | Device::Rocm)
+            && gqa_decode_attn_supported(&cfg, !fused_disabled);
         let cap_swa = if linear_swa_kv {
             opts.context
         } else {
@@ -609,7 +609,7 @@ impl Inkling2Model {
             }
         }
 
-        let kv_len_bits = [f32::from_bits((self.pos + 1) as u32)];
+        let kv_len_bits = [f32::from_bits((self.pos + t) as u32)];
         let mut inputs: Vec<(&str, &[f32])> = vec![
             (X_INPUT, &x),
             (RAW_INPUT, &raw),
