@@ -63,8 +63,9 @@ use rlx_ir::op::{Activation, Op};
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
 use crate::common::{
-    ChunkInputs, act, carried_conv1d_with_padded, linear, rms_gamma, scalar, sigmoid,
-    unit_rms_norm,
+    ChunkInputs, OP_GDN_GATED_RMS_NORM, OP_GDN_PREP, OP_GDN_PREP_MASKED, act,
+    carried_conv1d_with_padded_opts, ensure_qwen4_fused_ops_registered, linear, rms_gamma, scalar,
+    sigmoid, unit_rms_norm,
 };
 use crate::config::Qwen4ExpConfig;
 
@@ -260,6 +261,22 @@ pub fn emit_gdn_with_state_opts(
     chunk: ChunkInputs,
     save_checkpoints: bool,
 ) -> Result<(HirNodeId, Option<GdnStateOut>)> {
+    emit_gdn_with_state_rocm_opts(emit, prefix, x, d, state, chunk, save_checkpoints, false)
+}
+
+/// [`emit_gdn_with_state_opts`] with optional Wave 2B ROCm fused ops
+/// (`carried_conv1d + silu`, `qwen4_gdn_prep`, and `qwen4_gdn_gated_rms_norm`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_gdn_with_state_rocm_opts(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    x: HirNodeId,
+    d: GdnDims,
+    state: Option<GdnState>,
+    chunk: ChunkInputs,
+    save_checkpoints: bool,
+    rocm_fused_ops: bool,
+) -> Result<(HirNodeId, Option<GdnStateOut>)> {
     let f = DType::F32;
     let (s, si) = (d.seq, d.seq as i64);
     let (nk, nv, n) = (d.n_k_heads, d.n_v_heads, d.state);
@@ -281,35 +298,110 @@ pub fn emit_gdn_with_state_opts(
     let ssm_a = emit.load_param(&format!("{prefix}.ssm_a"), false)?;
     let dt_bias = emit.load_param(&format!("{prefix}.ssm_dt.bias"), false)?;
 
-    let (gate_g, beta) = {
-        let mut gb = HirMut::new(emit.hir());
-        let biased = gb.add(alpha, dt_bias);
-        let sp = act(&mut gb, Activation::Softplus, biased);
-        let g = gb.mul(ssm_a, sp);
-        let b = sigmoid(&mut gb, beta_pre);
-        let (g, b) = match chunk.pad_mask {
-            // `gate = 0` and `beta = 0` make a scan step an exact no-op, so the
-            // exported state is the state after the last REAL token. Harmless
-            // for the per-token outputs, which are causal anyway.
-            Some(keep) => {
-                let keep = gb.reshape_(keep, vec![si, 1]);
-                (gb.mul(g, keep), gb.mul(b, keep))
-            }
-            None => (g, b),
-        };
-        (
-            gb.reshape_(g, vec![1, si, nv as i64]),
-            gb.reshape_(b, vec![1, si, nv as i64]),
-        )
-    };
+    let use_rocm_conv = rocm_fused_ops && state.is_some();
+    let use_rocm_prep = rocm_fused_ops && state.is_some();
+    let use_rocm_gated_norm = rocm_fused_ops;
 
-    let qkv3 = {
+    let (q_rep, k_rep, v4, gate_g, beta, next_conv, padded_conv) = if use_rocm_conv && use_rocm_prep {
+        ensure_qwen4_fused_ops_registered();
+        let st = state.expect("checked is_some");
+        let qkv3 = {
+            let mut gb = HirMut::new(emit.hir());
+            gb.reshape_(qkv, vec![1, si, conv_dim as i64])
+        };
+        let (conv_silu, next_conv, padded_conv) = carried_conv1d_with_padded_opts(
+            emit,
+            &format!("{prefix}.ssm_conv1d.weight"),
+            qkv3,
+            st.conv,
+            s,
+            conv_dim,
+            d.conv_kernel,
+            1,
+            chunk.conv_shift,
+            true,
+            !save_checkpoints,
+            save_checkpoints,
+            true,
+        )?;
         let mut gb = HirMut::new(emit.hir());
-        gb.reshape_(qkv, vec![1, si, conv_dim as i64])
-    };
-    let (conv, next_conv, padded_conv) = match state {
-        Some(st) => {
-            let (c, next, padded) = carried_conv1d_with_padded(
+        let v_part = gb.narrow_(conv_silu, 2, 2 * key_dim, value_dim);
+        let v4 = gb.reshape_(v_part, vec![1, si, nv as i64, n as i64]);
+
+        let s_nv_al = (s * nv).div_ceil(64) * 64;
+        let prep_elems = 2 * s * nv * n + 2 * s_nv_al;
+        let has_pad = u32::from(chunk.pad_mask.is_some());
+        let mut attrs = Vec::with_capacity(28);
+        attrs.extend_from_slice(&(s as u32).to_le_bytes());
+        attrs.extend_from_slice(&(nk as u32).to_le_bytes());
+        attrs.extend_from_slice(&(nv as u32).to_le_bytes());
+        attrs.extend_from_slice(&(n as u32).to_le_bytes());
+        attrs.extend_from_slice(&(conv_dim as u32).to_le_bytes());
+        attrs.extend_from_slice(&d.eps.to_le_bytes());
+        attrs.extend_from_slice(&has_pad.to_le_bytes());
+        let (prep_name, prep_inputs) = match chunk.pad_mask {
+            Some(keep) => (
+                OP_GDN_PREP_MASKED,
+                vec![conv_silu, alpha, beta_pre, ssm_a, dt_bias, keep],
+            ),
+            None => (
+                OP_GDN_PREP,
+                vec![conv_silu, alpha, beta_pre, ssm_a, dt_bias],
+            ),
+        };
+        let packed = gb.add_node(
+            Op::Custom {
+                name: prep_name.to_string(),
+                num_inputs: prep_inputs.len() as u32,
+                attrs,
+            },
+            prep_inputs,
+            Shape::new(&[prep_elems], f),
+        );
+        let q_flat = gb.narrow_(packed, 0, 0, s * nv * n);
+        let k_flat = gb.narrow_(packed, 0, s * nv * n, s * nv * n);
+        let g_flat = gb.narrow_(packed, 0, 2 * s * nv * n, s * nv);
+        let b_flat = gb.narrow_(packed, 0, 2 * s * nv * n + s_nv_al, s * nv);
+        let gate_g = gb.reshape_(g_flat, vec![1, si, nv as i64]);
+        let beta = gb.reshape_(b_flat, vec![1, si, nv as i64]);
+        (
+            gb.reshape_(q_flat, vec![1, si, nv as i64, n as i64]),
+            gb.reshape_(k_flat, vec![1, si, nv as i64, n as i64]),
+            v4,
+            gate_g,
+            beta,
+            next_conv,
+            padded_conv,
+        )
+    } else {
+        let (gate_g, beta) = {
+            let mut gb = HirMut::new(emit.hir());
+            let biased = gb.add(alpha, dt_bias);
+            let sp = act(&mut gb, Activation::Softplus, biased);
+            let g = gb.mul(ssm_a, sp);
+            let b = sigmoid(&mut gb, beta_pre);
+            let (g, b) = match chunk.pad_mask {
+                // `gate = 0` and `beta = 0` make a scan step an exact no-op, so the
+                // exported state is the state after the last REAL token. Harmless
+                // for the per-token outputs, which are causal anyway.
+                Some(keep) => {
+                    let keep = gb.reshape_(keep, vec![si, 1]);
+                    (gb.mul(g, keep), gb.mul(b, keep))
+                }
+                None => (g, b),
+            };
+            (
+                gb.reshape_(g, vec![1, si, nv as i64]),
+                gb.reshape_(b, vec![1, si, nv as i64]),
+            )
+        };
+
+        let qkv3 = {
+            let mut gb = HirMut::new(emit.hir());
+            gb.reshape_(qkv, vec![1, si, conv_dim as i64])
+        };
+        let (conv_silu, next_conv, padded_conv) = match state {
+            Some(st) => carried_conv1d_with_padded_opts(
                 emit,
                 &format!("{prefix}.ssm_conv1d.weight"),
                 qkv3,
@@ -319,50 +411,59 @@ pub fn emit_gdn_with_state_opts(
                 d.conv_kernel,
                 1,
                 chunk.conv_shift,
-            )?;
-            (c, Some(next), save_checkpoints.then_some(padded))
-        }
-        None => (
-            depthwise_causal_conv1d(
-                emit,
-                &format!("{prefix}.ssm_conv1d.weight"),
-                qkv3,
-                conv_dim,
-                s,
-                d.conv_kernel,
+                use_rocm_conv,
+                !save_checkpoints,
+                save_checkpoints,
+                use_rocm_conv,
             )?,
-            None,
-            None,
-        ),
-    };
+            None => (
+                depthwise_causal_conv1d(
+                    emit,
+                    &format!("{prefix}.ssm_conv1d.weight"),
+                    qkv3,
+                    conv_dim,
+                    s,
+                    d.conv_kernel,
+                )?,
+                None,
+                None,
+            ),
+        };
 
-    let (q_part, k_part, v_part) = {
-        let mut gb = HirMut::new(emit.hir());
-        let silu = gb.silu(conv);
-        (
-            gb.narrow_(silu, 2, 0, key_dim),
-            gb.narrow_(silu, 2, key_dim, key_dim),
-            gb.narrow_(silu, 2, 2 * key_dim, value_dim),
-        )
-    };
+        let (q_part, k_part, v_part) = {
+            let mut gb = HirMut::new(emit.hir());
+            let silu = if use_rocm_conv {
+                conv_silu
+            } else {
+                gb.silu(conv_silu)
+            };
+            (
+                gb.narrow_(silu, 2, 0, key_dim),
+                gb.narrow_(silu, 2, key_dim, key_dim),
+                gb.narrow_(silu, 2, 2 * key_dim, value_dim),
+            )
+        };
 
-    let (q4, k4, v4) = {
-        let mut gb = HirMut::new(emit.hir());
-        (
-            gb.reshape_(q_part, vec![1, si, nk as i64, n as i64]),
-            gb.reshape_(k_part, vec![1, si, nk as i64, n as i64]),
-            gb.reshape_(v_part, vec![1, si, nv as i64, n as i64]),
-        )
-    };
+        let (q4, k4, v4) = {
+            let mut gb = HirMut::new(emit.hir());
+            (
+                gb.reshape_(q_part, vec![1, si, nk as i64, n as i64]),
+                gb.reshape_(k_part, vec![1, si, nk as i64, n as i64]),
+                gb.reshape_(v_part, vec![1, si, nv as i64, n as i64]),
+            )
+        };
 
-    let q_l2 = l2_norm(emit, &format!("{prefix}.gdn.q_l2"), q4, n, d.eps);
-    let k_l2 = l2_norm(emit, &format!("{prefix}.gdn.k_l2"), k4, n, d.eps);
-
-    let (scan, next_scan, scan_ckpt_packed) = {
+        let q_l2 = l2_norm(emit, &format!("{prefix}.gdn.q_l2"), q4, n, d.eps);
+        let k_l2 = l2_norm(emit, &format!("{prefix}.gdn.k_l2"), k4, n, d.eps);
         let mut gb = HirMut::new(emit.hir());
         let factor = nv / nk;
         let q_rep = tile_heads(&mut gb, q_l2, factor);
         let k_rep = tile_heads(&mut gb, k_l2, factor);
+        (q_rep, k_rep, v4, gate_g, beta, next_conv, padded_conv)
+    };
+
+    let (scan, next_scan, scan_ckpt_packed) = {
+        let mut gb = HirMut::new(emit.hir());
         let out_shape = Shape::new(&[1, s, nv, n], f);
         match state {
             Some(st) if save_checkpoints => {
@@ -412,14 +513,29 @@ pub fn emit_gdn_with_state_opts(
     // is a `RMSNormGated` weight — initialized to ones and used as-is, so it
     // never takes the `1 +` the other norms do.
     let ssm_norm = rms_gamma(emit, &format!("{prefix}.ssm_norm.weight"), n, false)?;
-    let ssm_zb = emit.synth_zeros(&format!("{prefix}.ssm_norm.zb"), n);
-    let gate_kind = if d.gate_sigmoid {
-        Activation::Sigmoid
+    let flat = if use_rocm_gated_norm {
+        ensure_qwen4_fused_ops_registered();
+        let mut attrs = Vec::with_capacity(12);
+        attrs.extend_from_slice(&(n as u32).to_le_bytes());
+        attrs.extend_from_slice(&d.eps.to_le_bytes());
+        attrs.extend_from_slice(&u32::from(d.gate_sigmoid).to_le_bytes());
+        let mut gb = HirMut::new(emit.hir());
+        gb.add_node(
+            Op::Custom {
+                name: OP_GDN_GATED_RMS_NORM.to_string(),
+                num_inputs: 3,
+                attrs,
+            },
+            vec![scan, z, ssm_norm],
+            Shape::new(&[s, value_dim], f),
+        )
     } else {
-        Activation::Silu
-    };
-
-    let flat = {
+        let ssm_zb = emit.synth_zeros(&format!("{prefix}.ssm_norm.zb"), n);
+        let gate_kind = if d.gate_sigmoid {
+            Activation::Sigmoid
+        } else {
+            Activation::Silu
+        };
         let mut gb = HirMut::new(emit.hir());
         let normed = gb.rms_norm(scan, ssm_norm, ssm_zb, d.eps);
         let z4 = gb.reshape_(z, vec![1, si, nv as i64, n as i64]);
@@ -431,15 +547,12 @@ pub fn emit_gdn_with_state_opts(
     let out = linear(emit, &format!("{prefix}.ssm_out.weight"), flat)?;
     let mut gb = HirMut::new(emit.hir());
     let out = gb.reshape_(out, vec![1, si, d.hidden as i64]);
-    let st_out = match (next_conv, next_scan) {
-        (Some(conv), Some(scan)) => Some(GdnStateOut {
-            conv,
-            scan,
-            padded_conv,
-            scan_ckpt_packed,
-        }),
-        _ => None,
-    };
+    let st_out = next_scan.map(|scan| GdnStateOut {
+        conv: next_conv.unwrap_or(scan),
+        scan,
+        padded_conv,
+        scan_ckpt_packed,
+    });
     Ok((out, st_out))
 }
 

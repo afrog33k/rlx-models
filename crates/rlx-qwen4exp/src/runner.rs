@@ -78,7 +78,7 @@ use rlx_runtime::{CompiledGraph, Device, LmRunner};
 use crate::config::{PleHash, Qwen4ExpConfig};
 use crate::decode::{
     DecodeNames, DecodeSession, DecodeStepOpts, LAST_ROW_INPUT, ScanState,
-    build_qwen4exp_step_flow_with_fused,
+    build_qwen4exp_step_flow_with_rocm_fused,
 };
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
 use crate::merged::SplitMergedSource;
@@ -481,6 +481,7 @@ impl Qwen4ExpRunner {
                 scan,
                 dec_opts,
                 crate::common::qwen4_fused_ops_for(opts.device),
+                crate::common::qwen4_rocm_fused_ops_for(opts.device),
             )?;
             let scope = next_param_scope(path);
             let mut r = Self::assemble(cfg, &opts, cap, built, 1, &scope)?;
@@ -508,6 +509,7 @@ impl Qwen4ExpRunner {
                 ScanState::Portable,
                 pre_opts,
                 crate::common::qwen4_fused_ops_for(opts.device),
+                crate::common::qwen4_rocm_fused_ops_for(opts.device),
             )?;
             let compiled = rlx_runtime::with_param_sharing_scope(&me.scope, || {
                 compile_built(model, opts.device)
@@ -566,6 +568,7 @@ impl Qwen4ExpRunner {
                 ScanState::Portable,
                 verify_opts,
                 crate::common::qwen4_fused_ops_for(opts.device),
+                crate::common::qwen4_rocm_fused_ops_for(opts.device),
             )?;
             let verify_compiled = rlx_runtime::with_param_sharing_scope(&me.scope, || {
                 compile_built(verify_model, opts.device)
@@ -700,7 +703,7 @@ impl Qwen4ExpRunner {
         let resident_kv = scan == ScanState::InPlace
             && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
         let mut split = SplitMergedSource::new(&cfg, weights);
-        let built = build_qwen4exp_step_flow_with_fused(
+        let built = build_qwen4exp_step_flow_with_rocm_fused(
             &cfg,
             &mut split,
             cap,
@@ -716,6 +719,7 @@ impl Qwen4ExpRunner {
                 tap_layers: Vec::new(),
             },
             crate::common::qwen4_fused_ops_for(opts.device),
+            crate::common::qwen4_rocm_fused_ops_for(opts.device),
         )?;
         let scope = next_param_scope(Path::new("source"));
         Self::assemble(cfg, &opts, cap, built, 1, &scope)
@@ -750,7 +754,8 @@ impl Qwen4ExpRunner {
             && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
         let mut split_dec = SplitMergedSource::new(&cfg, decode_weights);
         let fused_gpu_ops = crate::common::qwen4_fused_ops_for(opts.device);
-        let decode = build_qwen4exp_step_flow_with_fused(
+        let rocm_fused_ops = crate::common::qwen4_rocm_fused_ops_for(opts.device);
+        let decode = build_qwen4exp_step_flow_with_rocm_fused(
             &cfg,
             &mut split_dec,
             cap,
@@ -766,9 +771,10 @@ impl Qwen4ExpRunner {
                 tap_layers: Vec::new(),
             },
             fused_gpu_ops,
+            rocm_fused_ops,
         )?;
         let mut split_pre = SplitMergedSource::new(&cfg, prefill_weights);
-        let (pmodel, plarge) = build_qwen4exp_step_flow_with_fused(
+        let (pmodel, plarge) = build_qwen4exp_step_flow_with_rocm_fused(
             &cfg,
             &mut split_pre,
             cap,
@@ -784,6 +790,7 @@ impl Qwen4ExpRunner {
                 tap_layers: Vec::new(),
             },
             fused_gpu_ops,
+            rocm_fused_ops,
         )?;
         let scope = next_param_scope(Path::new("sources"));
         let mut me = Self::assemble(cfg, &opts, cap, decode, 1, &scope)?;
@@ -1251,9 +1258,10 @@ impl Qwen4ExpRunner {
         scan: ScanState,
         opts: DecodeStepOpts,
         fused_gpu_ops: bool,
+        rocm_fused_ops: bool,
     ) -> Result<(rlx_flow::BuiltModel, crate::decode::DecodeLayout)> {
         with_weight_source(cfg, loader, packed, |src| {
-            build_qwen4exp_step_flow_with_fused(
+            build_qwen4exp_step_flow_with_rocm_fused(
                 cfg,
                 src,
                 cap,
@@ -1262,6 +1270,7 @@ impl Qwen4ExpRunner {
                 scan,
                 opts,
                 fused_gpu_ops,
+                rocm_fused_ops,
             )
         })
     }

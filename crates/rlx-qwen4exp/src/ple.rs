@@ -65,7 +65,7 @@ use rlx_ir::op::{Activation, BinaryOp, Op};
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
 use crate::common::{
-    ChunkInputs, act, carried_conv1d_with_padded, grouped_rms_norm, linear, scalar,
+    ChunkInputs, act, carried_conv1d_with_padded_opts, grouped_rms_norm_with, linear, scalar,
 };
 use crate::config::{PleHash, Qwen4ExpConfig};
 
@@ -728,6 +728,35 @@ pub fn emit_ple_with_state_padded(
     conv_state: Option<HirNodeId>,
     chunk: ChunkInputs,
 ) -> Result<(HirNodeId, Option<PleStateOut>)> {
+    emit_ple_with_state_opts(
+        emit,
+        prefix,
+        hidden,
+        emb,
+        d,
+        conv_state,
+        chunk,
+        true,
+        true,
+        false,
+    )
+}
+
+/// [`emit_ple_with_state_padded`] with optional Phase-1/Wave-2B native fused ops
+/// and selective export of `next` / `padded` slices.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_ple_with_state_opts(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    hidden: HirNodeId,
+    emb: HirNodeId,
+    d: PleDims,
+    conv_state: Option<HirNodeId>,
+    chunk: ChunkInputs,
+    export_next: bool,
+    export_padded: bool,
+    rocm_fused_ops: bool,
+) -> Result<(HirNodeId, Option<PleStateOut>)> {
     let f = DType::F32;
     let (s, si) = (d.seq, d.seq as i64);
     let (h, hi) = (d.streams, d.streams as i64);
@@ -758,7 +787,7 @@ pub fn emit_ple_with_state_padded(
         gb.reshape_(hidden, vec![si, width as i64])
     };
 
-    let key_n = grouped_rms_norm(
+    let key_n = grouped_rms_norm_with(
         emit,
         &format!("{prefix}.ple_norm_key"),
         key,
@@ -766,8 +795,9 @@ pub fn emit_ple_with_state_padded(
         d.hidden,
         d.eps,
         d.norm_offset,
+        rocm_fused_ops,
     )?;
-    let query_n = grouped_rms_norm(
+    let query_n = grouped_rms_norm_with(
         emit,
         &format!("{prefix}.ple_norm_query"),
         hidden_flat,
@@ -775,6 +805,7 @@ pub fn emit_ple_with_state_padded(
         d.hidden,
         d.eps,
         d.norm_offset,
+        rocm_fused_ops,
     )?;
 
     let inv_sqrt_d = scalar(
@@ -810,7 +841,7 @@ pub fn emit_ple_with_state_padded(
         gb.reshape_(gated, vec![si, width as i64])
     };
 
-    let normed = grouped_rms_norm(
+    let normed = grouped_rms_norm_with(
         emit,
         &format!("{prefix}.ple_norm_conv"),
         gated_flat,
@@ -818,6 +849,7 @@ pub fn emit_ple_with_state_padded(
         d.hidden,
         d.eps,
         d.norm_offset,
+        rocm_fused_ops,
     )?;
 
     // `apply_mask_to_padding_states` — the reference zeroes BOTH the gated
@@ -839,7 +871,7 @@ pub fn emit_ple_with_state_padded(
     };
     let (conv, next_conv) = match conv_state {
         Some(st) => {
-            let (c, next, padded) = carried_conv1d_with_padded(
+            let (conv_silu, next, padded) = carried_conv1d_with_padded_opts(
                 emit,
                 &format!("{prefix}.ple_conv1d.weight"),
                 conv_in,
@@ -849,11 +881,19 @@ pub fn emit_ple_with_state_padded(
                 d.conv_kernel,
                 d.dilation,
                 chunk.conv_shift,
+                true,
+                export_next,
+                export_padded,
+                rocm_fused_ops,
             )?;
-            // `carried_conv1d` is the raw convolution; the SiLU that
-            // `dilated_causal_conv1d` folds in has to be applied here.
-            let mut gb = HirMut::new(emit.hir());
-            (gb.silu(c), Some(PleStateOut { next, padded }))
+            let anchor = next.or(padded).unwrap_or(st);
+            (
+                conv_silu,
+                Some(PleStateOut {
+                    next: next.unwrap_or(anchor),
+                    padded: padded.unwrap_or(anchor),
+                }),
+            )
         }
         None => (
             dilated_causal_conv1d(

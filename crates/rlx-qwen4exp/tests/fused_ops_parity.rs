@@ -18,10 +18,12 @@ use rlx_qwen4exp::common::{
 };
 use rlx_qwen4exp::decode::{
     DecodeNames, DecodeSession, DecodeStepOpts, ScanState, build_qwen4exp_step_flow_with_fused,
+    build_qwen4exp_step_flow_with_rocm_fused,
 };
 use rlx_qwen4exp::flow::build_qwen4exp_text_flow_with_fused;
 use rlx_qwen4exp::hc::{HcDims, emit_hc_combine_with, emit_hc_mix_with};
 use rlx_qwen4exp::moe::{MoeDims, emit_moe_with};
+use rlx_qwen4exp::ple::{PleRowSource, ngram_embeddings};
 use rlx_qwen4exp::rope::{mrope_tables, text_section_pos};
 use rlx_qwen4exp::{
     DensePleTable, FlowOptions, OutputKind, PleHash, Qwen4ExpConfig, ROPE_COS_INPUT,
@@ -401,4 +403,120 @@ fn full_tiny_model_text_and_decode_cuda_fused_match_portable() {
     let ref_dec = run_decode(false);
     let fused_dec = run_decode(true);
     assert_rel_close(&fused_dec, &ref_dec, 2e-4, "decode step");
+}
+
+#[test]
+fn full_tiny_model_decode_rocm_wave2b_matches_portable() {
+    if !rlx_runtime::is_available(Device::Rocm) {
+        eprintln!(
+            "skipping full_tiny_model_decode_rocm_wave2b_matches_portable: ROCm unavailable"
+        );
+        return;
+    }
+
+    let cfg = synth::tiny_config(2048);
+    let cap = 8usize;
+    let tokens = [3u32, 11, 7, 5];
+    let mut tbl = table(&cfg);
+
+    let mut run_decode = |rocm_fused: bool| {
+        let mut w = weights(&cfg);
+        let (built, layout) = build_qwen4exp_step_flow_with_rocm_fused(
+            &cfg,
+            &mut WeightMapSource(&mut w),
+            cap,
+            1,
+            OutputKind::Logits,
+            ScanState::Portable,
+            DecodeStepOpts::default(),
+            true,
+            rocm_fused,
+        )
+        .unwrap();
+        let names = DecodeNames::new(&cfg);
+        let mut session = DecodeSession::new(&cfg, layout, cap);
+        let mut compiled = compile_built(built, Device::Rocm).unwrap();
+        let mut last = Vec::new();
+        for (t, &tok) in tokens.iter().enumerate() {
+            let emb = session.ple_embeddings(&cfg, 0, tok, &mut tbl).unwrap();
+            let (cos, sin) = mrope_tables(&cfg, 1, Some(&[text_section_pos(t)]));
+            let id = [tok as f32];
+            let ple_name = ple_embed_input(0);
+            let mut inputs: Vec<(&str, &[f32])> = vec![
+                ("input_ids", &id),
+                (ROPE_COS_INPUT, cos.as_slice()),
+                (ROPE_SIN_INPUT, sin.as_slice()),
+                (ple_name.as_str(), emb.as_slice()),
+            ];
+            inputs.extend(session.inputs(&cfg, &names));
+            let packed = compiled.run(&inputs).pop().unwrap();
+            last = session.commit(&packed).unwrap().to_vec();
+            session.push_token(tok);
+        }
+        last
+    };
+
+    let ref_dec = run_decode(false);
+    let rocm_dec = run_decode(true);
+    assert_rel_close(&rocm_dec, &ref_dec, 1e-4, "rocm wave2b decode step");
+
+    // Multi-token chunk=4 with padding mask + conv_shift, then verify_resident=true.
+    let mut run_chunk = |rocm_fused: bool, verify_resident: bool| {
+        let chunk = 4usize;
+        let real = 3usize;
+        let mut w = weights(&cfg);
+        let (built, layout) = build_qwen4exp_step_flow_with_rocm_fused(
+            &cfg,
+            &mut WeightMapSource(&mut w),
+            cap,
+            chunk,
+            OutputKind::Logits,
+            ScanState::Portable,
+            DecodeStepOpts {
+                verify_resident,
+                last_row_logits: !verify_resident,
+                ..DecodeStepOpts::default()
+            },
+            true,
+            rocm_fused,
+        )
+        .unwrap();
+        let names = DecodeNames::new(&cfg);
+        let mut session = DecodeSession::with_chunk(&cfg, layout, cap, chunk);
+        let mut compiled = compile_built(built, Device::Rocm).unwrap();
+        let batch = [3u32, 11, 7, 0];
+        let hash = PleHash::derive(&cfg, 0);
+        let emb = ngram_embeddings(&hash, &batch, session.ngram_history(), cfg.ple_head_dim, |r| {
+            tbl.row(r)
+        })
+        .unwrap();
+        let pos: Vec<[usize; 4]> = (0..chunk).map(text_section_pos).collect();
+        let (cos, sin) = mrope_tables(&cfg, chunk, Some(&pos));
+        let ids: Vec<f32> = batch.iter().map(|&t| t as f32).collect();
+        session.set_real_len(real).unwrap();
+        let last_row = [(real - 1) as f32];
+        let ple_name = ple_embed_input(0);
+        let mut inputs: Vec<(&str, &[f32])> = vec![
+            ("input_ids", ids.as_slice()),
+            (ROPE_COS_INPUT, cos.as_slice()),
+            (ROPE_SIN_INPUT, sin.as_slice()),
+            (ple_name.as_str(), emb.as_slice()),
+        ];
+        if !verify_resident {
+            inputs.push((rlx_qwen4exp::decode::LAST_ROW_INPUT, &last_row));
+        }
+        inputs.extend(session.inputs(&cfg, &names));
+        compiled.run(&inputs)
+    };
+
+    let ref_pre = run_chunk(false, false);
+    let rocm_pre = run_chunk(true, false);
+    assert_rel_close(&rocm_pre[0], &ref_pre[0], 1e-4, "rocm wave2b padded chunk=4");
+
+    let ref_ver = run_chunk(false, true);
+    let rocm_ver = run_chunk(true, true);
+    assert_eq!(rocm_ver.len(), ref_ver.len(), "verify output count");
+    for (idx, (a, b)) in rocm_ver.iter().zip(&ref_ver).enumerate() {
+        assert_rel_close(a, b, 1e-4, &format!("rocm wave2b verify_resident out[{idx}]"));
+    }
 }

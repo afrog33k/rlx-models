@@ -40,11 +40,128 @@
 //! No new opcode is needed: a tap is a slice + pad, a group broadcast is
 //! [`Op::Expand`], and the rest is `mul`/`add`.
 
+use std::sync::{Arc, OnceLock};
+
 use rlx_ir::infer::GraphExt;
 use rlx_ir::op::PadMode;
-use rlx_ir::{DType, Graph, NodeId, Op, Shape};
+use rlx_ir::{DType, Graph, Node, NodeId, Op, OpExtension, Shape, VjpContext, register_op};
 
 use crate::config::Dflash2Config;
+
+pub const OP_DFLASH_DYN_CONV: &str = "rlx.dflash_dyn_conv";
+pub const OP_DFLASH_SWIGLU_SPLIT: &str = "rlx.dflash_swiglu_split";
+
+#[derive(Clone, Copy)]
+enum DflashCustomOpKind {
+    DynConv,
+    SwiGluSplit,
+}
+
+struct DflashCustomOpIr {
+    name: &'static str,
+    n_inputs: usize,
+    kind: DflashCustomOpKind,
+}
+
+fn read_u32_le(attrs: &[u8], off: usize) -> Option<u32> {
+    attrs
+        .get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_le_bytes)
+}
+
+impl OpExtension for DflashCustomOpIr {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn num_inputs(&self) -> usize {
+        self.n_inputs
+    }
+
+    fn infer_shape(&self, inputs: &[&Shape], attrs: &[u8]) -> Shape {
+        match self.kind {
+            DflashCustomOpKind::DynConv => inputs[0].clone(),
+            DflashCustomOpKind::SwiGluSplit => {
+                let mut dims: Vec<usize> = inputs[0]
+                    .dims()
+                    .iter()
+                    .map(|d| d.unwrap_static())
+                    .collect();
+                if let Some(last) = dims.last_mut() {
+                    let inter = read_u32_le(attrs, 4).map(|v| v as usize).unwrap_or(*last / 2);
+                    *last = inter;
+                }
+                Shape::new(&dims, inputs[0].dtype())
+            }
+        }
+    }
+
+    fn verify(&self, node: &Node, _inputs: &[&Shape]) -> Vec<String> {
+        let mut errs = Vec::new();
+        let Op::Custom { attrs, .. } = &node.op else {
+            return errs;
+        };
+        match self.kind {
+            DflashCustomOpKind::DynConv if attrs.len() != 24 => {
+                errs.push(format!("expected 24 attr bytes, got {}", attrs.len()));
+            }
+            DflashCustomOpKind::SwiGluSplit if attrs.len() != 8 => {
+                errs.push(format!("expected 8 attr bytes, got {}", attrs.len()));
+            }
+            _ => {}
+        }
+        errs
+    }
+
+    fn vjp(&self, _node: &Node, _ctx: &mut VjpContext) -> Vec<(usize, NodeId)> {
+        vec![]
+    }
+}
+
+/// Register DFlash2 ROCm fused ops once per process.
+pub fn ensure_dflash_rocm_ops_registered() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        for (name, n_inputs, kind) in [
+            (OP_DFLASH_DYN_CONV, 3, DflashCustomOpKind::DynConv),
+            (OP_DFLASH_SWIGLU_SPLIT, 1, DflashCustomOpKind::SwiGluSplit),
+        ] {
+            register_op(Arc::new(DflashCustomOpIr {
+                name,
+                n_inputs,
+                kind,
+            }));
+        }
+    });
+}
+
+/// Fused SwiGLU over packed `[..., 2 * inter]` gate+up tensor (`rows * inter`).
+pub fn emit_swiglu_split(g: &mut Graph, gu: NodeId, rows: usize, inter: usize) -> NodeId {
+    ensure_dflash_rocm_ops_registered();
+    let mut dims: Vec<usize> = g
+        .shape(gu)
+        .dims()
+        .iter()
+        .map(|d| d.unwrap_static())
+        .collect();
+    if let Some(last) = dims.last_mut() {
+        *last = inter;
+    }
+    let out_shape = Shape::new(&dims, DType::F32);
+    let mut attrs = Vec::with_capacity(8);
+    attrs.extend_from_slice(&(rows as u32).to_le_bytes());
+    attrs.extend_from_slice(&(inter as u32).to_le_bytes());
+    g.add_node(
+        Op::Custom {
+            name: OP_DFLASH_SWIGLU_SPLIT.to_string(),
+            num_inputs: 1,
+            attrs,
+        },
+        vec![gu],
+        out_shape,
+    )
+}
 
 /// Which of the two convolutions in a sublayer pair to emit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +191,19 @@ pub fn emit_dyn_conv(
     side: ConvSide,
     cfg: &Dflash2Config,
 ) -> NodeId {
+    emit_dyn_conv_rocm_opts(g, x, delta, base, side, cfg, false)
+}
+
+/// [`emit_dyn_conv`] with optional ROCm native kernel fusion (`rlx.dflash_dyn_conv`).
+pub fn emit_dyn_conv_rocm_opts(
+    g: &mut Graph,
+    x: NodeId,
+    delta: NodeId,
+    base: NodeId,
+    side: ConvSide,
+    cfg: &Dflash2Config,
+    rocm_fused: bool,
+) -> NodeId {
     let xs = g.shape(x).clone();
     assert_eq!(xs.rank(), 3, "emit_dyn_conv expects [batch, block, hidden]");
     let (b, s, h) = (
@@ -86,6 +216,26 @@ pub fn emit_dyn_conv(
     assert_eq!(ng * gsz, h, "hidden {h} is not a multiple of group {gsz}");
     let side = side as usize;
     let f = DType::F32;
+
+    if rocm_fused {
+        ensure_dflash_rocm_ops_registered();
+        let mut attrs = Vec::with_capacity(24);
+        attrs.extend_from_slice(&(b as u32).to_le_bytes());
+        attrs.extend_from_slice(&(s as u32).to_le_bytes());
+        attrs.extend_from_slice(&(h as u32).to_le_bytes());
+        attrs.extend_from_slice(&(k as u32).to_le_bytes());
+        attrs.extend_from_slice(&(gsz as u32).to_le_bytes());
+        attrs.extend_from_slice(&(side as u32).to_le_bytes());
+        return g.add_node(
+            Op::Custom {
+                name: OP_DFLASH_DYN_CONV.to_string(),
+                num_inputs: 3,
+                attrs,
+            },
+            vec![x, delta, base],
+            Shape::new(&[b, s, h], f),
+        );
+    }
 
     let d = g.reshape_(delta, vec![b as i64, s as i64, 2, k as i64, ng as i64]);
 
@@ -266,5 +416,90 @@ mod tests {
             );
             assert!(got[0][2 * h + ch].abs() < 1e-6, "out[2][{ch}] should be 0");
         }
+    }
+
+    #[test]
+    fn rocm_dyn_conv_and_swiglu_match_oracle() {
+        if std::env::var("RLX_REQUIRE_DEVICE").as_deref() != Ok("1") {
+            return;
+        }
+        for (b, s, h, k, gsz) in [(1usize, 8usize, 2048usize, 2usize, 16usize), (1, 4, 8, 2, 2)] {
+            let c = Dflash2Config {
+                conv_kernel_size: k,
+                conv_group_size: gsz,
+                selector_rank: 4,
+                selector_top_k: 2,
+            };
+            let dyn_dim = c.dynamic_dim(h);
+            let x = deterministic(b * s * h, 0x243f_6a88_85a3_08d3);
+            let delta = deterministic(b * s * dyn_dim, 0x1319_8a2e_0370_7344);
+            let base = deterministic(2 * c.conv_kernel_size * h, 0xa409_3822_299f_31d0);
+            for side in [ConvSide::Pre, ConvSide::Post] {
+                let mut g = Graph::new("dyn_conv_rocm");
+                let xi = g.input("x", Shape::new(&[b, s, h], DType::F32));
+                let di = g.input("delta", Shape::new(&[b, s, dyn_dim], DType::F32));
+                let bi = g.param("base", Shape::new(&[2, c.conv_kernel_size, h], DType::F32));
+                let out = emit_dyn_conv_rocm_opts(&mut g, xi, di, bi, side, &c, true);
+                g.set_outputs(vec![out]);
+                let mut compiled = Session::new(Device::Rocm).compile(g);
+                compiled.set_param("base", &base);
+                let got = compiled.run(&[("x", x.as_slice()), ("delta", delta.as_slice())]);
+                let want = oracle(&x, &delta, &base, side as usize, b, s, h, &c);
+                let mut max_diff = 0.0f32;
+                for (a, e) in got[0].iter().zip(&want) {
+                    max_diff = max_diff.max((a - e).abs());
+                }
+                eprintln!("rocm dyn_conv ({b},{s},{h},{k},{gsz}) {side:?} max_diff={max_diff:.6}");
+                assert!(max_diff < 1e-5, "{side:?} max_diff={max_diff}");
+            }
+        }
+        let inter = 6144usize;
+        let gu = deterministic(8 * 2 * inter, 0x517c_c1b7_2722_0a95);
+        let mut g = Graph::new("swiglu_split_rocm");
+        let gui = g.input("gu", Shape::new(&[1, 8, 2 * inter], DType::F32));
+        let out = emit_swiglu_split(&mut g, gui, 8, inter);
+        g.set_outputs(vec![out]);
+        let mut compiled = Session::new(Device::Rocm).compile(g);
+        let got = compiled.run(&[("gu", gu.as_slice())]);
+        let mut max_diff = 0.0f32;
+        for r in 0..8 {
+            for col in 0..inter {
+                let gv = gu[r * 2 * inter + col];
+                let uv = gu[r * 2 * inter + inter + col];
+                let want = (gv / (1.0 + (-gv).exp())) * uv;
+                let a = got[0][r * inter + col];
+                max_diff = max_diff.max((a - want).abs());
+            }
+        }
+        assert!(max_diff < 1e-5, "swiglu_split max_diff={max_diff}");
+
+        let c2 = Dflash2Config {
+            conv_kernel_size: 2,
+            conv_group_size: 2,
+            selector_rank: 3,
+            selector_top_k: 2,
+        };
+        let mut g2 = Graph::new("dyn_conv_chain");
+        let xi = g2.input("x", Shape::new(&[1, 4, 8], DType::F32));
+        let gamma = g2.param("gamma", Shape::new(&[8], DType::F32));
+        let beta = g2.param("beta", Shape::new(&[8], DType::F32));
+        let w = g2.param("w", Shape::new(&[8, 16], DType::F32));
+        let base_p = g2.param("base", Shape::new(&[2, 2, 8], DType::F32));
+        let xn = g2.rms_norm(xi, gamma, beta, 1e-5);
+        let d = g2.mm(xn, w);
+        let out_u = emit_dyn_conv_rocm_opts(&mut g2, xn, d, base_p, ConvSide::Pre, &c2, false);
+        let out_f = emit_dyn_conv_rocm_opts(&mut g2, xn, d, base_p, ConvSide::Pre, &c2, true);
+        g2.set_outputs(vec![out_u, out_f, xn, d]);
+        let mut comp2 = Session::new(Device::Rocm).compile(g2);
+        let base2 = deterministic(32, 3);
+        comp2.set_param("gamma", &deterministic(8, 1));
+        comp2.set_param("beta", &[0.0; 8]);
+        comp2.set_param("w", &deterministic(128, 2));
+        comp2.set_param("base", &base2);
+        let got2 = comp2.run(&[("x", &deterministic(32, 4))]);
+        let want2 = oracle(&got2[2], &got2[3], &base2, 0, 1, 4, 8, &c2);
+        let du_o = got2[0].iter().zip(&want2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let df_o = got2[1].iter().zip(&want2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(du_o < 1e-5 && df_o < 1e-5, "du_o={du_o} df_o={df_o}");
     }
 }

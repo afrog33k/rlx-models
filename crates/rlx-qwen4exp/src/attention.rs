@@ -43,7 +43,9 @@ use rlx_ir::hir::HirMut;
 use rlx_ir::op::{MaskKind, Op};
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
-use crate::common::{linear, rms_gamma, sigmoid};
+use crate::common::{
+    OP_PER_HEAD_RMS_ROPE, ensure_qwen4_fused_ops_registered, linear, rms_gamma, sigmoid,
+};
 use crate::config::Qwen4ExpConfig;
 use crate::indexer::{QsaDims, emit_qsa_bias};
 
@@ -201,6 +203,88 @@ pub fn emit_attention_with_cache(
     qsa: Option<QsaDims>,
     cache: Option<AttnCache>,
 ) -> Result<(HirNodeId, Option<AttnCacheOut>)> {
+    emit_attention_with_cache_opts(emit, prefix, x, cos, sin, d, qsa, cache, false)
+}
+
+/// Precompute the `[1, nh, s, cap + s]` causal + prefix-validity bias for
+/// multi-token cached attention (`s > 1`). Safe to build once per graph and
+/// share across all full-attention layers that share `mask`, `cap`, `s`, `nh`.
+pub fn build_cached_chunk_bias(
+    emit: &mut Emit<'_>,
+    mask: HirNodeId,
+    cap: usize,
+    s: usize,
+    nh: usize,
+) -> HirNodeId {
+    let f = DType::F32;
+    let si = s as i64;
+    let len = cap + s;
+    let tri: Vec<f32> = (0..s)
+        .flat_map(|q| {
+            (0..len).map(move |k| {
+                if k < cap || k - cap <= q {
+                    0.0
+                } else {
+                    MASK_PENALTY
+                }
+            })
+        })
+        .collect();
+    let tri = emit.synth_param("attn.chunk_tri", tri, Shape::new(&[s, len], f));
+    let one = crate::common::scalar(emit, "attn.one", 1.0);
+    let pen = crate::common::scalar(emit, "attn.neg", MASK_PENALTY);
+    let mut gb = HirMut::new(emit.hir());
+    let inv = gb.sub(one, mask);
+    let key_pen = gb.mul(inv, pen);
+    let b = gb.add(tri, key_pen);
+    let b = gb.reshape_(b, vec![1, 1, si, len as i64]);
+    gb.expand_(b, vec![1, nh as i64, si, len as i64])
+}
+
+/// [`emit_attention_with_cache`] with optional Wave 2B ROCm fused per-head
+/// RMSNorm + partial NeoX RoPE (`rlx.qwen4_per_head_rms_rope`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_attention_with_cache_opts(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    x: HirNodeId,
+    cos: HirNodeId,
+    sin: HirNodeId,
+    d: AttnDims,
+    qsa: Option<QsaDims>,
+    cache: Option<AttnCache>,
+    rocm_fused_ops: bool,
+) -> Result<(HirNodeId, Option<AttnCacheOut>)> {
+    emit_attention_with_cache_and_bias_opts(
+        emit,
+        prefix,
+        x,
+        cos,
+        sin,
+        d,
+        qsa,
+        cache,
+        None,
+        rocm_fused_ops,
+    )
+}
+
+/// [`emit_attention_with_cache_opts`] accepting an optional pre-built
+/// `cached_bias` (from [`build_cached_chunk_bias`]) so decode graphs with many
+/// attention layers share one bias tensor instead of recomputing it per layer.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_attention_with_cache_and_bias_opts(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    x: HirNodeId,
+    cos: HirNodeId,
+    sin: HirNodeId,
+    d: AttnDims,
+    qsa: Option<QsaDims>,
+    cache: Option<AttnCache>,
+    shared_cached_bias: Option<HirNodeId>,
+    rocm_fused_ops: bool,
+) -> Result<(HirNodeId, Option<AttnCacheOut>)> {
     if cache.is_some() && qsa.is_some_and(|q| !q.is_dense() || q.force_emit) {
         anyhow::bail!(
             "qwen4exp: the QSA indexer cannot run against a key/value cache — \
@@ -221,39 +305,10 @@ pub fn emit_attention_with_cache(
         _ => None,
     };
 
-    // `[chunk, cap + chunk]`: free over a live prefix cell, causal among the
-    // new tokens. Hoisted here because it needs `emit`, which the graph-builder
-    // borrow below takes exclusively.
-    let cached_bias = match cache.filter(|_| s > 1) {
-        Some(c) => {
-            let len = c.cap + s;
-            let tri: Vec<f32> = (0..s)
-                .flat_map(|q| {
-                    (0..len).map(move |k| {
-                        if k < c.cap || k - c.cap <= q {
-                            0.0
-                        } else {
-                            MASK_PENALTY
-                        }
-                    })
-                })
-                .collect();
-            let tri = emit.synth_param(
-                &format!("{prefix}.attn.chunk_tri"),
-                tri,
-                Shape::new(&[s, len], f),
-            );
-            let one = crate::common::scalar(emit, &format!("{prefix}.attn.one"), 1.0);
-            let pen = crate::common::scalar(emit, &format!("{prefix}.attn.neg"), MASK_PENALTY);
-            let mut gb = HirMut::new(emit.hir());
-            // The validity row covers the prefix; the new tokens are all real.
-            let inv = gb.sub(one, c.mask);
-            let key_pen = gb.mul(inv, pen); // [1, len]
-            let b = gb.add(tri, key_pen);
-            let b = gb.reshape_(b, vec![1, 1, si, len as i64]);
-            Some(gb.expand_(b, vec![1, nh as i64, si, len as i64]))
-        }
-        None => None,
+    let cached_bias = match (shared_cached_bias, cache.filter(|_| s > 1)) {
+        (Some(b), Some(_)) => Some(b),
+        (None, Some(c)) => Some(build_cached_chunk_bias(emit, c.mask, c.cap, s, nh)),
+        _ => None,
     };
 
     let x2d = {
@@ -262,50 +317,114 @@ pub fn emit_attention_with_cache(
     };
 
     let q_gate = linear(emit, &format!("{prefix}.attn_q.weight"), x2d)?;
-    let (q_packed, gate_packed) = {
+    let (q_rot, k_rot, gate_packed, v_packed) = if rocm_fused_ops && hd <= 256 {
+        ensure_qwen4_fused_ops_registered();
+        let q_norm_w = rms_gamma(
+            emit,
+            &format!("{prefix}.attn_q_norm.weight"),
+            hd,
+            d.norm_offset,
+        )?;
+        let k_norm_w = rms_gamma(
+            emit,
+            &format!("{prefix}.attn_k_norm.weight"),
+            hd,
+            d.norm_offset,
+        )?;
+        let k_proj = linear(emit, &format!("{prefix}.attn_k.weight"), x2d)?;
+        let v_proj = linear(emit, &format!("{prefix}.attn_v.weight"), x2d)?;
+
         let mut gb = HirMut::new(emit.hir());
         // `[s, n_head, 2·head_dim]`: query first, gate second, per head.
-        let qg = gb.reshape_(q_gate, vec![1, si, nh as i64, 2 * hd as i64]);
-        let q = gb.narrow_(qg, 3, 0, hd);
-        let g = gb.narrow_(qg, 3, hd, hd);
-        (
-            gb.reshape_(q, vec![1, si, q_dim as i64]),
-            gb.reshape_(g, vec![1, si, q_dim as i64]),
-        )
-    };
+        let qg4 = gb.reshape_(q_gate, vec![1, si, nh as i64, 2 * hd as i64]);
+        let g = gb.narrow_(qg4, 3, hd, hd);
+        let gate_packed = gb.reshape_(g, vec![1, si, q_dim as i64]);
+        let rot_half = d.n_rot / 2;
 
-    let k_proj = linear(emit, &format!("{prefix}.attn_k.weight"), x2d)?;
-    let v_proj = linear(emit, &format!("{prefix}.attn_v.weight"), x2d)?;
-    let (k_packed, v_packed) = {
+        let mut q_attrs = Vec::with_capacity(24);
+        q_attrs.extend_from_slice(&(s as u32).to_le_bytes());
+        q_attrs.extend_from_slice(&(nh as u32).to_le_bytes());
+        q_attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+        q_attrs.extend_from_slice(&(rot_half as u32).to_le_bytes());
+        q_attrs.extend_from_slice(&((2 * hd) as u32).to_le_bytes());
+        q_attrs.extend_from_slice(&d.eps.to_le_bytes());
+        let q_rot = gb.add_node(
+            Op::Custom {
+                name: OP_PER_HEAD_RMS_ROPE.to_string(),
+                num_inputs: 4,
+                attrs: q_attrs,
+            },
+            vec![qg4, q_norm_w, cos, sin],
+            Shape::new(&[1, s, q_dim], f),
+        );
+
+        let mut k_attrs = Vec::with_capacity(24);
+        k_attrs.extend_from_slice(&(s as u32).to_le_bytes());
+        k_attrs.extend_from_slice(&(nkv as u32).to_le_bytes());
+        k_attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+        k_attrs.extend_from_slice(&(rot_half as u32).to_le_bytes());
+        k_attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+        k_attrs.extend_from_slice(&d.eps.to_le_bytes());
+        let k_rot = gb.add_node(
+            Op::Custom {
+                name: OP_PER_HEAD_RMS_ROPE.to_string(),
+                num_inputs: 4,
+                attrs: k_attrs,
+            },
+            vec![k_proj, k_norm_w, cos, sin],
+            Shape::new(&[1, s, nkv * hd], f),
+        );
+        let v_packed = gb.reshape_(v_proj, vec![1, si, (nkv * hd) as i64]);
+        (q_rot, k_rot, gate_packed, v_packed)
+    } else {
+        let (q_packed, gate_packed) = {
+            let mut gb = HirMut::new(emit.hir());
+            // `[s, n_head, 2·head_dim]`: query first, gate second, per head.
+            let qg = gb.reshape_(q_gate, vec![1, si, nh as i64, 2 * hd as i64]);
+            let q = gb.narrow_(qg, 3, 0, hd);
+            let g = gb.narrow_(qg, 3, hd, hd);
+            (
+                gb.reshape_(q, vec![1, si, q_dim as i64]),
+                gb.reshape_(g, vec![1, si, q_dim as i64]),
+            )
+        };
+
+        let k_proj = linear(emit, &format!("{prefix}.attn_k.weight"), x2d)?;
+        let v_proj = linear(emit, &format!("{prefix}.attn_v.weight"), x2d)?;
+        let (k_packed, v_packed) = {
+            let mut gb = HirMut::new(emit.hir());
+            (
+                gb.reshape_(k_proj, vec![1, si, (nkv * hd) as i64]),
+                gb.reshape_(v_proj, vec![1, si, (nkv * hd) as i64]),
+            )
+        };
+
+        let q_normed = per_head_rms(
+            emit,
+            &format!("{prefix}.attn_q_norm"),
+            q_packed,
+            nh,
+            hd,
+            d.eps,
+            d.norm_offset,
+        )?;
+        let k_normed = per_head_rms(
+            emit,
+            &format!("{prefix}.attn_k_norm"),
+            k_packed,
+            nkv,
+            hd,
+            d.eps,
+            d.norm_offset,
+        )?;
+
         let mut gb = HirMut::new(emit.hir());
-        (
-            gb.reshape_(k_proj, vec![1, si, (nkv * hd) as i64]),
-            gb.reshape_(v_proj, vec![1, si, (nkv * hd) as i64]),
-        )
+        let q_rot = gb.rope_n(q_normed, cos, sin, hd, d.n_rot);
+        let k_rot = gb.rope_n(k_normed, cos, sin, hd, d.n_rot);
+        (q_rot, k_rot, gate_packed, v_packed)
     };
-
-    let q_normed = per_head_rms(
-        emit,
-        &format!("{prefix}.attn_q_norm"),
-        q_packed,
-        nh,
-        hd,
-        d.eps,
-        d.norm_offset,
-    )?;
-    let k_normed = per_head_rms(
-        emit,
-        &format!("{prefix}.attn_k_norm"),
-        k_packed,
-        nkv,
-        hd,
-        d.eps,
-        d.norm_offset,
-    )?;
 
     let mut gb = HirMut::new(emit.hir());
-    let q_rot = gb.rope_n(q_normed, cos, sin, hd, d.n_rot);
-    let k_rot = gb.rope_n(k_normed, cos, sin, hd, d.n_rot);
 
     // With a cache, attend over `[prefix | these tokens]`.
     let (k_seq, v_seq, cache_out) = match cache {

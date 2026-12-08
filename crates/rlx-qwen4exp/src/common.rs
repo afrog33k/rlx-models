@@ -29,6 +29,12 @@ pub const OP_HC_MIX_COLLAPSE: &str = "rlx.qwen4_hc_mix_collapse";
 pub const OP_HC_COMBINE: &str = "rlx.qwen4_hc_combine";
 pub const OP_SWIGLU2: &str = "rlx.qwen4_swiglu2";
 pub const OP_MOE_COMBINE: &str = "rlx.qwen4_moe_combine";
+pub const OP_CARRIED_CONV1D: &str = "rlx.qwen4_carried_conv1d";
+pub const OP_CARRIED_CONV1D_SHIFT: &str = "rlx.qwen4_carried_conv1d_shift";
+pub const OP_GDN_PREP: &str = "rlx.qwen4_gdn_prep";
+pub const OP_GDN_PREP_MASKED: &str = "rlx.qwen4_gdn_prep_masked";
+pub const OP_GDN_GATED_RMS_NORM: &str = "rlx.qwen4_gdn_gated_rms_norm";
+pub const OP_PER_HEAD_RMS_ROPE: &str = "rlx.qwen4_per_head_rms_rope";
 
 /// Parse `RLX_QWEN4_FUSED_OPS` raw value: enabled unless `"0"`, `"false"`, or `"off"`.
 pub fn parse_fused_ops_env(val: Option<&str>) -> bool {
@@ -52,6 +58,13 @@ pub fn qwen4_fused_ops_for(device: rlx_runtime::Device) -> bool {
     ) && qwen4_fused_ops_env_enabled()
 }
 
+/// True when `device` supports the Wave 2B ROCm-only fused kernels
+/// (carried conv1d, GDN prep/gated-norm, per-head RMS+RoPE) and
+/// `RLX_QWEN4_FUSED_OPS` is not disabled.
+pub fn qwen4_rocm_fused_ops_for(device: rlx_runtime::Device) -> bool {
+    matches!(device, rlx_runtime::Device::Rocm) && qwen4_fused_ops_env_enabled()
+}
+
 #[derive(Clone, Copy)]
 enum Qwen4CustomOpKind {
     HcGroupedRmsNorm,
@@ -60,6 +73,12 @@ enum Qwen4CustomOpKind {
     HcCombine,
     SwiGlu2,
     MoeCombine,
+    CarriedConv1d,
+    CarriedConv1dShift,
+    GdnPrep,
+    GdnPrepMasked,
+    GdnGatedRmsNorm,
+    PerHeadRmsRope,
 }
 
 struct Qwen4CustomOpIr {
@@ -99,6 +118,31 @@ impl OpExtension for Qwen4CustomOpIr {
                 let s = read_u32_le(attrs, 0).unwrap_or(1) as usize;
                 let d = read_u32_le(attrs, 8).unwrap_or(1) as usize;
                 Shape::new(&[s, d], DType::F32)
+            }
+            Qwen4CustomOpKind::CarriedConv1d | Qwen4CustomOpKind::CarriedConv1dShift => {
+                let seq = read_u32_le(attrs, 0).unwrap_or(1) as usize;
+                let channels = read_u32_le(attrs, 4).unwrap_or(1) as usize;
+                let k = read_u32_le(attrs, 8).unwrap_or(1) as usize;
+                let dilation = read_u32_le(attrs, 12).unwrap_or(1) as usize;
+                let flags = read_u32_le(attrs, 16).unwrap_or(0);
+                let hist = k.saturating_sub(1) * dilation;
+                let next_rows = if (flags & 4) != 0 { hist } else { 0 };
+                let pad_rows = if (flags & 8) != 0 { hist + seq } else { 0 };
+                Shape::new(&[1, seq + next_rows + pad_rows, channels], DType::F32)
+            }
+            Qwen4CustomOpKind::GdnPrep | Qwen4CustomOpKind::GdnPrepMasked => {
+                let s = read_u32_le(attrs, 0).unwrap_or(1) as usize;
+                let nv = read_u32_le(attrs, 8).unwrap_or(1) as usize;
+                let state = read_u32_le(attrs, 12).unwrap_or(1) as usize;
+                let s_nv_al = (s * nv).div_ceil(64) * 64;
+                Shape::new(&[2 * s * nv * state + 2 * s_nv_al], DType::F32)
+            }
+            Qwen4CustomOpKind::GdnGatedRmsNorm => inputs[1].clone(),
+            Qwen4CustomOpKind::PerHeadRmsRope => {
+                let seq = read_u32_le(attrs, 0).unwrap_or(1) as usize;
+                let heads = read_u32_le(attrs, 4).unwrap_or(1) as usize;
+                let head_dim = read_u32_le(attrs, 8).unwrap_or(1) as usize;
+                Shape::new(&[1, seq, heads * head_dim], DType::F32)
             }
         }
     }
@@ -219,6 +263,26 @@ impl OpExtension for Qwen4CustomOpIr {
                     errs.push(format!("sgate elements {n} != {s}"));
                 }
             }
+            Qwen4CustomOpKind::CarriedConv1d | Qwen4CustomOpKind::CarriedConv1dShift => {
+                if attrs.len() != 20 {
+                    errs.push(format!("expected 20 attr bytes, got {}", attrs.len()));
+                }
+            }
+            Qwen4CustomOpKind::GdnPrep | Qwen4CustomOpKind::GdnPrepMasked => {
+                if attrs.len() != 28 {
+                    errs.push(format!("expected 28 attr bytes, got {}", attrs.len()));
+                }
+            }
+            Qwen4CustomOpKind::GdnGatedRmsNorm => {
+                if attrs.len() != 12 {
+                    errs.push(format!("expected 12 attr bytes, got {}", attrs.len()));
+                }
+            }
+            Qwen4CustomOpKind::PerHeadRmsRope => {
+                if attrs.len() != 24 {
+                    errs.push(format!("expected 24 attr bytes, got {}", attrs.len()));
+                }
+            }
         }
         errs
     }
@@ -239,6 +303,12 @@ pub fn ensure_qwen4_fused_ops_registered() {
             (OP_HC_COMBINE, 3, Qwen4CustomOpKind::HcCombine),
             (OP_SWIGLU2, 2, Qwen4CustomOpKind::SwiGlu2),
             (OP_MOE_COMBINE, 4, Qwen4CustomOpKind::MoeCombine),
+            (OP_CARRIED_CONV1D, 3, Qwen4CustomOpKind::CarriedConv1d),
+            (OP_CARRIED_CONV1D_SHIFT, 4, Qwen4CustomOpKind::CarriedConv1dShift),
+            (OP_GDN_PREP, 5, Qwen4CustomOpKind::GdnPrep),
+            (OP_GDN_PREP_MASKED, 6, Qwen4CustomOpKind::GdnPrepMasked),
+            (OP_GDN_GATED_RMS_NORM, 3, Qwen4CustomOpKind::GdnGatedRmsNorm),
+            (OP_PER_HEAD_RMS_ROPE, 4, Qwen4CustomOpKind::PerHeadRmsRope),
         ] {
             register_op(Arc::new(Qwen4CustomOpIr {
                 name,
@@ -596,7 +666,76 @@ pub fn carried_conv1d_with_padded(
     dilation: usize,
     shift: Option<HirNodeId>,
 ) -> Result<(HirNodeId, HirNodeId, HirNodeId)> {
+    let (conv, next, padded) = carried_conv1d_with_padded_opts(
+        emit, key, x, state, seq, channels, k, dilation, shift, false, true, true, false,
+    )?;
+    Ok((
+        conv,
+        next.expect("export_next=true returns next"),
+        padded.expect("export_padded=true returns padded"),
+    ))
+}
+
+/// Fused/optional variant of [`carried_conv1d_with_padded`] allowing native
+/// ROCm single-kernel execution, folded SiLU activation, and selective export
+/// of `next` / `padded` slices.
+#[allow(clippy::too_many_arguments)]
+pub fn carried_conv1d_with_padded_opts(
+    emit: &mut Emit<'_>,
+    key: &str,
+    x: HirNodeId,     // [1, seq, channels]
+    state: HirNodeId, // [1, hist, channels]
+    seq: usize,
+    channels: usize,
+    k: usize,
+    dilation: usize,
+    shift: Option<HirNodeId>,
+    apply_silu: bool,
+    export_next: bool,
+    export_padded: bool,
+    rocm_fused_ops: bool,
+) -> Result<(HirNodeId, Option<HirNodeId>, Option<HirNodeId>)> {
     let hist = (k - 1) * dilation;
+    if rocm_fused_ops {
+        ensure_qwen4_fused_ops_registered();
+        let w = emit.load_param(key, false)?;
+        let flags = u32::from(apply_silu)
+            | (u32::from(shift.is_some()) << 1)
+            | (u32::from(export_next) << 2)
+            | (u32::from(export_padded) << 3);
+        let next_rows = if export_next { hist } else { 0 };
+        let pad_rows = if export_padded { hist + seq } else { 0 };
+        let total_rows = seq + next_rows + pad_rows;
+        let mut attrs = Vec::with_capacity(20);
+        attrs.extend_from_slice(&(seq as u32).to_le_bytes());
+        attrs.extend_from_slice(&(channels as u32).to_le_bytes());
+        attrs.extend_from_slice(&(k as u32).to_le_bytes());
+        attrs.extend_from_slice(&(dilation as u32).to_le_bytes());
+        attrs.extend_from_slice(&flags.to_le_bytes());
+        let (op_name, inputs) = match shift {
+            Some(sh) => (OP_CARRIED_CONV1D_SHIFT, vec![x, state, w, sh]),
+            None => (OP_CARRIED_CONV1D, vec![x, state, w]),
+        };
+        let mut gb = HirMut::new(emit.hir());
+        let packed = gb.add_node(
+            Op::Custom {
+                name: op_name.to_string(),
+                num_inputs: inputs.len() as u32,
+                attrs,
+            },
+            inputs,
+            Shape::new(&[1, total_rows, channels], DType::F32),
+        );
+        let conv = if next_rows == 0 && pad_rows == 0 {
+            packed
+        } else {
+            gb.narrow_(packed, 1, 0, seq)
+        };
+        let next = export_next.then(|| gb.narrow_(packed, 1, seq, hist));
+        let padded = export_padded.then(|| gb.narrow_(packed, 1, seq + next_rows, hist + seq));
+        return Ok((conv, next, padded));
+    }
+
     let w = emit.load_param(key, false)?;
     // The window-base indices, hoisted before the graph borrow.
     let base = shift.map(|_| {
@@ -622,7 +761,13 @@ pub fn carried_conv1d_with_padded(
             None => term,
         });
     }
-    let next = match (base, shift) {
+    let conv_raw = acc.expect("conv kernel >= 1");
+    let conv = if apply_silu {
+        gb.silu(conv_raw)
+    } else {
+        conv_raw
+    };
+    let next = export_next.then(|| match (base, shift) {
         // Gather the window ending at the last REAL position, rather than the
         // last compiled one.
         (Some(base), Some(shift)) => {
@@ -631,6 +776,6 @@ pub fn carried_conv1d_with_padded(
             gb.reshape_(w, vec![1, hist as i64, channels as i64])
         }
         _ => gb.narrow_(padded, 1, seq, hist),
-    };
-    Ok((acc.expect("conv kernel >= 1"), next, padded))
+    });
+    Ok((conv, next, export_padded.then_some(padded)))
 }

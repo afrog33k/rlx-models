@@ -37,7 +37,7 @@ use rlx_runtime::{CompiledGraph, search::argmax_u32};
 use crate::config::{PleHash, Qwen4ExpConfig};
 use crate::decode::{
     DecodeLayout, DecodeNames, DecodeSession, DecodeStepOpts, LAST_ROW_INPUT, ScanState,
-    build_qwen4exp_step_flow_with_fused,
+    build_qwen4exp_step_flow_with_rocm_fused,
 };
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
 use crate::ple::{GgufPleRows, PleRowSource, RamPleRows, ngram_embeddings, ple_embed_input};
@@ -522,6 +522,7 @@ impl Qwen4DflashRunner {
         let block_size = dflash_cfg.block_size;
         let scope = next_param_scope(gguf);
         let fused = crate::common::qwen4_fused_ops_for(opts.device);
+        let rocm_fused = crate::common::qwen4_rocm_fused_ops_for(opts.device);
 
         let mut target_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
 
@@ -558,7 +559,7 @@ impl Qwen4DflashRunner {
         };
         let (verify_built, verify_layout) =
             with_weight_source(&cfg, verify_loader_ref, opts.packed, |src| {
-                build_qwen4exp_step_flow_with_fused(
+                build_qwen4exp_step_flow_with_rocm_fused(
                     &cfg,
                     src,
                     cap,
@@ -567,6 +568,7 @@ impl Qwen4DflashRunner {
                     ScanState::Portable,
                     verify_opts,
                     fused,
+                    rocm_fused,
                 )
             })?;
         let verify_compiled =
@@ -585,7 +587,7 @@ impl Qwen4DflashRunner {
             let mut pre_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
             let (pre_built, pre_layout) =
                 with_weight_source(&cfg, pre_loader.as_mut(), opts.packed, |src| {
-                    build_qwen4exp_step_flow_with_fused(
+                    build_qwen4exp_step_flow_with_rocm_fused(
                         &cfg,
                         src,
                         cap,
@@ -594,6 +596,7 @@ impl Qwen4DflashRunner {
                         ScanState::Portable,
                         pre_opts,
                         fused,
+                        rocm_fused,
                     )
                 })?;
             let pre_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {

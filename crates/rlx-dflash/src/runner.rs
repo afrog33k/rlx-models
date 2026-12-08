@@ -77,8 +77,8 @@ use rlx_runtime::spec_decode::{AcceptDecision, SparseDist, speculative_accept_sp
 use rlx_runtime::{CompiledGraph, Device, Session};
 
 use crate::builder::{
-    DecoderOutputs, build_decoder_graph_with_opts, build_encoder_graph, build_kv_inject_graph,
-    rope_tables,
+    DecoderOutputs, build_decoder_graph_with_rocm_opts, build_encoder_graph,
+    build_kv_inject_graph, rope_tables,
 };
 use crate::config::{DflashConfig, hf_to_dflash_name};
 use crate::selector::{SelectorLattice, SelectorSampling, walk_lattice};
@@ -414,6 +414,9 @@ pub struct DflashDrafter {
     decoders: Vec<(usize, CompiledGraph, DecoderOutputs)>,
     /// `2 * n_layers` tensors, each `n_past * kv_proj_dim`.
     cache: Vec<Vec<f32>>,
+    /// True when `past_k_i`/`past_v_i` and `dflash_fused` stay device-resident via GPU handles.
+    resident_kv: bool,
+    kv_handle_names: Vec<String>,
     n_past: usize,
     rng: Philox4x32,
     /// Shared params still waiting on the target's copy.
@@ -465,19 +468,22 @@ impl DflashDrafter {
         let mut inject = Session::new(device).compile(g);
         bind(&mut inject, p, &packed, &w)?;
 
+        let rocm_fused = matches!(device, Device::Rocm)
+            && !rlx_ir::env::flag("RLX_DFLASH_ROCM_FUSED_DISABLE");
         // Bucket ladder: one decoder per power-of-two cache capacity.
         let mut decoders = Vec::new();
         let mut missing_shared: Vec<String> = Vec::new();
         let mut cap = opts.min_bucket.max(1);
         loop {
             let mut packed = HashMap::new();
-            let (g, p, meta) = build_decoder_graph_with_opts(
+            let (g, p, meta) = build_decoder_graph_with_rocm_opts(
                 &cfg,
                 &mut w,
                 1,
                 cfg.block_size,
                 cap,
                 opts.host_embed,
+                rocm_fused,
                 &mut packed,
             )?;
             let mut c = Session::new(device).compile(g);
@@ -491,6 +497,18 @@ impl DflashDrafter {
             }
             cap *= 2;
         }
+
+        let kv_handle_names: Vec<String> = (0..cfg.num_hidden_layers)
+            .flat_map(|i| [format!("past_k_{i}"), format!("past_v_{i}")])
+            .collect();
+        let resident_kv = matches!(device, Device::Rocm)
+            && !rlx_ir::env::flag("RLX_DFLASH_NO_RESIDENT_KV")
+            && inject.prepare_resident_gpu_handle("dflash_fused")
+            && decoders.iter_mut().all(|(_, dec, _)| {
+                kv_handle_names
+                    .iter()
+                    .all(|n| dec.prepare_resident_gpu_handle(n))
+            });
 
         let host_selector_codebooks = if opts.host_embed && cfg.dflash2.is_some() {
             let (prev, _) = w
@@ -514,6 +532,8 @@ impl DflashDrafter {
             inject,
             decoders,
             cache: vec![Vec::new(); n_layers * 2],
+            resident_kv,
+            kv_handle_names,
             n_past: 0,
             missing_shared,
             host_embed: None,
@@ -569,6 +589,13 @@ impl DflashDrafter {
         for c in &mut self.cache {
             c.clear();
         }
+        if self.resident_kv {
+            for (_, dec, _) in &mut self.decoders {
+                for n in &self.kv_handle_names {
+                    let _ = dec.prepare_resident_gpu_handle(n);
+                }
+            }
+        }
         self.n_past = 0;
     }
 
@@ -588,31 +615,67 @@ impl DflashDrafter {
         }
         let rows = taps.len() / tap_dim;
         let kv_dim = self.cfg.kv_proj_dim();
+        let h = self.cfg.hidden_size;
+        let mut cur_past = self.n_past;
 
         for start in (0..rows).step_by(self.chunk) {
             let n = (rows - start).min(self.chunk);
             let mut padded = vec![0f32; self.chunk * tap_dim];
             padded[..n * tap_dim].copy_from_slice(&taps[start * tap_dim..(start + n) * tap_dim]);
 
-            let fused = self
-                .encoder
-                .run(&[("dflash_taps", padded.as_slice())])
-                .remove(0);
-
-            let positions: Vec<usize> = (0..self.chunk).map(|i| self.n_past + start + i).collect();
+            let positions: Vec<usize> = (0..self.chunk).map(|i| cur_past + i).collect();
             let (cos, sin) = rope_tables(&positions, self.cfg.head_dim, self.cfg.rope_theta);
-            let out = self.inject.run(&[
-                ("dflash_fused", fused.as_slice()),
-                ("rope_cos", cos.as_slice()),
-                ("rope_sin", sin.as_slice()),
-            ]);
 
-            for (slot, tensor) in out.iter().enumerate() {
-                self.cache[slot].extend_from_slice(&tensor[..n * kv_dim]);
+            if self.resident_kv {
+                self.encoder
+                    .run_read_outputs(&[("dflash_taps", padded.as_slice())], Some(&[]));
+                if !self.inject.copy_outputs_to_handles_from(
+                    &self.encoder,
+                    &[("dflash_fused", 0, 0, 0, self.chunk * h)],
+                ) {
+                    bail!("dflash: D2D copy encoder -> inject failed");
+                }
+                self.inject.run_read_outputs(
+                    &[
+                        ("rope_cos", cos.as_slice()),
+                        ("rope_sin", sin.as_slice()),
+                    ],
+                    Some(&[]),
+                );
+                let span = n * kv_dim;
+                let items: Vec<(&str, usize, usize, usize, usize)> = self
+                    .kv_handle_names
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, name)| (name.as_str(), cur_past * kv_dim, slot, 0, span))
+                    .collect();
+                for (cap, dec, _) in &mut self.decoders {
+                    if cur_past + n <= *cap
+                        && !dec.copy_outputs_to_handles_from(&self.inject, &items)
+                    {
+                        bail!("dflash: D2D copy inject -> decoder KV cache failed");
+                    }
+                }
+            } else {
+                let fused = self
+                    .encoder
+                    .run(&[("dflash_taps", padded.as_slice())])
+                    .remove(0);
+
+                let out = self.inject.run(&[
+                    ("dflash_fused", fused.as_slice()),
+                    ("rope_cos", cos.as_slice()),
+                    ("rope_sin", sin.as_slice()),
+                ]);
+
+                for (slot, tensor) in out.iter().enumerate() {
+                    self.cache[slot].extend_from_slice(&tensor[..n * kv_dim]);
+                }
             }
+            cur_past += n;
         }
 
-        self.n_past += rows;
+        self.n_past = cur_past;
         if self.n_past > self.opts.max_context {
             bail!(
                 "dflash: cache holds {} tokens, past max_context {}",
@@ -651,12 +714,17 @@ impl DflashDrafter {
         let kv_dim = self.cfg.kv_proj_dim();
 
         // Pad the cache up to the bucket and mask the slack.
-        let mut past: Vec<Vec<f32>> = Vec::with_capacity(self.cache.len());
-        for c in &self.cache {
-            let mut p = vec![0f32; cap * kv_dim];
-            p[..c.len()].copy_from_slice(c);
-            past.push(p);
-        }
+        let past: Vec<Vec<f32>> = if self.resident_kv {
+            Vec::new()
+        } else {
+            let mut pvec = Vec::with_capacity(self.cache.len());
+            for c in &self.cache {
+                let mut p = vec![0f32; cap * kv_dim];
+                p[..c.len()].copy_from_slice(c);
+                pvec.push(p);
+            }
+            pvec
+        };
         let mut attn = vec![0f32; cap + block];
         attn[..self.n_past].fill(1.0);
         attn[cap..].fill(1.0);
@@ -667,9 +735,6 @@ impl DflashDrafter {
         let positions: Vec<usize> = (self.n_past..self.n_past + block).collect();
         let (cos, sin) = rope_tables(&positions, self.cfg.head_dim, self.cfg.rope_theta);
 
-        let names: Vec<String> = (0..self.cfg.num_hidden_layers)
-            .flat_map(|i| [format!("past_k_{i}"), format!("past_v_{i}")])
-            .collect();
         let mut noise_embeds: Vec<f32> = Vec::new();
         let mut inputs: Vec<(&str, &[f32])> = if self.opts.host_embed {
             let table = self.host_embed.as_ref().context(
@@ -707,25 +772,36 @@ impl DflashDrafter {
         if need_anchor_input {
             inputs.push(("anchor_ids", &anchor_in));
         }
-        for (i, n) in names.iter().enumerate() {
-            inputs.push((n.as_str(), past[i].as_slice()));
+        if !self.resident_kv {
+            for (i, n) in self.kv_handle_names.iter().enumerate() {
+                inputs.push((n.as_str(), past[i].as_slice()));
+            }
         }
 
         let (_, decoder, meta) = &mut self.decoders[idx];
-        let out = decoder.run(&inputs);
-
         let lattice = match (meta.selector, meta.host_selector, meta.logits) {
             (Some((ci, si)), _, _) => {
+                let mut read_idx = [ci, si];
+                read_idx.sort_unstable();
+                let out = decoder.run_read_outputs(&inputs, Some(&read_idx));
+                let pos_ci = read_idx.iter().position(|&x| x == ci).unwrap();
+                let pos_si = read_idx.iter().position(|&x| x == si).unwrap();
                 let d2 = self.cfg.dflash2.expect("selector implies dflash2");
                 SelectorLattice {
                     batch: 1,
                     block,
                     top_k: d2.selector_top_k,
-                    cand_ids: out[ci].iter().map(|v| *v as u32).collect(),
-                    scores: out[si].clone(),
+                    cand_ids: out[pos_ci].iter().map(|v| *v as u32).collect(),
+                    scores: out[pos_si].clone(),
                 }
             }
             (_, Some((ci, ui, hi)), _) => {
+                let mut read_idx = [ci, ui, hi];
+                read_idx.sort_unstable();
+                let out = decoder.run_read_outputs(&inputs, Some(&read_idx));
+                let pos_ci = read_idx.iter().position(|&x| x == ci).unwrap();
+                let pos_ui = read_idx.iter().position(|&x| x == ui).unwrap();
+                let pos_hi = read_idx.iter().position(|&x| x == hi).unwrap();
                 let d2 = self.cfg.dflash2.expect("host_selector implies dflash2");
                 let (sel_prev, sel_next) = self
                     .host_selector_codebooks
@@ -733,9 +809,9 @@ impl DflashDrafter {
                     .context("dflash: host_selector requires host selector codebooks")?;
                 let k = d2.selector_top_k;
                 let rank = d2.selector_rank;
-                let cand_ids: Vec<u32> = out[ci].iter().map(|v| *v as u32).collect();
-                let unary = &out[ui];
-                let hgate = &out[hi];
+                let cand_ids: Vec<u32> = out[pos_ci].iter().map(|v| *v as u32).collect();
+                let unary = &out[pos_ui];
+                let hgate = &out[pos_hi];
                 let scores = score_host_lattice(
                     anchor, block, k, rank, &cand_ids, unary, hgate, sel_prev, sel_next,
                 )?;
@@ -748,12 +824,13 @@ impl DflashDrafter {
                 }
             }
             (_, _, Some(li)) => {
+                let out = decoder.run_read_outputs(&inputs, Some(&[li]));
                 // DFlash v1: no lattice, so each slot is its own argmax and
                 // there is no proposal distribution to verify against.
                 let v = self.cfg.vocab_size;
                 let mut tokens = Vec::with_capacity(block - 1);
                 for pos in 1..block {
-                    let row = &out[li][pos * v..(pos + 1) * v];
+                    let row = &out[0][pos * v..(pos + 1) * v];
                     let best = row
                         .iter()
                         .enumerate()

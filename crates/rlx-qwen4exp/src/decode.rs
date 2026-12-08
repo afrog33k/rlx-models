@@ -74,15 +74,15 @@ use rlx_flow::{BuiltModel, CompileProfile, ModelFlow, WeightSource};
 use rlx_ir::hir::HirMut;
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
-use crate::attention::{AttnCache, AttnDims, emit_attention_with_cache};
+use crate::attention::{AttnCache, AttnDims, emit_attention_with_cache_and_bias_opts};
 use crate::common::ChunkInputs;
 use crate::config::{LayerKind, PleHash, Qwen4ExpConfig};
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
-use crate::gdn::{GdnDims, GdnState, emit_gdn_with_state_opts};
+use crate::gdn::{GdnDims, GdnState, emit_gdn_with_state_rocm_opts};
 use crate::hc::{HcDims, emit_hc_combine_with, emit_hc_mix_with, emit_hc_split};
 use crate::indexer::QsaDims;
 use crate::moe::{MoeDims, emit_moe_with};
-use crate::ple::{PleDims, emit_ple_with_state_padded, ple_embed_input};
+use crate::ple::{PleDims, emit_ple_with_state_opts, ple_embed_input};
 
 /// Where the GatedDeltaNet scan state lives between decode steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,6 +425,34 @@ pub fn build_qwen4exp_step_flow_with_fused(
     opts: DecodeStepOpts,
     fused_gpu_ops: bool,
 ) -> Result<(BuiltModel, DecodeLayout)> {
+    build_qwen4exp_step_flow_with_rocm_fused(
+        cfg,
+        weights,
+        cap,
+        chunk,
+        output,
+        scan_mode,
+        opts,
+        fused_gpu_ops,
+        false,
+    )
+}
+
+/// [`build_qwen4exp_step_flow_with_fused`] with explicit control over Wave 2B
+/// ROCm-only fused ops (`carried_conv1d`, `gdn_prep`, `gdn_gated_rms_norm`,
+/// `per_head_rms_rope`). Keep `rocm_fused_ops = false` on non-ROCm devices.
+#[allow(clippy::too_many_arguments)]
+pub fn build_qwen4exp_step_flow_with_rocm_fused(
+    cfg: &Qwen4ExpConfig,
+    weights: &mut dyn WeightSource,
+    cap: usize,
+    chunk: usize,
+    output: OutputKind,
+    scan_mode: ScanState,
+    opts: DecodeStepOpts,
+    fused_gpu_ops: bool,
+    rocm_fused_ops: bool,
+) -> Result<(BuiltModel, DecodeLayout)> {
     let host_embed = opts.host_embed;
     let verify_resident = opts.verify_resident;
     let resident_kv = (opts.resident_kv && chunk == 1) || verify_resident;
@@ -585,6 +613,20 @@ pub fn build_qwen4exp_step_flow_with_fused(
             conv_shift: Some(emit.flow_input(CONV_SHIFT_INPUT)?.hir_id()),
         };
 
+        let shared_cached_bias = if chunk > 1
+            && kinds.iter().any(|k| matches!(k, LayerKind::Indexed))
+        {
+            Some(crate::attention::build_cached_chunk_bias(
+                emit,
+                mask,
+                cap,
+                chunk,
+                attn.n_heads,
+            ))
+        } else {
+            None
+        };
+
         // Hyper-connections carry no state across tokens, only across depth, so
         // the split is exactly prefill's.
         let mut x = emit_hc_split(emit, embed, hc);
@@ -596,8 +638,18 @@ pub fn build_qwen4exp_step_flow_with_fused(
             if let Some(pi) = ple_idx[i] {
                 let emb = emit.flow_input(&ple_embed_input(pi))?.hir_id();
                 let st_in = emit.flow_input(&ple_state_input(i))?.hir_id();
-                let (out, next) =
-                    emit_ple_with_state_padded(emit, &prefix, x, emb, ple, Some(st_in), chunk_in)?;
+                let (out, next) = emit_ple_with_state_opts(
+                    emit,
+                    &prefix,
+                    x,
+                    emb,
+                    ple,
+                    Some(st_in),
+                    chunk_in,
+                    !verify_resident,
+                    verify_resident,
+                    rocm_fused_ops,
+                )?;
                 x = out;
                 let st_out = next.expect("a PLE state in gives a state out");
                 if verify_resident {
@@ -639,7 +691,7 @@ pub fn build_qwen4exp_step_flow_with_fused(
                             ),
                         },
                     };
-                    let (out, next) = emit_gdn_with_state_opts(
+                    let (out, next) = emit_gdn_with_state_rocm_opts(
                         emit,
                         &prefix,
                         gates.mixed,
@@ -647,6 +699,7 @@ pub fn build_qwen4exp_step_flow_with_fused(
                         Some(state),
                         chunk_in,
                         verify_resident,
+                        rocm_fused_ops,
                     )?;
                     let next = next.expect("a GDN state in gives a state out");
                     let mut gb = HirMut::new(emit.hir());
@@ -679,7 +732,7 @@ pub fn build_qwen4exp_step_flow_with_fused(
                         mask,
                         cap,
                     };
-                    let (out, rows) = emit_attention_with_cache(
+                    let (out, rows) = emit_attention_with_cache_and_bias_opts(
                         emit,
                         &prefix,
                         gates.mixed,
@@ -688,6 +741,8 @@ pub fn build_qwen4exp_step_flow_with_fused(
                         attn,
                         Some(qsa),
                         Some(cache),
+                        shared_cached_bias,
+                        rocm_fused_ops,
                     )?;
                     let rows = rows.expect("a cache in gives cache rows out");
                     let mut gb = HirMut::new(emit.hir());

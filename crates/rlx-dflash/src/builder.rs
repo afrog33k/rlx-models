@@ -49,7 +49,7 @@ use rlx_ir::infer::GraphExt;
 use rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
 use crate::config::{Dflash2Config, DflashConfig};
-use crate::conv::{ConvSide, emit_dyn_conv};
+use crate::conv::{ConvSide, emit_dyn_conv_rocm_opts, emit_swiglu_split};
 use crate::selector::emit_selector_lattice;
 
 type Packed = HashMap<String, (rlx_ir::quant::QuantScheme, Vec<usize>)>;
@@ -460,6 +460,46 @@ pub fn build_decoder_graph_with_opts(
     host_embed: bool,
     packed: &mut Packed,
 ) -> Result<(Graph, Params, DecoderOutputs)> {
+    build_decoder_graph_with_rocm_opts(cfg, weights, batch, block, past_seq, host_embed, false, packed)
+}
+
+/// [`build_decoder_graph_with_opts`] with optional native ROCm custom-op fusion.
+#[allow(clippy::too_many_arguments)]
+pub fn build_decoder_graph_with_rocm_opts(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    block: usize,
+    past_seq: usize,
+    host_embed: bool,
+    rocm_fused: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params, DecoderOutputs)> {
+    build_decoder_graph_with_rocm_flags(
+        cfg,
+        weights,
+        batch,
+        block,
+        past_seq,
+        host_embed,
+        rocm_fused,
+        rocm_fused,
+        packed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_decoder_graph_with_rocm_flags(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    block: usize,
+    past_seq: usize,
+    host_embed: bool,
+    rocm_conv: bool,
+    rocm_swiglu: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params, DecoderOutputs)> {
     reject_d2t(weights)?;
 
     let mut g = Graph::new("dflash_decoder");
@@ -552,7 +592,7 @@ pub fn build_decoder_graph_with_opts(
                     s,
                     Shape::new(&[batch, block, c.dynamic_dim(h)], f),
                 );
-                xn = emit_dyn_conv(&mut g, xn, d, base, ConvSide::Pre, &c);
+                xn = emit_dyn_conv_rocm_opts(&mut g, xn, d, base, ConvSide::Pre, &c, rocm_conv);
                 Some((d, base, c))
             }
         };
@@ -642,7 +682,15 @@ pub fn build_decoder_graph_with_opts(
         )?;
         let mut attn_out = emit_proj(&mut g, attn, ow, os, Shape::new(&[batch, block, h], f));
         if let Some((d, base, c)) = attn_delta {
-            attn_out = emit_dyn_conv(&mut g, attn_out, d, base, ConvSide::Post, &c);
+            attn_out = emit_dyn_conv_rocm_opts(
+                &mut g,
+                attn_out,
+                d,
+                base,
+                ConvSide::Post,
+                &c,
+                rocm_conv,
+            );
         }
         let ffn_inp = g.add(res, attn_out);
 
@@ -672,7 +720,15 @@ pub fn build_decoder_graph_with_opts(
                     s,
                     Shape::new(&[batch, block, c.dynamic_dim(h)], f),
                 );
-                normed = emit_dyn_conv(&mut g, normed, d, base, ConvSide::Pre, &c);
+                normed = emit_dyn_conv_rocm_opts(
+                    &mut g,
+                    normed,
+                    d,
+                    base,
+                    ConvSide::Pre,
+                    &c,
+                    rocm_conv,
+                );
                 Some((d, base, c))
             }
         };
@@ -680,9 +736,7 @@ pub fn build_decoder_graph_with_opts(
         let inter = cfg.intermediate_size;
         let gate_key = format!("{p}.ffn_gate.weight");
         let up_key = format!("{p}.ffn_up.weight");
-        let (gate, up) = if weights.packed_meta(&gate_key).is_none()
-            && weights.packed_meta(&up_key).is_none()
-        {
+        let act = if !packed_meta_both_present(&*weights, &gate_key, &up_key) {
             let (g_data, g_shape) = weights
                 .take_transposed(&gate_key)
                 .map_err(|e| anyhow!("dflash: missing weight {gate_key}: {e}"))?;
@@ -703,37 +757,38 @@ pub fn build_decoder_graph_with_opts(
             let gu_w = g.param(&gu_name, Shape::new(&[h, 2 * inter], DType::F32));
             params.insert(gu_name, gu_data);
             let gu = g.mm(normed, gu_w);
-            let slice_shape = Shape::new(&[batch, block, inter], f);
-            let gate = g.add_node(
-                Op::Slice {
-                    axis: 2,
-                    start: 0,
-                    len: inter,
-                    step: 1,
-                },
-                vec![gu],
-                slice_shape.clone(),
-            );
-            let up = g.add_node(
-                Op::Slice {
-                    axis: 2,
-                    start: inter,
-                    len: inter,
-                    step: 1,
-                },
-                vec![gu],
-                slice_shape,
-            );
-            (gate, up)
+            if rocm_swiglu {
+                emit_swiglu_split(&mut g, gu, batch * block, inter)
+            } else {
+                let slice_shape = Shape::new(&[batch, block, inter], f);
+                let gate = g.add_node(
+                    Op::Slice {
+                        axis: 2,
+                        start: 0,
+                        len: inter,
+                        step: 1,
+                    },
+                    vec![gu],
+                    slice_shape.clone(),
+                );
+                let up = g.add_node(
+                    Op::Slice {
+                        axis: 2,
+                        start: inter,
+                        len: inter,
+                        step: 1,
+                    },
+                    vec![gu],
+                    slice_shape,
+                );
+                let s = g.silu(gate);
+                g.mul(s, up)
+            }
         } else {
             let (gw, gs) = load_proj(&mut g, &mut params, packed, weights, &gate_key)?;
             let (uw, us) = load_proj(&mut g, &mut params, packed, weights, &up_key)?;
-            (
-                emit_proj(&mut g, normed, gw, gs, Shape::new(&[batch, block, inter], f)),
-                emit_proj(&mut g, normed, uw, us, Shape::new(&[batch, block, inter], f)),
-            )
-        };
-        let act = {
+            let gate = emit_proj(&mut g, normed, gw, gs, Shape::new(&[batch, block, inter], f));
+            let up = emit_proj(&mut g, normed, uw, us, Shape::new(&[batch, block, inter], f));
             let s = g.silu(gate);
             g.mul(s, up)
         };
@@ -746,7 +801,15 @@ pub fn build_decoder_graph_with_opts(
         )?;
         let mut ffn_out = emit_proj(&mut g, act, dw, ds, Shape::new(&[batch, block, h], f));
         if let Some((d, base, c)) = ffn_delta {
-            ffn_out = emit_dyn_conv(&mut g, ffn_out, d, base, ConvSide::Post, &c);
+            ffn_out = emit_dyn_conv_rocm_opts(
+                &mut g,
+                ffn_out,
+                d,
+                base,
+                ConvSide::Post,
+                &c,
+                rocm_conv,
+            );
         }
         x = g.add(ffn_inp, ffn_out);
     }
@@ -852,6 +915,10 @@ pub fn build_decoder_graph_with_opts(
 
     g.set_outputs(outs);
     Ok((g, params, meta))
+}
+
+fn packed_meta_both_present(w: &dyn WeightLoader, gate_key: &str, up_key: &str) -> bool {
+    w.packed_meta(gate_key).is_some() || w.packed_meta(up_key).is_some()
 }
 
 /// Load the three selector tensors and emit the lattice.
@@ -1208,5 +1275,100 @@ pub(crate) mod tests {
         let mut packed = HashMap::new();
         let err = build_decoder_graph(&c, &mut w, 1, 4, 2, &mut packed).unwrap_err();
         assert!(format!("{err}").contains("d2t"), "got: {err}");
+    }
+
+    #[test]
+    fn rocm_fused_dflash2_decoder_matches_cpu() {
+        if std::env::var("RLX_REQUIRE_DEVICE").as_deref() != Ok("1") {
+            return;
+        }
+        let d2 = Dflash2Config {
+            conv_kernel_size: 2,
+            conv_group_size: 2,
+            selector_rank: 3,
+            selector_top_k: 2,
+        };
+        let c = cfg(Some(d2));
+        let past_seq = 2usize;
+        let block = 4usize;
+        let tokens = [3.0f32, 11.0, 11.0, 11.0];
+        let positions: Vec<usize> = (past_seq..past_seq + block).collect();
+        let (cos, sin) = rope_tables(&positions, c.head_dim, c.rope_theta);
+        let past = vec![0.05f32; past_seq * c.kv_proj_dim()];
+        let mask = vec![1.0f32; past_seq + block];
+        let anchor = [tokens[0]];
+
+        let mut w_cpu = synth(&c);
+        let mut p_cpu = HashMap::new();
+        let (g_cpu, params_cpu, meta_cpu) = build_decoder_graph_with_rocm_opts(
+            &c, &mut w_cpu, 1, block, past_seq, false, false, &mut p_cpu,
+        )
+        .unwrap();
+        let mut s_cpu = Session::new(Device::Cpu).compile(g_cpu);
+        for (k, v) in &params_cpu {
+            s_cpu.set_param(k, v);
+        }
+
+        let run_rocm = |rc: bool, rs: bool| -> Vec<Vec<f32>> {
+            let mut w_g = synth(&c);
+            let mut p_g = HashMap::new();
+            let (g_g, params_g, _meta_g) = build_decoder_graph_with_rocm_flags(
+                &c, &mut w_g, 1, block, past_seq, false, rc, rs, &mut p_g,
+            )
+            .unwrap();
+            let mut s_g = Session::new(Device::Rocm).compile(g_g);
+            for (k, v) in &params_g {
+                s_g.set_param(k, v);
+            }
+            let names: Vec<String> = (0..c.num_hidden_layers)
+                .flat_map(|i| [format!("past_k_{i}"), format!("past_v_{i}")])
+                .collect();
+            let mut inputs: Vec<(String, &[f32])> = vec![
+                ("noise_tokens".into(), &tokens),
+                ("rope_cos".into(), cos.as_slice()),
+                ("rope_sin".into(), sin.as_slice()),
+                ("attn_mask".into(), mask.as_slice()),
+                ("anchor_ids".into(), &anchor),
+            ];
+            for n in &names {
+                inputs.push((n.clone(), past.as_slice()));
+            }
+            let refs: Vec<(&str, &[f32])> = inputs.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+            s_g.run(&refs)
+        };
+
+        let mut inputs_cpu: Vec<(String, &[f32])> = vec![
+            ("noise_tokens".into(), &tokens),
+            ("rope_cos".into(), cos.as_slice()),
+            ("rope_sin".into(), sin.as_slice()),
+            ("attn_mask".into(), mask.as_slice()),
+            ("anchor_ids".into(), &anchor),
+        ];
+        let names_cpu: Vec<String> = (0..c.num_hidden_layers)
+            .flat_map(|i| [format!("past_k_{i}"), format!("past_v_{i}")])
+            .collect();
+        for n in &names_cpu {
+            inputs_cpu.push((n.clone(), past.as_slice()));
+        }
+        let refs_cpu: Vec<(&str, &[f32])> =
+            inputs_cpu.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+        let outs_cpu = s_cpu.run(&refs_cpu);
+        let diff_vec = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        let outs_u = run_rocm(false, false);
+        let outs_c = run_rocm(true, false);
+        let outs_s = run_rocm(false, true);
+        let outs_b = run_rocm(true, true);
+        let d_unfused = diff_vec(&outs_cpu[meta_cpu.hidden], &outs_u[meta_cpu.hidden]);
+        let d_conv = diff_vec(&outs_cpu[meta_cpu.hidden], &outs_c[meta_cpu.hidden]);
+        let d_swiglu = diff_vec(&outs_cpu[meta_cpu.hidden], &outs_s[meta_cpu.hidden]);
+        let d_both = diff_vec(&outs_cpu[meta_cpu.hidden], &outs_b[meta_cpu.hidden]);
+        let kv0_c = diff_vec(&outs_cpu[meta_cpu.kv_base], &outs_c[meta_cpu.kv_base]);
+        let kv1_c = diff_vec(&outs_cpu[meta_cpu.kv_base + 2], &outs_c[meta_cpu.kv_base + 2]);
+        eprintln!(
+            "diffs: unfused={d_unfused:.6} conv_only={d_conv:.6} (kv0={kv0_c:.6} kv1={kv1_c:.6}) swiglu_only={d_swiglu:.6} both={d_both:.6}"
+        );
+        assert!(d_unfused < 1e-4 && d_conv < 1e-4 && d_swiglu < 1e-4 && d_both < 1e-4);
     }
 }
