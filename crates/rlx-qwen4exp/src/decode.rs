@@ -72,13 +72,14 @@ use rlx_core::flow_util::WeightMapSource;
 use rlx_core::weight_map::WeightMap;
 use rlx_flow::{BuiltModel, CompileProfile, ModelFlow, WeightSource};
 use rlx_ir::hir::HirMut;
+use rlx_ir::op::Op;
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
 use crate::attention::{AttnCache, AttnDims, emit_attention_with_cache_and_bias_opts};
 use crate::common::ChunkInputs;
 use crate::config::{LayerKind, PleHash, Qwen4ExpConfig};
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
-use crate::gdn::{GdnDims, GdnState, emit_gdn_with_state_rocm_opts};
+use crate::gdn::{GdnDims, GdnLazyRing, GdnState, emit_gdn_with_state_lazy_opts};
 use crate::hc::{HcDims, emit_hc_combine_with, emit_hc_mix_with, emit_hc_split};
 use crate::indexer::QsaDims;
 use crate::moe::{MoeDims, emit_moe_with};
@@ -123,6 +124,12 @@ pub const PAD_MASK_INPUT: &str = "pad_mask";
 pub const CONV_SHIFT_INPUT: &str = "conv_shift";
 /// `[1]` — last valid token index (`real_len - 1`) when `last_row_logits` is enabled.
 pub const LAST_ROW_INPUT: &str = "last_row";
+/// `[5]` — lazy GDN ring control: `[replay_start, replay_count, write_start, flush_flag, conv_write]`.
+pub const GDN_RING_CTRL_INPUT: &str = "state.gdn.ring_ctrl";
+/// Number of slots in the lazy GDN conv ring (`>= max_verify_chunk + conv_hist`).
+pub const GDN_CONV_RING_SLOTS: usize = 32;
+/// Number of slots in the lazy GDN update-word ring (`>= max_unflushed + max_verify_chunk`).
+pub const GDN_SCAN_RING_SLOTS: usize = 24;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecodeStepOpts {
@@ -130,6 +137,8 @@ pub struct DecodeStepOpts {
     pub resident_kv: bool,
     pub resident_conv: bool,
     pub verify_resident: bool,
+    pub lazy_gdn_ring: bool,
+    pub argmax_logits: bool,
     pub last_row_logits: bool,
     pub tap_layers: Vec<usize>,
 }
@@ -157,6 +166,10 @@ pub struct DecodeLayout {
     /// True when chunked speculative verification exports padded conv histories,
     /// per-token GDN scan checkpoints, and KV rows on side outputs for O(1) GPU commit.
     pub verify_resident: bool,
+    /// True when linear layers use the lazy GDN update-word ring + conv ring.
+    pub lazy_gdn_ring: bool,
+    /// True when `OutputKind::Logits` outputs GPU-computed argmax token IDs (`[1, rows]`).
+    pub argmax_logits: bool,
     /// 1-based extra output `(k_idx, v_idx)` pairs per attention layer when `resident_kv`.
     pub kv_out_indices: Vec<(usize, usize)>,
     /// 1-based extra output index per GDN layer when `resident_conv`.
@@ -185,7 +198,7 @@ impl DecodeLayout {
         chunk: usize,
         scan_mode: ScanState,
     ) -> Self {
-        Self::build_with(
+        Self::build_with_opts(
             cfg,
             per_token_head,
             chunk,
@@ -194,10 +207,13 @@ impl DecodeLayout {
             false,
             false,
             false,
+            false,
+            false,
             &[],
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn build_with(
         cfg: &Qwen4ExpConfig,
@@ -207,6 +223,35 @@ impl DecodeLayout {
         resident_kv: bool,
         resident_conv: bool,
         verify_resident: bool,
+        last_row_logits: bool,
+        tap_layers: &[usize],
+    ) -> Self {
+        Self::build_with_opts(
+            cfg,
+            per_token_head,
+            chunk,
+            scan_mode,
+            resident_kv,
+            resident_conv,
+            verify_resident,
+            false,
+            false,
+            last_row_logits,
+            tap_layers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_opts(
+        cfg: &Qwen4ExpConfig,
+        per_token_head: usize,
+        chunk: usize,
+        scan_mode: ScanState,
+        resident_kv: bool,
+        resident_conv: bool,
+        verify_resident: bool,
+        lazy_gdn_ring: bool,
+        argmax_logits: bool,
         last_row_logits: bool,
         tap_layers: &[usize],
     ) -> Self {
@@ -249,11 +294,11 @@ impl DecodeLayout {
                     } else {
                         scan_w
                     };
-                    if conv_resident {
+                    if conv_resident && !lazy_gdn_ring {
                         gdn_conv_out_indices.push(next_side_out);
                         next_side_out += 1;
                     }
-                    if verify_resident {
+                    if verify_resident && !lazy_gdn_ring {
                         gdn_scan_ckpt_out_indices.push(next_side_out);
                         next_side_out += 1;
                     }
@@ -292,6 +337,8 @@ impl DecodeLayout {
             resident_kv: kv_resident,
             resident_conv: conv_resident,
             verify_resident,
+            lazy_gdn_ring,
+            argmax_logits,
             kv_out_indices,
             gdn_conv_out_indices,
             gdn_scan_ckpt_out_indices,
@@ -392,6 +439,8 @@ pub fn build_qwen4exp_step_flow_with(
             resident_kv: false,
             resident_conv: false,
             verify_resident: false,
+            lazy_gdn_ring: false,
+            argmax_logits: false,
             last_row_logits: false,
             tap_layers: Vec::new(),
         },
@@ -455,6 +504,8 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
 ) -> Result<(BuiltModel, DecodeLayout)> {
     let host_embed = opts.host_embed;
     let verify_resident = opts.verify_resident;
+    let lazy_gdn_ring = opts.lazy_gdn_ring;
+    let argmax_logits = opts.argmax_logits && matches!(output, OutputKind::Logits);
     let resident_kv = (opts.resident_kv && chunk == 1) || verify_resident;
     let resident_conv = (opts.resident_conv && chunk == 1) || verify_resident;
     let last_row_logits = opts.last_row_logits && chunk > 1 && matches!(output, OutputKind::Logits);
@@ -462,6 +513,9 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
     cfg.validate()?;
     if verify_resident && scan_mode != ScanState::Portable {
         bail!("qwen4exp: verify_resident requires ScanState::Portable input handles");
+    }
+    if lazy_gdn_ring && (!verify_resident || !rocm_fused_ops) {
+        bail!("qwen4exp: lazy_gdn_ring requires verify_resident and rocm_fused_ops");
     }
     for &tl in &tap_layers {
         if tl >= cfg.num_hidden_layers {
@@ -496,11 +550,17 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
     let hidden = cfg.hidden_size;
     let rope_width = crate::rope::table_width(cfg);
     let per_token_head = match output {
-        OutputKind::Logits => cfg.vocab_size,
+        OutputKind::Logits => {
+            if argmax_logits {
+                1
+            } else {
+                cfg.vocab_size
+            }
+        }
         OutputKind::Hidden => hidden,
         OutputKind::HcResidual => cfg.hc_dim(),
     };
-    let layout = DecodeLayout::build_with(
+    let layout = DecodeLayout::build_with_opts(
         cfg,
         per_token_head,
         chunk,
@@ -508,6 +568,8 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
         resident_kv,
         resident_conv,
         verify_resident,
+        lazy_gdn_ring,
+        argmax_logits,
         last_row_logits,
         &tap_layers,
     );
@@ -540,12 +602,16 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
     if last_row_logits {
         flow = flow.input(LAST_ROW_INPUT, Shape::new(&[1], f));
     }
+    if lazy_gdn_ring {
+        flow = flow.input(GDN_RING_CTRL_INPUT, Shape::new(&[5], f));
+    }
     for idx in 0..cfg.ple_layers.len() {
         flow = flow.input(
             ple_embed_input(idx),
             Shape::new(&[chunk, cfg.ple_embed_dim()], f),
         );
     }
+    let gdn_ring_stride = 2 * cfg.n_v_heads() * cfg.ssm_state_size + cfg.n_v_heads();
     for i in 0..cfg.num_hidden_layers {
         if cfg.ple_layer_index(i).is_some() {
             flow = flow.input(
@@ -555,10 +621,21 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
         }
         match cfg.layer_kind(i) {
             LayerKind::Linear => {
-                flow = flow.input(
-                    gdn_state_input(i, "conv"),
-                    Shape::new(&[1, cfg.ssm_conv_kernel - 1, cfg.gdn_conv_dim()], f),
-                );
+                if lazy_gdn_ring {
+                    flow = flow.input(
+                        gdn_state_input(i, "conv"),
+                        Shape::new(&[1, GDN_CONV_RING_SLOTS, cfg.gdn_conv_dim()], f),
+                    );
+                    flow = flow.input(
+                        gdn_state_input(i, "ring"),
+                        Shape::new(&[GDN_SCAN_RING_SLOTS, gdn_ring_stride], f),
+                    );
+                } else {
+                    flow = flow.input(
+                        gdn_state_input(i, "conv"),
+                        Shape::new(&[1, cfg.ssm_conv_kernel - 1, cfg.gdn_conv_dim()], f),
+                    );
+                }
                 if scan_mode == ScanState::Portable {
                     flow = flow.input(
                         gdn_state_input(i, "scan"),
@@ -611,6 +688,11 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
         let chunk_in = ChunkInputs {
             pad_mask: Some(emit.flow_input(PAD_MASK_INPUT)?.hir_id()),
             conv_shift: Some(emit.flow_input(CONV_SHIFT_INPUT)?.hir_id()),
+        };
+        let gdn_ring_ctrl = if lazy_gdn_ring {
+            Some(emit.flow_input(GDN_RING_CTRL_INPUT)?.hir_id())
+        } else {
+            None
         };
 
         let shared_cached_bias = if chunk > 1
@@ -691,19 +773,32 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
                             ),
                         },
                     };
-                    let (out, next) = emit_gdn_with_state_rocm_opts(
+                    let lazy_ring = if let Some(ctrl) = gdn_ring_ctrl {
+                        Some(GdnLazyRing {
+                            ring: emit.flow_input(&gdn_state_input(i, "ring"))?.hir_id(),
+                            ctrl,
+                            conv_slots: GDN_CONV_RING_SLOTS,
+                            gdn_slots: GDN_SCAN_RING_SLOTS,
+                        })
+                    } else {
+                        None
+                    };
+                    let (out, next) = emit_gdn_with_state_lazy_opts(
                         emit,
                         &prefix,
                         gates.mixed,
                         gdn,
                         Some(state),
                         chunk_in,
-                        verify_resident,
+                        verify_resident && !lazy_gdn_ring,
                         rocm_fused_ops,
+                        lazy_ring,
                     )?;
                     let next = next.expect("a GDN state in gives a state out");
                     let mut gb = HirMut::new(emit.hir());
-                    if verify_resident {
+                    if lazy_gdn_ring {
+                        // In lazy-ring mode, conv and GDN state live in persistent ring handles.
+                    } else if verify_resident {
                         let padded_conv = next
                             .padded_conv
                             .expect("verify_resident exports padded_conv");
@@ -800,7 +895,22 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
                 };
                 let y = crate::common::linear(emit, "output.weight", proj_in)?;
                 let mut gb = HirMut::new(emit.hir());
-                gb.reshape_(y, vec![1, head_width as i64])
+                let out_head = if argmax_logits {
+                    let rows = if last_row_logits { 1 } else { chunk };
+                    gb.add_node(
+                        Op::Sample {
+                            top_k: 0,
+                            top_p: 1.0,
+                            temperature: 1.0,
+                            seed: 0,
+                        },
+                        vec![y],
+                        Shape::new(&[rows], f),
+                    )
+                } else {
+                    y
+                };
+                gb.reshape_(out_head, vec![1, head_width as i64])
             }
         };
 
@@ -1324,6 +1434,8 @@ impl DecodeSession {
 pub struct DecodeNames {
     /// `[conv, scan]` per linear layer.
     pub gdn: Vec<[String; 2]>,
+    /// Lazy update-word ring name per linear layer.
+    pub gdn_ring: Vec<String>,
     /// `[k, v]` per attention layer.
     pub attn: Vec<[String; 2]>,
     /// One per PLE layer.
@@ -1333,6 +1445,7 @@ pub struct DecodeNames {
 impl DecodeNames {
     pub fn new(cfg: &Qwen4ExpConfig) -> Self {
         let mut gdn = Vec::new();
+        let mut gdn_ring = Vec::new();
         let mut attn = Vec::new();
         let mut ple = Vec::new();
         for i in 0..cfg.num_hidden_layers {
@@ -1341,14 +1454,20 @@ impl DecodeNames {
             }
             match cfg.layer_kind(i) {
                 LayerKind::Linear => {
-                    gdn.push([gdn_state_input(i, "conv"), gdn_state_input(i, "scan")])
+                    gdn.push([gdn_state_input(i, "conv"), gdn_state_input(i, "scan")]);
+                    gdn_ring.push(gdn_state_input(i, "ring"));
                 }
                 LayerKind::Indexed => {
                     attn.push([attn_cache_input(i, "k"), attn_cache_input(i, "v")])
                 }
             }
         }
-        Self { gdn, attn, ple }
+        Self {
+            gdn,
+            gdn_ring,
+            attn,
+            ple,
+        }
     }
 }
 

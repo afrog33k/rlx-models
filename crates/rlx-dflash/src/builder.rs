@@ -253,6 +253,31 @@ fn zero_beta(g: &mut Graph, params: &mut Params, name: &str, n: usize) -> NodeId
     id
 }
 
+pub(crate) fn packed_byte_len(scheme: rlx_ir::quant::QuantScheme, elems: usize) -> Option<usize> {
+    let bs = scheme.gguf_block_size() as usize;
+    let bb = scheme.gguf_block_bytes() as usize;
+    (scheme.is_gguf() && bs > 0 && bb > 0 && elems.is_multiple_of(bs))
+        .then(|| (elems / bs) * bb)
+}
+
+/// Effective vocabulary width for the drafter's LM head. Truncates packed
+/// `output.weight` rows to `[0..limit]` (when `!d2t` is already verified) to
+/// cut draft LM-head bandwidth ~3.8x without changing target verification.
+/// Set `RLX_DFLASH_VOCAB_LIMIT=0` to keep the full vocabulary.
+fn dflash_vocab_limit(vocab_size: usize) -> usize {
+    match std::env::var("RLX_DFLASH_VOCAB_LIMIT") {
+        Ok(v) if v.trim() == "0" => vocab_size,
+        Ok(v) => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n >= 256)
+            .map(|n| ((n / 256) * 256).min(vocab_size))
+            .unwrap_or_else(|| 65_536usize.min(vocab_size)),
+        Err(_) => 65_536usize.min(vocab_size),
+    }
+}
+
 /// A DFlash checkpoint with a reduced draft vocabulary needs `d2t` to map its
 /// rows back to target token ids. Not supported yet, and drafting target ids
 /// straight out of a reduced-vocab head would emit wrong tokens rather than
@@ -818,21 +843,54 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
     let hidden = g.rms_norm(x, on, zero_h, eps);
 
     // LM head: shared with the target when the drafter omits its own.
-    let (lm_w, lm_s) = load_shared_proj(
-        &mut g,
-        &mut params,
-        packed,
-        weights,
-        "output.weight",
-        Shape::new(&[h, v_sz], f),
-        &mut shared_params,
-    );
+    // When packed and no `d2t` remapping is active, truncate rows to `v_lm`
+    // (`RLX_DFLASH_VOCAB_LIMIT`, default 65536) to cut draft LM-head bandwidth.
+    let v_lm = dflash_vocab_limit(v_sz);
+    let (lm_w, lm_s, v_logits) = if v_lm < v_sz
+        && let Some((scheme, shape)) = weights.packed_meta("output.weight")
+        && shape.len() == 2
+        && shape[0] == v_sz
+        && shape[1] == h
+        && let Some(cut_bytes) = packed_byte_len(scheme, v_lm * h)
+    {
+        let full_bytes = weights
+            .tensor_bytes_borrowed("output.weight")
+            .map(|b| b.len())
+            .unwrap_or(0);
+        if full_bytes >= cut_bytes {
+            let id = g.param("output.weight", Shape::new(&[cut_bytes], DType::U8));
+            packed.insert("output.weight".to_string(), (scheme, vec![v_lm, h]));
+            (id, Some(scheme), v_lm)
+        } else {
+            let (w, s) = load_shared_proj(
+                &mut g,
+                &mut params,
+                packed,
+                weights,
+                "output.weight",
+                Shape::new(&[h, v_sz], f),
+                &mut shared_params,
+            );
+            (w, s, v_sz)
+        }
+    } else {
+        let (w, s) = load_shared_proj(
+            &mut g,
+            &mut params,
+            packed,
+            weights,
+            "output.weight",
+            Shape::new(&[h, v_sz], f),
+            &mut shared_params,
+        );
+        (w, s, v_sz)
+    };
     let mut logits = emit_proj(
         &mut g,
         hidden,
         lm_w,
         lm_s,
-        Shape::new(&[batch, block, v_sz], f),
+        Shape::new(&[batch, block, v_logits], f),
     );
     if let Some(scale) = cfg.logit_scale {
         let s = g.constant(scale as f64, f);
@@ -1275,6 +1333,73 @@ pub(crate) mod tests {
         let mut packed = HashMap::new();
         let err = build_decoder_graph(&c, &mut w, 1, 4, 2, &mut packed).unwrap_err();
         assert!(format!("{err}").contains("d2t"), "got: {err}");
+    }
+
+    #[test]
+    fn packed_lm_head_is_truncated_to_vocab_limit() {
+        let mut c = cfg(Some(Dflash2Config {
+            conv_kernel_size: 2,
+            conv_group_size: 2,
+            selector_rank: 3,
+            selector_top_k: 2,
+        }));
+        // Use synthetic weights for H=8, but declare packed output.weight with
+        // H=32 (matching a Q8_0 block multiple) or keep H=8? Q8_0 block=32!
+        // Override packed_meta with V_FULL=66048, H=8 -> 66048*8 elements.
+        let v_full = 66_048usize;
+        let scheme = rlx_ir::quant::QuantScheme::from_gpu_dequant_scheme_id(20).unwrap();
+        let full_bytes = packed_byte_len(scheme, v_full * H).unwrap();
+        let mut inner = synth(&c);
+        // Remove dense output.weight so packed_meta is used.
+        inner.0.remove("output.weight");
+        c.vocab_size = v_full;
+
+        struct PackedLm {
+            inner: SynthLoader,
+            scheme: rlx_ir::quant::QuantScheme,
+            v_full: usize,
+            bytes: Vec<u8>,
+        }
+        impl WeightLoader for PackedLm {
+            fn len(&self) -> usize {
+                self.inner.len() + 1
+            }
+            fn take(&mut self, k: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+                self.inner.take(k)
+            }
+            fn take_transposed(&mut self, k: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+                self.inner.take_transposed(k)
+            }
+            fn remaining_keys(&self) -> Vec<String> {
+                let mut keys = self.inner.remaining_keys();
+                keys.push("output.weight".to_string());
+                keys
+            }
+            fn packed_meta(&self, k: &str) -> Option<(rlx_ir::quant::QuantScheme, Vec<usize>)> {
+                (k == "output.weight").then(|| (self.scheme, vec![self.v_full, H]))
+            }
+            fn tensor_bytes_borrowed(&self, k: &str) -> Option<&[u8]> {
+                (k == "output.weight").then_some(self.bytes.as_slice())
+            }
+        }
+
+        let mut w = PackedLm {
+            inner,
+            scheme,
+            v_full,
+            bytes: vec![0u8; full_bytes],
+        };
+        let mut packed = HashMap::new();
+        let (g, _, meta) = build_decoder_graph_with_rocm_opts(
+            &c, &mut w, 1, 4, 2, true, false, &mut packed,
+        )
+        .unwrap();
+        assert!(meta.shared_params.is_empty());
+        let (got_scheme, got_shape) = packed.get("output.weight").unwrap();
+        assert_eq!(*got_scheme, scheme);
+        assert_eq!(got_shape, &vec![65_536usize, H]);
+        let lm_node = g.nodes().iter().find(|n| matches!(n.op, rlx_ir::op::Op::DequantMatMul { .. })).unwrap();
+        assert_eq!(lm_node.shape, Shape::new(&[1, 4, 65_536], DType::F32));
     }
 
     #[test]

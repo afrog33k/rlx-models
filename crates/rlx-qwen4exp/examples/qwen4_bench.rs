@@ -105,6 +105,8 @@ fn run_prefill_only_chunk(
             resident_kv: false,
             resident_conv: false,
             verify_resident: false,
+            lazy_gdn_ring: false,
+            argmax_logits: false,
             last_row_logits: true,
             tap_layers: Vec::new(),
         },

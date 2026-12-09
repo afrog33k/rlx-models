@@ -63,9 +63,9 @@ use rlx_ir::op::{Activation, Op};
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
 use crate::common::{
-    ChunkInputs, OP_GDN_GATED_RMS_NORM, OP_GDN_PREP, OP_GDN_PREP_MASKED, act,
-    carried_conv1d_with_padded_opts, ensure_qwen4_fused_ops_registered, linear, rms_gamma, scalar,
-    sigmoid, unit_rms_norm,
+    ChunkInputs, OP_GDN_GATED_RMS_NORM, OP_GDN_LAZY, OP_GDN_PREP, OP_GDN_PREP_MASKED, act,
+    carried_conv1d_ring, carried_conv1d_with_padded_opts, ensure_qwen4_fused_ops_registered,
+    linear, rms_gamma, scalar, sigmoid, unit_rms_norm,
 };
 use crate::config::Qwen4ExpConfig;
 
@@ -266,6 +266,14 @@ pub fn emit_gdn_with_state_opts(
 
 /// [`emit_gdn_with_state_opts`] with optional Wave 2B ROCm fused ops
 /// (`carried_conv1d + silu`, `qwen4_gdn_prep`, and `qwen4_gdn_gated_rms_norm`).
+#[derive(Debug, Clone, Copy)]
+pub struct GdnLazyRing {
+    pub ring: HirNodeId,
+    pub ctrl: HirNodeId,
+    pub conv_slots: usize,
+    pub gdn_slots: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn emit_gdn_with_state_rocm_opts(
     emit: &mut Emit<'_>,
@@ -276,6 +284,31 @@ pub fn emit_gdn_with_state_rocm_opts(
     chunk: ChunkInputs,
     save_checkpoints: bool,
     rocm_fused_ops: bool,
+) -> Result<(HirNodeId, Option<GdnStateOut>)> {
+    emit_gdn_with_state_lazy_opts(
+        emit,
+        prefix,
+        x,
+        d,
+        state,
+        chunk,
+        save_checkpoints,
+        rocm_fused_ops,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_gdn_with_state_lazy_opts(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    x: HirNodeId,
+    d: GdnDims,
+    state: Option<GdnState>,
+    chunk: ChunkInputs,
+    save_checkpoints: bool,
+    rocm_fused_ops: bool,
+    lazy_ring: Option<GdnLazyRing>,
 ) -> Result<(HirNodeId, Option<GdnStateOut>)> {
     let f = DType::F32;
     let (s, si) = (d.seq, d.seq as i64);
@@ -309,21 +342,38 @@ pub fn emit_gdn_with_state_rocm_opts(
             let mut gb = HirMut::new(emit.hir());
             gb.reshape_(qkv, vec![1, si, conv_dim as i64])
         };
-        let (conv_silu, next_conv, padded_conv) = carried_conv1d_with_padded_opts(
-            emit,
-            &format!("{prefix}.ssm_conv1d.weight"),
-            qkv3,
-            st.conv,
-            s,
-            conv_dim,
-            d.conv_kernel,
-            1,
-            chunk.conv_shift,
-            true,
-            !save_checkpoints,
-            save_checkpoints,
-            true,
-        )?;
+        let (conv_silu, next_conv, padded_conv) = if let Some(lr) = lazy_ring {
+            let conv_silu = carried_conv1d_ring(
+                emit,
+                &format!("{prefix}.ssm_conv1d.weight"),
+                qkv3,
+                st.conv,
+                lr.ctrl,
+                s,
+                conv_dim,
+                d.conv_kernel,
+                1,
+                true,
+                lr.conv_slots,
+            )?;
+            (conv_silu, Some(st.conv), None)
+        } else {
+            carried_conv1d_with_padded_opts(
+                emit,
+                &format!("{prefix}.ssm_conv1d.weight"),
+                qkv3,
+                st.conv,
+                s,
+                conv_dim,
+                d.conv_kernel,
+                1,
+                chunk.conv_shift,
+                true,
+                !save_checkpoints,
+                save_checkpoints,
+                true,
+            )?
+        };
         let mut gb = HirMut::new(emit.hir());
         let v_part = gb.narrow_(conv_silu, 2, 2 * key_dim, value_dim);
         let v4 = gb.reshape_(v_part, vec![1, si, nv as i64, n as i64]);
@@ -465,8 +515,25 @@ pub fn emit_gdn_with_state_rocm_opts(
     let (scan, next_scan, scan_ckpt_packed) = {
         let mut gb = HirMut::new(emit.hir());
         let out_shape = Shape::new(&[1, s, nv, n], f);
-        match state {
-            Some(st) if save_checkpoints => {
+        match (state, lazy_ring) {
+            (Some(st), Some(lr)) => {
+                ensure_qwen4_fused_ops_registered();
+                let mut attrs = Vec::with_capacity(12);
+                attrs.extend_from_slice(&(n as u32).to_le_bytes());
+                attrs.extend_from_slice(&0u32.to_le_bytes());
+                attrs.extend_from_slice(&(lr.gdn_slots as u32).to_le_bytes());
+                let y = gb.add_node(
+                    Op::Custom {
+                        name: OP_GDN_LAZY.to_string(),
+                        num_inputs: 8,
+                        attrs,
+                    },
+                    vec![q_rep, k_rep, v4, gate_g, beta, st.scan, lr.ring, lr.ctrl],
+                    out_shape,
+                );
+                (y, Some(st.scan), None)
+            }
+            (Some(st), None) if save_checkpoints => {
                 let out_elems = s * nv * n;
                 let ckpt_elems = out_elems * n;
                 let packed = gb.gated_delta_net_carry(
@@ -483,7 +550,7 @@ pub fn emit_gdn_with_state_rocm_opts(
                 let y = gb.reshape_(out_flat, vec![1, si, nv as i64, n as i64]);
                 (y, Some(st.scan), Some(packed))
             }
-            Some(st) => {
+            (Some(st), None) => {
                 // No pre-scale on q: the op applies `state^-0.5` itself.
                 let y =
                     gb.gated_delta_net_carry(q_rep, k_rep, v4, gate_g, beta, st.scan, n, out_shape);
@@ -501,7 +568,7 @@ pub fn emit_gdn_with_state_rocm_opts(
                 let keep = gb.add(one, dep);
                 (y, Some(gb.mul(st.scan, keep)), None)
             }
-            None => (
+            (None, _) => (
                 gb.gated_delta_net(q_rep, k_rep, v4, gate_g, beta, n, out_shape),
                 None,
                 None,

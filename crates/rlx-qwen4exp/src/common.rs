@@ -31,6 +31,8 @@ pub const OP_SWIGLU2: &str = "rlx.qwen4_swiglu2";
 pub const OP_MOE_COMBINE: &str = "rlx.qwen4_moe_combine";
 pub const OP_CARRIED_CONV1D: &str = "rlx.qwen4_carried_conv1d";
 pub const OP_CARRIED_CONV1D_SHIFT: &str = "rlx.qwen4_carried_conv1d_shift";
+pub const OP_CARRIED_CONV1D_RING: &str = "rlx.qwen4_carried_conv1d_ring";
+pub const OP_GDN_LAZY: &str = "rlx.qwen4_gdn_lazy";
 pub const OP_GDN_PREP: &str = "rlx.qwen4_gdn_prep";
 pub const OP_GDN_PREP_MASKED: &str = "rlx.qwen4_gdn_prep_masked";
 pub const OP_GDN_GATED_RMS_NORM: &str = "rlx.qwen4_gdn_gated_rms_norm";
@@ -75,6 +77,8 @@ enum Qwen4CustomOpKind {
     MoeCombine,
     CarriedConv1d,
     CarriedConv1dShift,
+    CarriedConv1dRing,
+    GdnLazy,
     GdnPrep,
     GdnPrepMasked,
     GdnGatedRmsNorm,
@@ -130,6 +134,12 @@ impl OpExtension for Qwen4CustomOpIr {
                 let pad_rows = if (flags & 8) != 0 { hist + seq } else { 0 };
                 Shape::new(&[1, seq + next_rows + pad_rows, channels], DType::F32)
             }
+            Qwen4CustomOpKind::CarriedConv1dRing => {
+                let seq = read_u32_le(attrs, 0).unwrap_or(1) as usize;
+                let channels = read_u32_le(attrs, 4).unwrap_or(1) as usize;
+                Shape::new(&[1, seq, channels], DType::F32)
+            }
+            Qwen4CustomOpKind::GdnLazy => inputs[0].clone(),
             Qwen4CustomOpKind::GdnPrep | Qwen4CustomOpKind::GdnPrepMasked => {
                 let s = read_u32_le(attrs, 0).unwrap_or(1) as usize;
                 let nv = read_u32_le(attrs, 8).unwrap_or(1) as usize;
@@ -268,6 +278,16 @@ impl OpExtension for Qwen4CustomOpIr {
                     errs.push(format!("expected 20 attr bytes, got {}", attrs.len()));
                 }
             }
+            Qwen4CustomOpKind::CarriedConv1dRing => {
+                if attrs.len() != 24 {
+                    errs.push(format!("expected 24 attr bytes, got {}", attrs.len()));
+                }
+            }
+            Qwen4CustomOpKind::GdnLazy => {
+                if attrs.len() != 12 {
+                    errs.push(format!("expected 12 attr bytes, got {}", attrs.len()));
+                }
+            }
             Qwen4CustomOpKind::GdnPrep | Qwen4CustomOpKind::GdnPrepMasked => {
                 if attrs.len() != 28 {
                     errs.push(format!("expected 28 attr bytes, got {}", attrs.len()));
@@ -305,6 +325,8 @@ pub fn ensure_qwen4_fused_ops_registered() {
             (OP_MOE_COMBINE, 4, Qwen4CustomOpKind::MoeCombine),
             (OP_CARRIED_CONV1D, 3, Qwen4CustomOpKind::CarriedConv1d),
             (OP_CARRIED_CONV1D_SHIFT, 4, Qwen4CustomOpKind::CarriedConv1dShift),
+            (OP_CARRIED_CONV1D_RING, 4, Qwen4CustomOpKind::CarriedConv1dRing),
+            (OP_GDN_LAZY, 8, Qwen4CustomOpKind::GdnLazy),
             (OP_GDN_PREP, 5, Qwen4CustomOpKind::GdnPrep),
             (OP_GDN_PREP_MASKED, 6, Qwen4CustomOpKind::GdnPrepMasked),
             (OP_GDN_GATED_RMS_NORM, 3, Qwen4CustomOpKind::GdnGatedRmsNorm),
@@ -679,6 +701,42 @@ pub fn carried_conv1d_with_padded(
 /// Fused/optional variant of [`carried_conv1d_with_padded`] allowing native
 /// ROCm single-kernel execution, folded SiLU activation, and selective export
 /// of `next` / `padded` slices.
+#[allow(clippy::too_many_arguments)]
+pub fn carried_conv1d_ring(
+    emit: &mut Emit<'_>,
+    key: &str,
+    x: HirNodeId,
+    conv_ring: HirNodeId,
+    ctrl: HirNodeId,
+    seq: usize,
+    channels: usize,
+    k: usize,
+    dilation: usize,
+    apply_silu: bool,
+    ring_slots: usize,
+) -> Result<HirNodeId> {
+    ensure_qwen4_fused_ops_registered();
+    let w = emit.load_param(key, false)?;
+    let flags = u32::from(apply_silu);
+    let mut attrs = Vec::with_capacity(24);
+    attrs.extend_from_slice(&(seq as u32).to_le_bytes());
+    attrs.extend_from_slice(&(channels as u32).to_le_bytes());
+    attrs.extend_from_slice(&(k as u32).to_le_bytes());
+    attrs.extend_from_slice(&(dilation as u32).to_le_bytes());
+    attrs.extend_from_slice(&flags.to_le_bytes());
+    attrs.extend_from_slice(&(ring_slots as u32).to_le_bytes());
+    let mut gb = HirMut::new(emit.hir());
+    Ok(gb.add_node(
+        Op::Custom {
+            name: OP_CARRIED_CONV1D_RING.to_string(),
+            num_inputs: 4,
+            attrs,
+        },
+        vec![x, conv_ring, w, ctrl],
+        Shape::new(&[1, seq, channels], DType::F32),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn carried_conv1d_with_padded_opts(
     emit: &mut Emit<'_>,

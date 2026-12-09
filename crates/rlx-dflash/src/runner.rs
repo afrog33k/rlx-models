@@ -380,15 +380,23 @@ fn bind(
     // RLX_DFLASH_MMAP_UPLOAD=1.
     let stream = !rlx_ir::env::flag("RLX_DFLASH_MMAP_UPLOAD");
     let mut scratch: Vec<u8> = Vec::new();
-    for name in packed.keys() {
+    for (name, (scheme, shape)) in packed {
+        let want_elems: usize = shape.iter().product();
+        let want_bytes = crate::builder::packed_byte_len(*scheme, want_elems);
         if stream && weights.read_tensor_bytes_into(name, &mut scratch)? {
-            compiled.set_param_typed(name, &scratch, DType::U8);
+            let slice = want_bytes
+                .and_then(|n| scratch.get(..n))
+                .unwrap_or(&scratch);
+            compiled.set_param_typed(name, slice, DType::U8);
             continue;
         }
         let bytes = weights
             .tensor_bytes_borrowed(name)
             .with_context(|| format!("dflash: packed bytes for {name}"))?;
-        compiled.set_param_typed(name, bytes, DType::U8);
+        let slice = want_bytes
+            .and_then(|n| bytes.get(..n))
+            .unwrap_or(bytes);
+        compiled.set_param_typed(name, slice, DType::U8);
     }
     Ok(())
 }
@@ -827,7 +835,7 @@ impl DflashDrafter {
                 let out = decoder.run_read_outputs(&inputs, Some(&[li]));
                 // DFlash v1: no lattice, so each slot is its own argmax and
                 // there is no proposal distribution to verify against.
-                let v = self.cfg.vocab_size;
+                let v = out[0].len() / block;
                 let mut tokens = Vec::with_capacity(block - 1);
                 for pos in 1..block {
                     let row = &out[0][pos * v..(pos + 1) * v];

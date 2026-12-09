@@ -36,7 +36,8 @@ use rlx_runtime::{CompiledGraph, search::argmax_u32};
 
 use crate::config::{PleHash, Qwen4ExpConfig};
 use crate::decode::{
-    DecodeLayout, DecodeNames, DecodeSession, DecodeStepOpts, LAST_ROW_INPUT, ScanState,
+    DecodeLayout, DecodeNames, DecodeSession, DecodeStepOpts, GDN_CONV_RING_SLOTS,
+    GDN_RING_CTRL_INPUT, GDN_SCAN_RING_SLOTS, LAST_ROW_INPUT, ScanState,
     build_qwen4exp_step_flow_with_rocm_fused,
 };
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
@@ -81,6 +82,10 @@ struct Qwen4DflashTarget {
     embed_host: Option<Arc<Vec<f32>>>,
     consumed: usize,
     handles_bound: bool,
+    gdn_conv_write: usize,
+    gdn_state_base: usize,
+    gdn_unflushed: usize,
+    gdn_ring_ctrl: [f32; 5],
     last_step: Option<(usize, Vec<u32>)>,
     prefill_ms: f64,
     verify_ms: f64,
@@ -119,7 +124,29 @@ impl Qwen4DflashTarget {
             }
         }
         for gi in 0..self.names.gdn.len() {
-            if !self
+            if self.verify_layout.lazy_gdn_ring {
+                let gdn_conv_dim = self.cfg.gdn_conv_dim();
+                let mut conv_ring = vec![0.0f32; GDN_CONV_RING_SLOTS * gdn_conv_dim];
+                let hist = self.session.gdn_conv(gi);
+                conv_ring[..hist.len()].copy_from_slice(hist);
+                let gdn_ring_stride =
+                    2 * self.cfg.n_v_heads() * self.cfg.ssm_state_size + self.cfg.n_v_heads();
+                let gdn_ring = vec![0.0f32; GDN_SCAN_RING_SLOTS * gdn_ring_stride];
+                if !self
+                    .verify
+                    .bind_gpu_handle(&self.names.gdn[gi][0], &conv_ring)
+                    || !self
+                        .verify
+                        .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi))
+                    || !self
+                        .verify
+                        .bind_gpu_handle(&self.names.gdn_ring[gi], &gdn_ring)
+                {
+                    bail!(
+                        "qwen4exp(dflash): resident lazy-ring GDN handle binding failed on linear layer {gi}"
+                    );
+                }
+            } else if !self
                 .verify
                 .bind_gpu_handle(&self.names.gdn[gi][0], self.session.gdn_conv(gi))
                 || !self
@@ -153,30 +180,35 @@ impl Qwen4DflashTarget {
         let ple_conv_dim = self.cfg.hc_dim();
         let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
 
-        for gi in 0..self.names.gdn.len() {
-            let conv_len = self.session.gdn_conv(gi).len();
-            let conv_out = self.verify_layout.gdn_conv_out_indices[gi];
-            if !self.verify.copy_output_to_handle(
-                &self.names.gdn[gi][0],
-                conv_out,
-                commit * gdn_conv_dim,
-                0,
-                conv_len,
-            ) {
-                bail!("qwen4exp(dflash): GDN conv D2D rollback failed on layer {gi}");
-            }
+        if self.verify_layout.lazy_gdn_ring {
+            self.gdn_unflushed += commit;
+            self.gdn_conv_write = (self.gdn_conv_write + commit) % GDN_CONV_RING_SLOTS;
+        } else {
+            for gi in 0..self.names.gdn.len() {
+                let conv_len = self.session.gdn_conv(gi).len();
+                let conv_out = self.verify_layout.gdn_conv_out_indices[gi];
+                if !self.verify.copy_output_to_handle(
+                    &self.names.gdn[gi][0],
+                    conv_out,
+                    commit * gdn_conv_dim,
+                    0,
+                    conv_len,
+                ) {
+                    bail!("qwen4exp(dflash): GDN conv D2D rollback failed on layer {gi}");
+                }
 
-            let scan_len = self.session.gdn_scan(gi).len();
-            let ckpt_out = self.verify_layout.gdn_scan_ckpt_out_indices[gi];
-            let ckpt_src = self.verify_layout.gdn_scan_out_elems + (commit - 1) * scan_len;
-            if !self.verify.copy_output_to_handle(
-                &self.names.gdn[gi][1],
-                ckpt_out,
-                ckpt_src,
-                0,
-                scan_len,
-            ) {
-                bail!("qwen4exp(dflash): GDN scan D2D rollback failed on layer {gi}");
+                let scan_len = self.session.gdn_scan(gi).len();
+                let ckpt_out = self.verify_layout.gdn_scan_ckpt_out_indices[gi];
+                let ckpt_src = self.verify_layout.gdn_scan_out_elems + (commit - 1) * scan_len;
+                if !self.verify.copy_output_to_handle(
+                    &self.names.gdn[gi][1],
+                    ckpt_out,
+                    ckpt_src,
+                    0,
+                    scan_len,
+                ) {
+                    bail!("qwen4exp(dflash): GDN scan D2D rollback failed on layer {gi}");
+                }
             }
         }
 
@@ -268,6 +300,27 @@ impl Qwen4DflashTarget {
             self.session
                 .inputs_for_resident(&self.cfg, &self.names, false, false),
         );
+        let lazy_flush = if self.verify_layout.lazy_gdn_ring {
+            let replay_start = self.gdn_state_base;
+            let replay_count = self.gdn_unflushed;
+            let write_start = (self.gdn_state_base + self.gdn_unflushed) % GDN_SCAN_RING_SLOTS;
+            let flush = usize::from(self.gdn_unflushed >= GDN_SCAN_RING_SLOTS - self.block_size);
+            self.gdn_ring_ctrl = [
+                replay_start as f32,
+                replay_count as f32,
+                write_start as f32,
+                flush as f32,
+                self.gdn_conv_write as f32,
+            ];
+            inputs.push((GDN_RING_CTRL_INPUT, self.gdn_ring_ctrl.as_slice()));
+            if flush != 0 {
+                Some(write_start)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let taps_idx = self
             .verify_layout
@@ -281,6 +334,10 @@ impl Qwen4DflashTarget {
                 "qwen4exp(dflash): expected 2 verify outputs, got {}",
                 outs.len()
             );
+        }
+        if let Some(new_base) = lazy_flush {
+            self.gdn_state_base = new_base;
+            self.gdn_unflushed = 0;
         }
         let taps = outs.pop().unwrap();
         let logits = outs.pop().unwrap();
@@ -308,6 +365,7 @@ impl DflashTarget for Qwen4DflashTarget {
         let mut all_taps = Vec::with_capacity(prompt.len() * self.tap_width);
         let mut last_logits = Vec::new();
 
+        let mut first_tok = 0u32;
         if let Some((mut prefill_graph, prefill_layout, chunk)) = self.prefill.take() {
             let taps_idx = prefill_layout
                 .taps_out_index
@@ -372,15 +430,21 @@ impl DflashTarget for Qwen4DflashTarget {
             self.session
                 .set_chunk(self.verify_layout.clone(), self.block_size)?;
             self.bind_resident_handles()?;
+            first_tok = argmax_u32(&last_logits);
         } else {
             let mut at = 0usize;
             while at < prompt.len() {
                 let real = (prompt.len() - at).min(self.block_size);
                 let batch = &prompt[at..at + real];
                 let start_pos = self.session.position();
-                let (logits, taps) = self.run_verify_chunk(batch)?;
-                let row_off = (real - 1) * self.cfg.vocab_size;
-                last_logits = logits[row_off..row_off + self.cfg.vocab_size].to_vec();
+                let (logits_or_toks, taps) = self.run_verify_chunk(batch)?;
+                if self.verify_layout.argmax_logits {
+                    first_tok = logits_or_toks[real - 1] as u32;
+                } else {
+                    let row_off = (real - 1) * self.cfg.vocab_size;
+                    last_logits = logits_or_toks[row_off..row_off + self.cfg.vocab_size].to_vec();
+                    first_tok = argmax_u32(&last_logits);
+                }
                 all_taps.extend_from_slice(&taps[..real * self.tap_width]);
                 self.commit_resident(start_pos, batch)?;
                 at += real;
@@ -388,7 +452,6 @@ impl DflashTarget for Qwen4DflashTarget {
         }
 
         self.prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
-        let first_tok = argmax_u32(&last_logits);
         Ok(TargetStep {
             dists: vec![SparseDist {
                 ids: vec![first_tok],
@@ -404,11 +467,15 @@ impl DflashTarget for Qwen4DflashTarget {
         batch.push(anchor);
         batch.extend_from_slice(draft);
         let start_pos = self.session.position();
-        let (logits, taps) = self.run_verify_chunk(&batch)?;
+        let (logits_or_toks, taps) = self.run_verify_chunk(&batch)?;
         let vocab = self.cfg.vocab_size;
         let mut dists = Vec::with_capacity(batch.len());
         for row in 0..batch.len() {
-            let tok = argmax_u32(&logits[row * vocab..(row + 1) * vocab]);
+            let tok = if self.verify_layout.argmax_logits {
+                logits_or_toks[row] as u32
+            } else {
+                argmax_u32(&logits_or_toks[row * vocab..(row + 1) * vocab])
+            };
             dists.push(SparseDist {
                 ids: vec![tok],
                 probs: vec![1.0],
@@ -542,11 +609,15 @@ impl Qwen4DflashRunner {
             None
         };
 
+        let use_lazy_gdn = rocm_fused && !rlx_ir::env::flag("RLX_QWEN4_NO_LAZY_GDN");
+        let use_gpu_argmax = rocm_fused && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
         let verify_opts = DecodeStepOpts {
             host_embed: opts.host_embed,
             resident_kv: true,
             resident_conv: true,
             verify_resident: true,
+            lazy_gdn_ring: use_lazy_gdn,
+            argmax_logits: use_gpu_argmax,
             last_row_logits: false,
             tap_layers: capture_layers.clone(),
         };
@@ -581,6 +652,8 @@ impl Qwen4DflashRunner {
                 resident_kv: false,
                 resident_conv: false,
                 verify_resident: false,
+                lazy_gdn_ring: false,
+                argmax_logits: false,
                 last_row_logits: true,
                 tap_layers: capture_layers.clone(),
             };
@@ -660,6 +733,7 @@ impl Qwen4DflashRunner {
         let names = DecodeNames::new(&cfg);
         let tap_width = verify_layout.tap_width;
 
+        let gdn_conv_write = cfg.ssm_conv_kernel - 1;
         Ok(Self {
             drafter,
             target: Qwen4DflashTarget {
@@ -677,6 +751,10 @@ impl Qwen4DflashRunner {
                 embed_host,
                 consumed: 0,
                 handles_bound: false,
+                gdn_conv_write,
+                gdn_state_base: 0,
+                gdn_unflushed: 0,
+                gdn_ring_ctrl: [0.0; 5],
                 last_step: None,
                 prefill_ms: 0.0,
                 verify_ms: 0.0,
