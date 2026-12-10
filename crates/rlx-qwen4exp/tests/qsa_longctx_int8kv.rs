@@ -558,3 +558,98 @@ fn qsa_longctx_gpu_ir_lowering_emits_valid_custom_ops_and_layouts() {
         }
     }
 }
+
+#[cfg(feature = "rocm")]
+#[test]
+fn qsa_longctx_int8kv_rocm_matches_cpu_reference() {
+    if !rlx_runtime::is_available(Device::Rocm) {
+        eprintln!("skipping qsa_longctx_int8kv_rocm_matches_cpu_reference: ROCm unavailable");
+        return;
+    }
+
+    let mut cfg = synth::tiny_config(8);
+    cfg.head_dim = 64;
+    cfg.hidden_size = 32;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.rope_dim_count = 16;
+    cfg.rope_dim_sections = vec![3, 3, 2, 0];
+    cfg.indexer_head_dim = 32;
+
+    let cap = 32usize;
+    let prompt: Vec<u32> = (0..12).map(|i| ((i * 7 + 2) % 30) as u32).collect();
+    let extra: Vec<u32> = (0..6).map(|i| ((i * 5 + 9) % 30) as u32).collect();
+
+    let mut opts_cpu = RunnerOptions::new(Device::Cpu)
+        .prefill_chunk(5)
+        .qsa_long_ctx(true)
+        .kv_quant(KvQuantMode::F32);
+    opts_cpu.cap = cap;
+    let mut r_cpu = {
+        let mut wd = weights(&cfg);
+        let mut wp = weights(&cfg);
+        Qwen4ExpRunner::from_sources(
+            cfg.clone(),
+            &mut WeightMapSource(&mut wd),
+            &mut WeightMapSource(&mut wp),
+            opts_cpu,
+        )
+        .expect("build cpu f32 ref")
+        .with_ple_rows(Box::new(table(&cfg)))
+    };
+
+    let mut opts_rocm_i8 = RunnerOptions::new(Device::Rocm)
+        .prefill_chunk(5)
+        .qsa_long_ctx(true)
+        .kv_int8(true);
+    opts_rocm_i8.cap = cap;
+    let mut r_rocm = {
+        let mut wd = weights(&cfg);
+        let mut wp = weights(&cfg);
+        Qwen4ExpRunner::from_sources(
+            cfg.clone(),
+            &mut WeightMapSource(&mut wd),
+            &mut WeightMapSource(&mut wp),
+            opts_rocm_i8,
+        )
+        .expect("build rocm qsa+int8")
+        .with_ple_rows(Box::new(table(&cfg)))
+    };
+
+    let l_cpu_pre = r_cpu.prefill_logits(&prompt).expect("cpu prefill");
+    let l_rocm_pre = r_rocm.prefill_logits(&prompt).expect("rocm prefill");
+    let (abs_pre, rel_pre) = max_rel_diff(&l_rocm_pre, &l_cpu_pre);
+    assert!(
+        rel_pre < 2.0e-2,
+        "ROCm qsa_long_ctx+int8 prefill diverged vs CPU F32: max_abs={abs_pre:.6}, rel={rel_pre:.3e}"
+    );
+
+    let mut replay = Vec::with_capacity(extra.len());
+    for (step, &tok) in extra.iter().enumerate() {
+        let lc = r_cpu.decode_logits(tok).expect("cpu decode");
+        let lr = r_rocm.decode_logits(tok).expect("rocm decode");
+        let (max_abs, rel) = max_rel_diff(&lr, &lc);
+        assert!(
+            rel < 2.0e-2,
+            "ROCm qsa_long_ctx+int8 decode step {step} diverged: max_abs={max_abs:.6}, rel={rel:.3e}"
+        );
+        replay.push(lr);
+    }
+    r_rocm.reset().expect("rocm reset");
+    let l_rocm_pre2 = r_rocm
+        .prefill_logits(&prompt)
+        .expect("rocm prefill after reset");
+    let (abs_r, rel_r) = max_rel_diff(&l_rocm_pre2, &l_rocm_pre);
+    assert!(
+        rel_r < 1.0e-5,
+        "ROCm reset replay prefill mismatch: max_abs={abs_r:.6}, rel={rel_r:.3e}"
+    );
+    for (step, &tok) in extra.iter().enumerate() {
+        let lr = r_rocm.decode_logits(tok).expect("rocm decode after reset");
+        let (max_abs, rel) = max_rel_diff(&lr, &replay[step]);
+        assert!(
+            rel < 1.0e-5,
+            "ROCm reset replay step {step} mismatch: max_abs={max_abs:.6}, rel={rel:.3e}"
+        );
+    }
+}

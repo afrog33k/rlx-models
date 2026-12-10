@@ -2221,4 +2221,56 @@ mod tests {
             .collect();
         assert_eq!(toks_full, ref_toks);
     }
+
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn rolling_window_ring_cache_rocm_matches_cpu_parity() {
+        if !rlx_runtime::is_available(Device::Rocm) {
+            eprintln!(
+                "skipping rolling_window_ring_cache_rocm_matches_cpu_parity: ROCm unavailable"
+            );
+            return;
+        }
+
+        let mut cfg = crate::builder::tests::cfg(None);
+        cfg.block_size = 4;
+        cfg.sliding_window = Some(6);
+        cfg.target_layers = vec![0, 1];
+        let tap_dim = cfg.fused_input_dim();
+        let taps: Vec<f32> = (0..(10 * tap_dim))
+            .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+
+        let mut w_cpu = crate::builder::tests::synth(&cfg);
+        let mut d_cpu = DflashDrafter::new(
+            cfg.clone(),
+            &mut w_cpu,
+            DrafterOptions {
+                device: Device::Cpu,
+                max_context: 14,
+                min_bucket: 6,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        d_cpu.inject(&taps).unwrap();
+        let (toks_cpu, _) = d_cpu.propose(7).unwrap();
+
+        let mut w_rocm = crate::builder::tests::synth(&cfg);
+        let mut d_rocm = DflashDrafter::new(
+            cfg.clone(),
+            &mut w_rocm,
+            DrafterOptions {
+                device: Device::Rocm,
+                max_context: 14,
+                min_bucket: 6,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(d_rocm.rolling_window);
+        d_rocm.inject(&taps).unwrap();
+        let (toks_rocm, _) = d_rocm.propose(7).unwrap();
+        assert_eq!(toks_rocm, toks_cpu);
+    }
 }
