@@ -706,10 +706,34 @@ impl Qwen4DflashRunner {
             .collect();
         eprintln!("[rlx-qwen4exp(dflash)] tap_shift={tap_shift} tap_sources={tap_sources:?}");
 
-        let cap = if opts.cap == 0 {
+        let block_size = dflash_cfg.block_size;
+        let mut drafter_opts = DrafterOptions {
+            device: opts.device,
+            max_context: 0,
+            min_bucket: 0,
+            host_embed: opts.host_embed,
+            ..Default::default()
+        };
+        let burst_block = drafter_opts.max_block_size.max(block_size);
+        let max_chunk = if opts.prefill_chunk > 1 {
+            burst_block.max(opts.prefill_chunk)
+        } else {
+            burst_block
+        };
+        let raw_cap = if opts.cap == 0 {
             cfg.indexer_budget
         } else {
             opts.cap
+        };
+        let max_cap_for_budget = cfg.indexer_budget.saturating_sub(max_chunk);
+        let cap = if raw_cap > max_cap_for_budget {
+            eprintln!(
+                "[rlx-qwen4exp(dflash)] clamping cap={raw_cap} -> {max_cap_for_budget} for max_chunk={max_chunk} (burst_block={burst_block}, indexer_budget={})",
+                cfg.indexer_budget
+            );
+            max_cap_for_budget
+        } else {
+            raw_cap
         };
         if let Some(w) = dflash_cfg.sliding_window
             && cap > w
@@ -718,7 +742,8 @@ impl Qwen4DflashRunner {
                 "qwen4exp(dflash): cap {cap} exceeds DFlash2 sliding window {w}; reduce --cap <= {w}"
             );
         }
-        let block_size = dflash_cfg.block_size;
+        drafter_opts.max_context = cap;
+        drafter_opts.min_bucket = cap;
         let scope = next_param_scope(gguf);
         let fused = crate::common::qwen4_fused_ops_for(opts.device);
         let rocm_fused = crate::common::qwen4_rocm_fused_ops_for(opts.device);
@@ -813,14 +838,6 @@ impl Qwen4DflashRunner {
         };
 
         let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
-        let drafter_opts = DrafterOptions {
-            device: opts.device,
-            max_context: cap,
-            min_bucket: cap,
-            host_embed: opts.host_embed,
-            ..Default::default()
-        };
-        let burst_block = drafter_opts.max_block_size.max(block_size);
         let burst_verify = if burst_block > block_size {
             let mut burst_loader;
             let burst_loader_ref = if opts.packed {
