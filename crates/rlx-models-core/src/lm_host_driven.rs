@@ -180,8 +180,16 @@ impl<R: LmRunner + ?Sized> LmRunner for HostDriven<R> {
         self.inner.export_session()
     }
 
+    fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
+        self.inner.export_session_into(recycle)
+    }
+
     fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
         self.inner.restore_session(snap)
+    }
+
+    fn continue_from_live(&mut self, prompt: &[u32], live_len: usize) -> Result<Option<Vec<f32>>> {
+        self.inner.continue_from_live(prompt, live_len)
     }
 
     fn kv_store_stats(&self) -> Option<(usize, usize, usize)> {

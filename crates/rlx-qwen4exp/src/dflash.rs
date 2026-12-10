@@ -29,8 +29,11 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use rlx_core::flow_util::compile_built;
 use rlx_dflash::config::DflashConfig;
-use rlx_dflash::runner::{DflashDrafter, DflashTarget, DrafterOptions, HfDflashLoader, TargetStep};
+use rlx_dflash::runner::{
+    DflashDrafter, DflashDrafterState, DflashTarget, DrafterOptions, HfDflashLoader, TargetStep,
+};
 use rlx_dflash::speculate::{SpecStats, accepted_prefix};
+use rlx_runtime::lm::{SessionExtraState, SessionSnapshot};
 use rlx_runtime::spec_decode::SparseDist;
 use rlx_runtime::{CompiledGraph, search::argmax_u32};
 
@@ -41,9 +44,7 @@ use crate::decode::{
     build_qwen4exp_step_flow_with_rocm_fused,
 };
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
-use crate::ple::{
-    GgufPleRows, PleRowSource, RamPleRows, ngram_embeddings_batch, ple_embed_input,
-};
+use crate::ple::{GgufPleRows, PleRowSource, RamPleRows, ngram_embeddings_batch, ple_embed_input};
 use crate::rope::{mrope_tables, text_section_pos};
 use crate::runner::{
     RunnerOptions, SharedPackedLoader, discover_split_ple_shard, host_embeds_for, next_param_scope,
@@ -87,6 +88,7 @@ struct Qwen4DflashTarget {
     ple_hashes: Vec<PleHash>,
     embed_host: Option<Arc<Vec<f32>>>,
     consumed: usize,
+    tokens: Vec<u32>,
     handles_bound: bool,
     gdn_conv_write: usize,
     gdn_state_base: usize,
@@ -275,9 +277,7 @@ impl Qwen4DflashTarget {
             self.block_size
         };
         if commit == 0 || commit > max_commit {
-            bail!(
-                "qwen4exp(dflash): invalid commit length {commit} (max_commit={max_commit})"
-            );
+            bail!("qwen4exp(dflash): invalid commit length {commit} (max_commit={max_commit})");
         }
         let gdn_conv_dim = self.cfg.gdn_conv_dim();
         let ple_conv_dim = self.cfg.hc_dim();
@@ -343,24 +343,21 @@ impl Qwen4DflashTarget {
             let (k_out, v_out) = active_layout.kv_out_indices[ai];
             let dst_off = start_pos * kv_w;
             let span = commit * kv_w;
-            if !active_graph.copy_output_to_handle(
-                &self.names.attn[ai][0],
-                k_out,
-                0,
-                dst_off,
-                span,
-            ) || !active_graph.copy_output_to_handle(
-                &self.names.attn[ai][1],
-                v_out,
-                0,
-                dst_off,
-                span,
-            ) {
+            if !active_graph.copy_output_to_handle(&self.names.attn[ai][0], k_out, 0, dst_off, span)
+                || !active_graph.copy_output_to_handle(
+                    &self.names.attn[ai][1],
+                    v_out,
+                    0,
+                    dst_off,
+                    span,
+                )
+            {
                 bail!("qwen4exp(dflash): KV D2D commit failed on attention layer {ai}");
             }
         }
 
         self.session.advance_resident(committed)?;
+        self.tokens.extend_from_slice(committed);
         self.consumed += commit;
         Ok(())
     }
@@ -373,9 +370,7 @@ impl Qwen4DflashTarget {
             .map(|(_, _, c)| *c)
             .unwrap_or(self.block_size);
         if real == 0 || real > max_chunk {
-            bail!(
-                "qwen4exp(dflash): verify batch len {real} out of range 1..={max_chunk}",
-            );
+            bail!("qwen4exp(dflash): verify batch len {real} out of range 1..={max_chunk}",);
         }
         let start_pos = self.session.position();
         if start_pos + real > self.cap {
@@ -388,7 +383,11 @@ impl Qwen4DflashTarget {
         let use_burst = self.burst_verify.is_some() && real > self.block_size;
         self.switch_verify_mode(use_burst)?;
 
-        let active_chunk = if use_burst { max_chunk } else { self.block_size };
+        let active_chunk = if use_burst {
+            max_chunk
+        } else {
+            self.block_size
+        };
         self.verify_toks[..active_chunk].fill(self.cfg.ple_eos_token_id);
         self.verify_toks[..real].copy_from_slice(batch);
         for (dst, &src) in self.verify_ids[..active_chunk]
@@ -400,8 +399,11 @@ impl Qwen4DflashTarget {
         for (i, pos_slot) in self.verify_pos[..active_chunk].iter_mut().enumerate() {
             *pos_slot = text_section_pos(start_pos + i);
         }
-        let (cos, sin) =
-            mrope_tables(&self.cfg, active_chunk, Some(&self.verify_pos[..active_chunk]));
+        let (cos, sin) = mrope_tables(
+            &self.cfg,
+            active_chunk,
+            Some(&self.verify_pos[..active_chunk]),
+        );
         let toks_copy = self.verify_toks[..active_chunk].to_vec();
         let ple_bufs = self.ple_inputs(&toks_copy)?;
         let host_embeds = host_embeds_for(
@@ -442,11 +444,7 @@ impl Qwen4DflashTarget {
                 self.gdn_conv_write as f32,
             ];
             inputs.push((GDN_RING_CTRL_INPUT, self.gdn_ring_ctrl.as_slice()));
-            if flush != 0 {
-                Some(write_start)
-            } else {
-                None
-            }
+            if flush != 0 { Some(write_start) } else { None }
         } else {
             None
         };
@@ -544,8 +542,7 @@ impl DflashTarget for Qwen4DflashTarget {
                     }
                     inputs.extend(self.session.inputs(&self.cfg, &self.names));
 
-                    let mut outs =
-                        prefill_graph.run_read_outputs(&inputs, Some(&[0, taps_idx]));
+                    let mut outs = prefill_graph.run_read_outputs(&inputs, Some(&[0, taps_idx]));
                     if outs.len() != 2 {
                         bail!(
                             "qwen4exp(dflash): expected 2 prefill outputs, got {}",
@@ -559,6 +556,7 @@ impl DflashTarget for Qwen4DflashTarget {
                     for &t in &toks[..real] {
                         self.session.push_token(t);
                     }
+                    self.tokens.extend_from_slice(&toks[..real]);
                     self.consumed += real;
                     at += real;
                 }
@@ -840,7 +838,8 @@ impl Qwen4DflashRunner {
                     tap_layers: capture_layers.clone(),
                 };
                 let mut owned_pre_loader;
-                let pre_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
+                let pre_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed
+                {
                     &mut shared_target
                 } else {
                     owned_pre_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
@@ -870,7 +869,9 @@ impl Qwen4DflashRunner {
 
             let burst_verify = if burst_block > block_size {
                 let mut owned_burst_loader;
-                let burst_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
+                let burst_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts
+                    .packed
+                {
                     &mut shared_target
                 } else {
                     owned_burst_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
@@ -898,7 +899,13 @@ impl Qwen4DflashRunner {
                 None
             };
 
-            (embed_host, verify_compiled, verify_layout, prefill, burst_verify)
+            (
+                embed_host,
+                verify_compiled,
+                verify_layout,
+                prefill,
+                burst_verify,
+            )
         };
 
         let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
@@ -943,10 +950,7 @@ impl Qwen4DflashRunner {
             .as_ref()
             .map(|(_, l, _)| l.clone())
             .unwrap_or_else(|| verify_layout.clone());
-        let session_chunk = prefill
-            .as_ref()
-            .map(|(_, _, c)| *c)
-            .unwrap_or(block_size);
+        let session_chunk = prefill.as_ref().map(|(_, _, c)| *c).unwrap_or(block_size);
         let session = DecodeSession::with_chunk(&cfg, session_layout, cap, session_chunk);
         let names = DecodeNames::new(&cfg);
         let tap_width = verify_layout.tap_width;
@@ -991,6 +995,7 @@ impl Qwen4DflashRunner {
                 ple_hashes,
                 embed_host,
                 consumed: 0,
+                tokens: Vec::new(),
                 handles_bound: false,
                 gdn_conv_write,
                 gdn_state_base: 0,
@@ -1011,6 +1016,447 @@ impl Qwen4DflashRunner {
 
     pub fn config(&self) -> &Qwen4ExpConfig {
         &self.target.cfg
+    }
+
+    pub fn position(&self) -> usize {
+        self.target.consumed
+    }
+
+    /// Clear target and drafter caches so the next prefill starts a fresh sequence.
+    pub fn reset(&mut self) -> Result<()> {
+        self.drafter.reset();
+        if let Some(rows) = self.target.ple.as_mut() {
+            rows.reset_prefetch();
+        }
+        let session_layout = self
+            .target
+            .prefill
+            .as_ref()
+            .map(|(_, l, _)| l.clone())
+            .unwrap_or_else(|| self.target.verify_layout.clone());
+        let session_chunk = self
+            .target
+            .prefill
+            .as_ref()
+            .map(|(_, _, c)| *c)
+            .unwrap_or(self.target.block_size);
+        self.target.session = DecodeSession::with_chunk(
+            &self.target.cfg,
+            session_layout,
+            self.target.cap,
+            session_chunk,
+        );
+        self.target.consumed = 0;
+        self.target.tokens.clear();
+        self.target.handles_bound = false;
+        self.target.active_verify_is_burst = false;
+        self.target.gdn_conv_write = self.target.cfg.ssm_conv_kernel - 1;
+        self.target.gdn_state_base = 0;
+        self.target.gdn_unflushed = 0;
+        self.target.gdn_ring_ctrl = [0.0; 5];
+        self.target.last_step = None;
+        Ok(())
+    }
+
+    /// Snapshot both target state (KV slices, GDN conv+scan/lazy-ring, PLE conv+history)
+    /// and DFlash2 drafter state (`n_past`, drafter KV, verbatim context ring, burst/RNG)
+    /// into a [`SessionSnapshot`], reusing `recycle` buffers when provided.
+    pub fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
+        let t = &self.target;
+        if t.consumed == 0 || t.tokens.len() != t.consumed {
+            return None;
+        }
+        let active_graph = if t.active_verify_is_burst {
+            &t.burst_verify.as_ref()?.0
+        } else {
+            &t.verify
+        };
+        let n = t.consumed;
+        let kv_w = t.cfg.num_key_value_heads * t.cfg.head_dim;
+        let span = n * kv_w;
+        let n_attn = t.names.attn.len();
+        let mut layers_k = Vec::with_capacity(n_attn);
+        let mut layers_v = Vec::with_capacity(n_attn);
+        for ai in 0..n_attn {
+            if t.handles_bound {
+                let k = active_graph.read_gpu_handle(&t.names.attn[ai][0])?;
+                let v = active_graph.read_gpu_handle(&t.names.attn[ai][1])?;
+                if k.len() < span || v.len() < span {
+                    return None;
+                }
+                layers_k.push(crate::decode::take_f32_buf(recycle, &k[..span]));
+                layers_v.push(crate::decode::take_f32_buf(recycle, &v[..span]));
+            } else {
+                let (k, v) = t.session.attn_cache(ai);
+                if k.len() < span || v.len() < span {
+                    return None;
+                }
+                layers_k.push(crate::decode::take_f32_buf(recycle, &k[..span]));
+                layers_v.push(crate::decode::take_f32_buf(recycle, &v[..span]));
+            }
+        }
+
+        let mut tensors = Vec::new();
+        for gi in 0..t.names.gdn.len() {
+            if t.handles_bound {
+                let c = active_graph.read_gpu_handle(&t.names.gdn[gi][0])?;
+                let s = active_graph.read_gpu_handle(&t.names.gdn[gi][1])?;
+                tensors.push((
+                    format!("gdn.{gi}.conv"),
+                    crate::decode::take_f32_buf(recycle, &c),
+                ));
+                tensors.push((
+                    format!("gdn.{gi}.scan"),
+                    crate::decode::take_f32_buf(recycle, &s),
+                ));
+                if t.verify_layout.lazy_gdn_ring {
+                    let r = active_graph.read_gpu_handle(&t.names.gdn_ring[gi])?;
+                    tensors.push((
+                        format!("gdn.{gi}.ring"),
+                        crate::decode::take_f32_buf(recycle, &r),
+                    ));
+                }
+            } else {
+                tensors.push((
+                    format!("gdn.{gi}.conv"),
+                    crate::decode::take_f32_buf(recycle, t.session.gdn_conv(gi)),
+                ));
+                tensors.push((
+                    format!("gdn.{gi}.scan"),
+                    crate::decode::take_f32_buf(recycle, t.session.gdn_scan(gi)),
+                ));
+            }
+        }
+        for pi in 0..t.names.ple.len() {
+            if t.handles_bound {
+                let p = active_graph.read_gpu_handle(&t.names.ple[pi])?;
+                tensors.push((
+                    format!("ple.{pi}.conv"),
+                    crate::decode::take_f32_buf(recycle, &p),
+                ));
+            } else {
+                tensors.push((
+                    format!("ple.{pi}.conv"),
+                    crate::decode::take_f32_buf(recycle, t.session.ple_conv(pi)),
+                ));
+            }
+        }
+
+        let dflash = self.drafter.export_session_state()?;
+        for (slot, kv) in dflash.cache.iter().enumerate() {
+            tensors.push((
+                format!("dflash.kv.{slot}"),
+                crate::decode::take_f32_buf(recycle, kv),
+            ));
+        }
+
+        let extra = SessionExtraState {
+            tensors,
+            u32_vecs: vec![
+                (
+                    "ple.history".to_string(),
+                    t.session.ngram_history().to_vec(),
+                ),
+                ("dflash.verbatim".to_string(), dflash.verbatim_history),
+                ("dflash.rng".to_string(), dflash.rng_words.to_vec()),
+            ],
+            scalars: vec![
+                ("consumed".to_string(), n as u64),
+                ("handles_bound".to_string(), u64::from(t.handles_bound)),
+                ("gdn_conv_write".to_string(), t.gdn_conv_write as u64),
+                ("gdn_state_base".to_string(), t.gdn_state_base as u64),
+                ("gdn_unflushed".to_string(), t.gdn_unflushed as u64),
+                ("dflash.n_past".to_string(), dflash.n_past as u64),
+                ("dflash.kv_dim".to_string(), dflash.kv_dim as u64),
+                ("dflash.kv_slots".to_string(), dflash.cache.len() as u64),
+                ("dflash.burst_in".to_string(), u64::from(dflash.burst_in)),
+                (
+                    "dflash.burst_streak".to_string(),
+                    dflash.burst_streak as u64,
+                ),
+            ],
+            last_logits: None,
+        };
+        Some(SessionSnapshot::with_extra(
+            rlx_runtime::kv_cache::LayerKvCache {
+                past_len: n,
+                layers_k,
+                layers_v,
+                layers_kv_base: vec![0; n_attn],
+            },
+            t.tokens.clone(),
+            extra,
+        ))
+    }
+
+    /// Snapshot both target and DFlash2 drafter state into a [`SessionSnapshot`].
+    pub fn export_session(&self) -> Option<SessionSnapshot> {
+        let mut empty = Vec::new();
+        self.export_session_into(&mut empty)
+    }
+
+    /// Restore both target and DFlash2 drafter state from a [`SessionSnapshot`].
+    pub fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
+        let Some(ref extra) = snap.extra else {
+            return false;
+        };
+        let n = snap.tokens.len();
+        if n == 0 || n > self.target.cap || snap.kv.past_len != n {
+            return false;
+        }
+        let scalar = |key: &str| -> Option<u64> {
+            extra
+                .scalars
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| *v)
+        };
+        if scalar("consumed") != Some(n as u64) {
+            return false;
+        }
+        let was_bound = scalar("handles_bound") == Some(1);
+        let Some(history) = extra
+            .u32_vecs
+            .iter()
+            .find(|(k, _)| k == "ple.history")
+            .map(|(_, v)| v.as_slice())
+        else {
+            return false;
+        };
+        let Some(verbatim) = extra
+            .u32_vecs
+            .iter()
+            .find(|(k, _)| k == "dflash.verbatim")
+            .map(|(_, v)| v.clone())
+        else {
+            return false;
+        };
+        let Some(rng_slice) = extra
+            .u32_vecs
+            .iter()
+            .find(|(k, _)| k == "dflash.rng")
+            .map(|(_, v)| v.as_slice())
+        else {
+            return false;
+        };
+        let Ok(rng_words): Result<[u32; 11], _> = rng_slice.try_into() else {
+            return false;
+        };
+        let Some(d_n_past) = scalar("dflash.n_past").map(|v| v as usize) else {
+            return false;
+        };
+        let Some(d_kv_dim) = scalar("dflash.kv_dim").map(|v| v as usize) else {
+            return false;
+        };
+        let Some(d_slots) = scalar("dflash.kv_slots").map(|v| v as usize) else {
+            return false;
+        };
+        let burst_in = scalar("dflash.burst_in") == Some(1);
+        let burst_streak = scalar("dflash.burst_streak").unwrap_or(0) as usize;
+        let mut d_cache = Vec::with_capacity(d_slots);
+        for slot in 0..d_slots {
+            let key = format!("dflash.kv.{slot}");
+            let Some(v) = extra
+                .tensors
+                .iter()
+                .find(|(k, _)| k == &key)
+                .map(|(_, v)| v.clone())
+            else {
+                return false;
+            };
+            d_cache.push(v);
+        }
+        let dflash_state = DflashDrafterState {
+            n_past: d_n_past,
+            kv_dim: d_kv_dim,
+            cache: d_cache,
+            verbatim_history: verbatim,
+            burst_in,
+            burst_streak,
+            rng_words,
+        };
+
+        let n_gdn = self.target.names.gdn.len();
+        let n_ple = self.target.names.ple.len();
+        let mut gdn_conv: Vec<&[f32]> = Vec::with_capacity(n_gdn);
+        let mut gdn_scan: Vec<&[f32]> = Vec::with_capacity(n_gdn);
+        let mut gdn_ring: Vec<&[f32]> = Vec::with_capacity(n_gdn);
+        for gi in 0..n_gdn {
+            let ck = format!("gdn.{gi}.conv");
+            let sk = format!("gdn.{gi}.scan");
+            let Some(c) = extra
+                .tensors
+                .iter()
+                .find(|(k, _)| k == &ck)
+                .map(|(_, v)| v.as_slice())
+            else {
+                return false;
+            };
+            let Some(s) = extra
+                .tensors
+                .iter()
+                .find(|(k, _)| k == &sk)
+                .map(|(_, v)| v.as_slice())
+            else {
+                return false;
+            };
+            gdn_conv.push(c);
+            gdn_scan.push(s);
+            if was_bound && self.target.verify_layout.lazy_gdn_ring {
+                let rk = format!("gdn.{gi}.ring");
+                let Some(r) = extra
+                    .tensors
+                    .iter()
+                    .find(|(k, _)| k == &rk)
+                    .map(|(_, v)| v.as_slice())
+                else {
+                    return false;
+                };
+                gdn_ring.push(r);
+            }
+        }
+        let mut ple_conv: Vec<&[f32]> = Vec::with_capacity(n_ple);
+        for pi in 0..n_ple {
+            let pk = format!("ple.{pi}.conv");
+            let Some(p) = extra
+                .tensors
+                .iter()
+                .find(|(k, _)| k == &pk)
+                .map(|(_, v)| v.as_slice())
+            else {
+                return false;
+            };
+            ple_conv.push(p);
+        }
+
+        // Restore drafter first, then target session & resident handles.
+        if !self.drafter.restore_session_state(&dflash_state) {
+            return false;
+        }
+        let kv_w = self.target.cfg.num_key_value_heads * self.target.cfg.head_dim;
+        if was_bound && self.target.verify_layout.lazy_gdn_ring {
+            let conv_w = (self.target.cfg.ssm_conv_kernel - 1) * self.target.cfg.gdn_conv_dim();
+            let tail_conv: Vec<&[f32]> =
+                gdn_conv.iter().map(|c| &c[..conv_w.min(c.len())]).collect();
+            if !self.target.session.restore_from_parts(
+                n,
+                kv_w,
+                &snap.kv.layers_k,
+                &snap.kv.layers_v,
+                &tail_conv,
+                &gdn_scan,
+                &ple_conv,
+                history,
+            ) {
+                return false;
+            }
+        } else if !self.target.session.restore_from_parts(
+            n,
+            kv_w,
+            &snap.kv.layers_k,
+            &snap.kv.layers_v,
+            &gdn_conv,
+            &gdn_scan,
+            &ple_conv,
+            history,
+        ) {
+            return false;
+        }
+
+        if let Some(rows) = self.target.ple.as_mut() {
+            rows.reset_prefetch();
+        }
+        self.target.consumed = n;
+        self.target.tokens.clone_from(&snap.tokens);
+        self.target.last_step = None;
+        self.target.active_verify_is_burst = false;
+        self.target.gdn_conv_write = scalar("gdn_conv_write")
+            .map(|v| v as usize)
+            .unwrap_or(self.target.cfg.ssm_conv_kernel - 1);
+        self.target.gdn_state_base = scalar("gdn_state_base").unwrap_or(0) as usize;
+        self.target.gdn_unflushed = scalar("gdn_unflushed").unwrap_or(0) as usize;
+
+        if was_bound {
+            if self
+                .target
+                .session
+                .set_chunk(self.target.verify_layout.clone(), self.target.block_size)
+                .is_err()
+            {
+                return false;
+            }
+            for ai in 0..self.target.names.attn.len() {
+                let (k_buf, v_buf) = self.target.session.attn_cache(ai);
+                if !self
+                    .target
+                    .verify
+                    .bind_gpu_handle(&self.target.names.attn[ai][0], k_buf)
+                    || !self
+                        .target
+                        .verify
+                        .bind_gpu_handle(&self.target.names.attn[ai][1], v_buf)
+                {
+                    return false;
+                }
+                if let Some((b_verify, _, _)) = self.target.burst_verify.as_mut()
+                    && (!b_verify.bind_gpu_handle(&self.target.names.attn[ai][0], k_buf)
+                        || !b_verify.bind_gpu_handle(&self.target.names.attn[ai][1], v_buf))
+                {
+                    return false;
+                }
+            }
+            for gi in 0..n_gdn {
+                if !self
+                    .target
+                    .verify
+                    .bind_gpu_handle(&self.target.names.gdn[gi][0], gdn_conv[gi])
+                    || !self
+                        .target
+                        .verify
+                        .bind_gpu_handle(&self.target.names.gdn[gi][1], gdn_scan[gi])
+                {
+                    return false;
+                }
+                if self.target.verify_layout.lazy_gdn_ring
+                    && !self
+                        .target
+                        .verify
+                        .bind_gpu_handle(&self.target.names.gdn_ring[gi], gdn_ring[gi])
+                {
+                    return false;
+                }
+                if let Some((b_verify, _, _)) = self.target.burst_verify.as_mut() {
+                    if !b_verify.bind_gpu_handle(&self.target.names.gdn[gi][0], gdn_conv[gi])
+                        || !b_verify.bind_gpu_handle(&self.target.names.gdn[gi][1], gdn_scan[gi])
+                    {
+                        return false;
+                    }
+                    if self.target.verify_layout.lazy_gdn_ring
+                        && !b_verify.bind_gpu_handle(&self.target.names.gdn_ring[gi], gdn_ring[gi])
+                    {
+                        return false;
+                    }
+                }
+            }
+            for pi in 0..n_ple {
+                if !self
+                    .target
+                    .verify
+                    .bind_gpu_handle(&self.target.names.ple[pi], ple_conv[pi])
+                {
+                    return false;
+                }
+                if let Some((b_verify, _, _)) = self.target.burst_verify.as_mut()
+                    && !b_verify.bind_gpu_handle(&self.target.names.ple[pi], ple_conv[pi])
+                {
+                    return false;
+                }
+            }
+            self.target.handles_bound = true;
+        } else {
+            self.target.handles_bound = false;
+        }
+        true
     }
 
     pub fn generate_greedy(
@@ -1118,8 +1564,7 @@ impl Qwen4DflashRunner {
 
             let inject_rows = accepted + 1;
             let tap_dim = self.target.tap_dim();
-            let can_inject =
-                self.drafter.n_past() + inject_rows <= self.target.cap;
+            let can_inject = self.drafter.n_past() + inject_rows <= self.target.cap;
             if can_inject && self.target.consumed < self.target.cap {
                 let t_i = Instant::now();
                 self.drafter.inject(&step.taps[..inject_rows * tap_dim])?;

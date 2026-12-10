@@ -456,16 +456,13 @@ fn bind(
             {
                 let mut spliced = Vec::with_capacity(sl.total_rows() * row_bytes);
                 spliced.extend_from_slice(&bytes[..sl.common_end * row_bytes]);
-                spliced.extend_from_slice(
-                    &bytes[sl.ctrl_start * row_bytes..sl.ctrl_end * row_bytes],
-                );
+                spliced
+                    .extend_from_slice(&bytes[sl.ctrl_start * row_bytes..sl.ctrl_end * row_bytes]);
                 compiled.set_param_typed(name, &spliced, DType::U8);
                 continue;
             }
         }
-        let slice = want_bytes
-            .and_then(|n| bytes.get(..n))
-            .unwrap_or(bytes);
+        let slice = want_bytes.and_then(|n| bytes.get(..n)).unwrap_or(bytes);
         compiled.set_param_typed(name, slice, DType::U8);
     }
     Ok(())
@@ -495,6 +492,15 @@ impl VerbatimLookup {
     }
 
     pub fn push(&mut self, toks: &[u32]) {
+        self.history.extend_from_slice(toks);
+    }
+
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
+    pub fn set_history(&mut self, toks: &[u32]) {
+        self.history.clear();
         self.history.extend_from_slice(toks);
     }
 
@@ -587,14 +593,21 @@ impl BurstState {
         self.in_burst
     }
 
+    pub fn parts(&self) -> (bool, usize) {
+        (self.in_burst, self.high_streak)
+    }
+
+    pub fn restore_parts(&mut self, in_burst: bool, high_streak: usize) {
+        self.in_burst = in_burst && self.burst_block > self.base_block;
+        self.high_streak = high_streak;
+    }
+
     pub fn record(&mut self, draft_len: usize, accepted: usize) {
         if self.burst_block <= self.base_block {
             return;
         }
         if !self.in_burst {
-            if draft_len >= self.base_block.saturating_sub(1)
-                && accepted + 1 >= self.base_block
-            {
+            if draft_len >= self.base_block.saturating_sub(1) && accepted + 1 >= self.base_block {
                 self.high_streak += 1;
                 if self.high_streak >= 2 {
                     self.in_burst = true;
@@ -656,6 +669,19 @@ fn bucket_for(n: usize, min: usize) -> usize {
         b *= 2;
     }
     b
+}
+
+/// Serializable snapshot of a [`DflashDrafter`]'s mutable session state
+/// (KV cache, `n_past`, verbatim context ring history, burst controller, RNG).
+#[derive(Debug, Clone)]
+pub struct DflashDrafterState {
+    pub n_past: usize,
+    pub kv_dim: usize,
+    pub cache: Vec<Vec<f32>>,
+    pub verbatim_history: Vec<u32>,
+    pub burst_in: bool,
+    pub burst_streak: usize,
+    pub rng_words: [u32; 11],
 }
 
 /// The drafter: three graphs, a KV cache, and the block-proposal step.
@@ -723,8 +749,8 @@ impl DflashDrafter {
         let device = opts.device;
         let chunk = cfg.block_size + 1;
 
-        let rocm_fused = matches!(device, Device::Rocm)
-            && !rlx_ir::env::flag("RLX_DFLASH_ROCM_FUSED_DISABLE");
+        let rocm_fused =
+            matches!(device, Device::Rocm) && !rlx_ir::env::flag("RLX_DFLASH_ROCM_FUSED_DISABLE");
 
         let max_block = opts.max_block_size.max(cfg.block_size);
         let mut packed = HashMap::new();
@@ -935,6 +961,95 @@ impl DflashDrafter {
         self.verbatim.clear();
     }
 
+    /// Snapshot the drafter's KV cache, `n_past`, verbatim context ring history,
+    /// burst state, and RNG state for multi-turn session parking.
+    pub fn export_session_state(&self) -> Option<DflashDrafterState> {
+        let kv_dim = self.cfg.kv_proj_dim();
+        let cache = if self.resident_kv {
+            if self.n_past == 0 {
+                vec![Vec::new(); self.cfg.num_hidden_layers * 2]
+            } else {
+                let cap = bucket_for(self.n_past, self.opts.min_bucket);
+                let dec = self
+                    .decoders
+                    .iter()
+                    .find(|(c, _, _)| *c == cap)
+                    .map(|(_, d, _)| d)?;
+                let need = self.n_past * kv_dim;
+                let mut out = Vec::with_capacity(self.kv_handle_names.len());
+                for name in &self.kv_handle_names {
+                    let mut v = dec.read_gpu_handle(name)?;
+                    if v.len() < need {
+                        return None;
+                    }
+                    v.truncate(need);
+                    out.push(v);
+                }
+                out
+            }
+        } else {
+            self.cache.clone()
+        };
+        let (burst_in, burst_streak) = self.burst_state.parts();
+        Some(DflashDrafterState {
+            n_past: self.n_past,
+            kv_dim,
+            cache,
+            verbatim_history: self.verbatim.history().to_vec(),
+            burst_in,
+            burst_streak,
+            rng_words: self.rng.state_words(),
+        })
+    }
+
+    /// Restore drafter KV cache, `n_past`, verbatim context ring history,
+    /// burst state, and RNG state from [`Self::export_session_state`].
+    pub fn restore_session_state(&mut self, state: &DflashDrafterState) -> bool {
+        let expected_slots = self.cfg.num_hidden_layers * 2;
+        let kv_dim = self.cfg.kv_proj_dim();
+        if state.kv_dim != kv_dim
+            || state.cache.len() != expected_slots
+            || state.n_past > self.opts.max_context
+        {
+            return false;
+        }
+        let need = state.n_past * kv_dim;
+        if state.cache.iter().any(|c| c.len() != need) {
+            return false;
+        }
+        if self.resident_kv {
+            for (slot, name) in self.kv_handle_names.iter().enumerate() {
+                let src = &state.cache[slot];
+                for (cap, dec, _) in &mut self.decoders {
+                    let mut buf = vec![0.0f32; *cap * kv_dim];
+                    let copy = src.len().min(buf.len());
+                    buf[..copy].copy_from_slice(&src[..copy]);
+                    if !dec.bind_gpu_handle(name, &buf) {
+                        return false;
+                    }
+                }
+                for (cap, dec, _) in &mut self.burst_decoders {
+                    let mut buf = vec![0.0f32; *cap * kv_dim];
+                    let copy = src.len().min(buf.len());
+                    buf[..copy].copy_from_slice(&src[..copy]);
+                    if !dec.bind_gpu_handle(name, &buf) {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            for (dst, src) in self.cache.iter_mut().zip(&state.cache) {
+                dst.clone_from(src);
+            }
+        }
+        self.n_past = state.n_past;
+        self.verbatim.set_history(&state.verbatim_history);
+        self.burst_state
+            .restore_parts(state.burst_in, state.burst_streak);
+        self.rng = Philox4x32::from_state_words(state.rng_words);
+        true
+    }
+
     /// Fuse `taps` and append the resulting K/V to the cache.
     ///
     /// `taps` is `[n_rows, tap_dim]` for the tokens at positions
@@ -972,10 +1087,7 @@ impl DflashDrafter {
                     bail!("dflash: D2D copy encoder -> inject failed");
                 }
                 self.inject.run_read_outputs(
-                    &[
-                        ("rope_cos", cos.as_slice()),
-                        ("rope_sin", sin.as_slice()),
-                    ],
+                    &[("rope_cos", cos.as_slice()), ("rope_sin", sin.as_slice())],
                     Some(&[]),
                 );
                 let span = n * kv_dim;
@@ -1105,8 +1217,11 @@ impl DflashDrafter {
         let cos_len = block * half_hd;
         for (row, &p) in self.scratch.positions[..block].iter().enumerate() {
             for i in 0..half_hd {
-                let inv =
-                    1.0f64 / self.cfg.rope_theta.powf(2.0 * i as f64 / self.cfg.head_dim as f64);
+                let inv = 1.0f64
+                    / self
+                        .cfg
+                        .rope_theta
+                        .powf(2.0 * i as f64 / self.cfg.head_dim as f64);
                 let a = p as f64 * inv;
                 self.scratch.cos[row * half_hd + i] = a.cos() as f32;
                 self.scratch.sin[row * half_hd + i] = a.sin() as f32;
@@ -1292,12 +1407,16 @@ fn score_host_lattice(
             };
             let a_row = sel_prev
                 .get(pid * rank..(pid + 1) * rank)
-                .with_context(|| format!("dflash: predecessor token {pid} out of sel_prev range"))?;
+                .with_context(|| {
+                    format!("dflash: predecessor token {pid} out of sel_prev range")
+                })?;
             for b in 0..k {
                 let nid = cand_ids[pos * k + b] as usize;
                 let b_row = sel_next
                     .get(nid * rank..(nid + 1) * rank)
-                    .with_context(|| format!("dflash: successor token {nid} out of sel_next range"))?;
+                    .with_context(|| {
+                        format!("dflash: successor token {nid} out of sel_next range")
+                    })?;
                 let dot: f32 = (0..rank).map(|r| (a_row[r] * h_row[r]) * b_row[r]).sum();
                 scores[base + a * k + b] = dot + unary[pos * k + b];
             }
@@ -1982,5 +2101,49 @@ mod tests {
         b.record(15, 2);
         assert!(!b.is_burst());
         assert_eq!(b.active_block(), 8);
+    }
+
+    #[test]
+    fn dflash_drafter_session_state_round_trip() {
+        let d2 = crate::config::Dflash2Config {
+            conv_kernel_size: 2,
+            conv_group_size: 2,
+            selector_rank: 4,
+            selector_top_k: 4,
+        };
+        let cfg = crate::builder::tests::cfg(Some(d2));
+        let tap_dim = cfg.fused_input_dim();
+        let mut w = crate::builder::tests::synth(&cfg);
+        let mut drafter = DflashDrafter::new(
+            cfg,
+            &mut w,
+            DrafterOptions {
+                max_context: 64,
+                min_bucket: 32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let taps = vec![0.05f32; 3 * tap_dim];
+        drafter.inject(&taps).unwrap();
+        drafter.record_history(&[10, 20, 30, 40, 50]);
+        drafter.notify_accepted(7, 7);
+        let (want_toks, _) = drafter.propose(7).unwrap();
+        let snap = drafter.export_session_state().expect("export drafter");
+        assert_eq!(snap.n_past, 3);
+        assert_eq!(snap.verbatim_history, vec![10, 20, 30, 40, 50]);
+
+        // Displace with a different sequence, then restore.
+        drafter.reset();
+        let other = vec![-0.11f32; 2 * tap_dim];
+        drafter.inject(&other).unwrap();
+        drafter.record_history(&[99, 98, 97]);
+        let _ = drafter.propose(99).unwrap();
+
+        assert!(drafter.restore_session_state(&snap));
+        assert_eq!(drafter.n_past(), 3);
+        let (got_toks, _) = drafter.propose(7).unwrap();
+        assert_eq!(got_toks, want_toks);
     }
 }

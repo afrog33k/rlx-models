@@ -83,6 +83,7 @@ pub mod qwen4exp {
     use rlx_qwen4exp::runner::Qwen4ExpRunner;
     use rlx_qwen4exp::{QWEN4_BOS_TOKEN_ID, QWEN4_IM_END_TOKEN_ID};
     use rlx_runtime::LmRunner;
+    use rlx_runtime::lm::SessionSnapshot;
     use rlx_text::ChatTemplate;
 
     const QWEN4_FALLBACK_TEMPLATE: &str = concat!(
@@ -106,10 +107,10 @@ pub mod qwen4exp {
         ids
     }
 
-    /// Wraps [`Qwen4ExpRunner`] so each new request resets the session state
-    /// before prefill (unless `--single-sequence` was selected, in which case
-    /// `reset()` fails explicitly on the second request rather than corrupting
-    /// `consumed` positions).
+    /// Wraps [`Qwen4ExpRunner`] so multi-turn [`rlx_serve::SingleEngine`]
+    /// requests reuse parked/cached prefixes via `export_session` /
+    /// `restore_session` / `continue_from_live`, falling back to `reset()` only
+    /// when a cold prefill starts from position 0 (or under `--single-sequence`).
     pub struct Qwen4ExpServeRunner {
         inner: Qwen4ExpRunner,
         used_once: bool,
@@ -121,6 +122,11 @@ pub mod qwen4exp {
                 inner,
                 used_once: false,
             }
+        }
+
+        #[cfg(test)]
+        pub fn inner(&self) -> &Qwen4ExpRunner {
+            &self.inner
         }
     }
 
@@ -145,6 +151,44 @@ pub mod qwen4exp {
             self.inner.prefill_logits(prompt_ids)
         }
 
+        fn prefill_logits_reusing(
+            &mut self,
+            prompt: &[u32],
+            snap: &SessionSnapshot,
+            reuse_len: usize,
+        ) -> Result<Vec<f32>> {
+            self.used_once = true;
+            self.inner.prefill_logits_reusing(prompt, snap, reuse_len)
+        }
+
+        fn export_session(&self) -> Option<SessionSnapshot> {
+            self.inner.export_session()
+        }
+
+        fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
+            self.inner.export_session_into(recycle)
+        }
+
+        fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
+            let ok = self.inner.restore_session(snap);
+            if ok {
+                self.used_once = true;
+            }
+            ok
+        }
+
+        fn continue_from_live(
+            &mut self,
+            prompt: &[u32],
+            live_len: usize,
+        ) -> Result<Option<Vec<f32>>> {
+            let out = self.inner.continue_from_live(prompt, live_len)?;
+            if out.is_some() {
+                self.used_once = true;
+            }
+            Ok(out)
+        }
+
         fn decode_logits(&mut self, token: u32) -> Result<Vec<f32>> {
             self.inner.decode_logits(token)
         }
@@ -160,6 +204,144 @@ pub mod qwen4exp {
             }
             self.used_once = true;
             self.inner.generate_greedy(prompt_ids, n_new, on_token)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use rlx_core::flow_util::WeightMapSource;
+        use rlx_core::weight_map::WeightMap;
+        use rlx_qwen3::SampleOpts;
+        use rlx_qwen4exp::config::{PleHash, Qwen4ExpConfig};
+        use rlx_qwen4exp::decode::ScanState;
+        use rlx_qwen4exp::ple::DensePleTable;
+        use rlx_qwen4exp::runner::RunnerOptions;
+        use rlx_qwen4exp::synth;
+        use rlx_runtime::Device;
+        use rlx_serve::engine::{Engine, GenRequest, SingleEngine, StreamItem};
+        use rlx_text::TokenizerHandle;
+
+        fn tiny_runner(cfg: &Qwen4ExpConfig) -> Qwen4ExpRunner {
+            let mut tensors = synth::synth_tensors(cfg, 19);
+            tensors.remove("per_layer_token_embd.weight");
+            let mut wm = WeightMap::from_tensors(tensors);
+            let rows = PleHash::derive(cfg, 0).padded_rows as usize;
+            let hd = cfg.ple_head_dim;
+            let ple = DensePleTable {
+                data: (0..rows * hd)
+                    .map(|i| ((i % 83) as f32 - 41.0) * 0.003)
+                    .collect(),
+                rows,
+                head_dim: hd,
+            };
+            let mut opts = RunnerOptions::new(Device::Cpu);
+            opts.cap = 32;
+            opts.scan = Some(ScanState::Portable);
+            Qwen4ExpRunner::from_source(cfg.clone(), &mut WeightMapSource(&mut wm), opts)
+                .expect("build tiny qwen4exp runner")
+                .with_ple_rows(Box::new(ple))
+        }
+
+        fn dummy_tokenizer() -> TokenizerHandle {
+            let raw = rlx_text::tokenizer::RawTokenizer::from_bytes(
+                br#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}}"#,
+            )
+            .expect("dummy tokenizer");
+            TokenizerHandle::from_raw(raw)
+        }
+
+        fn run_req(engine: &SingleEngine, prompt_ids: Vec<u32>, max_tokens: usize) -> Vec<u32> {
+            let req = GenRequest {
+                prompt_ids,
+                opts: SampleOpts::greedy(),
+                bias: vec![],
+                max_tokens,
+                stop_ids: vec![],
+                stop_strings: vec![],
+                want_logprobs: None,
+            };
+            let mut out = Vec::new();
+            engine.run(&req, &mut |item| {
+                if let StreamItem::Token { id, .. } = item {
+                    out.push(id);
+                } else if let StreamItem::Error(e) = item {
+                    panic!("SingleEngine error: {e}");
+                }
+                true
+            });
+            out
+        }
+
+        #[test]
+        fn qwen4exp_serve_single_engine_multiturn_park_restore_is_bit_exact() {
+            let cfg = synth::tiny_config(2048);
+            let serve_runner = Qwen4ExpServeRunner::new(tiny_runner(&cfg));
+            assert_eq!(serve_runner.inner().position(), 0);
+            let engine = SingleEngine::new(
+                Box::new(serve_runner),
+                dummy_tokenizer(),
+                None,
+                vec![],
+                "qwen4exp-tiny".to_string(),
+            );
+
+            // Turn 1 of Conv A.
+            let a_p1 = vec![11, 2048, 7];
+            let a_g1 = run_req(&engine, a_p1.clone(), 2);
+            assert_eq!(a_g1.len(), 2);
+
+            // Displace Conv A with Conv B (parks Conv A in untiered RAM park).
+            let _b_g1 = run_req(&engine, vec![50, 51, 52, 53], 2);
+            assert!(engine.has_parked_conversation());
+            assert_eq!(engine.park_stats().parks_saved, 1);
+
+            // Return to Conv A Turn 2 (restores Conv A from RAM park + parks Conv B).
+            let mut a_p2 = a_p1.clone();
+            a_p2.extend_from_slice(&a_g1);
+            a_p2.extend_from_slice(&[909, 31]);
+            let a_g2 = run_req(&engine, a_p2.clone(), 2);
+            assert_eq!(engine.park_stats().park_restores, 1);
+            assert_eq!(engine.park_stats().parks_saved, 2);
+
+            // Turn 3 of Conv A (same-prefix live continuation: skips park & restore!).
+            let mut a_p3 = a_p2.clone();
+            a_p3.extend_from_slice(&a_g2);
+            a_p3.extend_from_slice(&[5, 42]);
+            let a_g3 = run_req(&engine, a_p3.clone(), 2);
+            assert_eq!(engine.park_stats().live_continuations, 1);
+            assert_eq!(engine.park_stats().parks_saved, 2);
+
+            // Verify every single emitted token matches an unbroken Qwen4ExpRunner.
+            let mut oracle = tiny_runner(&cfg);
+            let mut want = Vec::new();
+            want.extend(oracle.generate_greedy(&a_p1, 2, |_| true).unwrap());
+            let mut logits = oracle.prefill_logits(&[909, 31]).unwrap();
+            let mut got2 = Vec::new();
+            for _ in 0..2 {
+                let tok = rlx_runtime::search::argmax_u32(&logits);
+                got2.push(tok);
+                logits = oracle.decode_logits(tok).unwrap();
+            }
+            want.extend_from_slice(&got2);
+            let mut logits = oracle.prefill_logits(&[5, 42]).unwrap();
+            let mut got3 = Vec::new();
+            for _ in 0..2 {
+                let tok = rlx_runtime::search::argmax_u32(&logits);
+                got3.push(tok);
+                logits = oracle.decode_logits(tok).unwrap();
+            }
+            want.extend_from_slice(&got3);
+
+            let mut got_all = Vec::new();
+            got_all.extend_from_slice(&a_g1);
+            got_all.extend_from_slice(&a_g2);
+            got_all.extend_from_slice(&a_g3);
+            assert_eq!(got_all, want);
+            engine.wait_prefault();
+            let st = engine.park_stats();
+            assert!(st.recycled_buf_returns > 0);
+            assert!(st.recycled_buf_hits > 0);
         }
     }
 }

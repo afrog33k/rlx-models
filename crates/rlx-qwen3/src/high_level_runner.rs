@@ -799,7 +799,7 @@ impl Qwen3Runner {
         let (kv, tokens) = g
             .export_cache()
             .ok_or_else(|| anyhow!("cache_prefix: no exportable cache after prefill"))?;
-        Ok(rlx_runtime::lm::SessionSnapshot { kv, tokens })
+        Ok(rlx_runtime::lm::SessionSnapshot::new(kv, tokens))
     }
 
     /// Generate reusing a cached prefix: restore `snap`, replay only the suffix
@@ -1042,7 +1042,7 @@ impl LmRunner for Qwen3Runner {
     fn export_session(&self) -> Option<rlx_runtime::lm::SessionSnapshot> {
         let g = self.generator.as_ref()?;
         let (kv, tokens) = g.export_cache()?;
-        Some(rlx_runtime::lm::SessionSnapshot { kv, tokens })
+        Some(rlx_runtime::lm::SessionSnapshot::new(kv, tokens))
     }
     fn restore_session(&mut self, snap: &rlx_runtime::lm::SessionSnapshot) -> bool {
         match self.generator.as_mut() {

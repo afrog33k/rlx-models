@@ -818,15 +818,15 @@ mod tests {
             Ok(self.onehot(self.next_tok()))
         }
         fn export_session(&self) -> Option<SessionSnapshot> {
-            Some(SessionSnapshot {
-                kv: rlx_runtime::kv_cache::LayerKvCache {
+            Some(SessionSnapshot::new(
+                rlx_runtime::kv_cache::LayerKvCache {
                     past_len: self.tokens.len(),
                     layers_k: vec![],
                     layers_v: vec![],
                     layers_kv_base: vec![],
                 },
-                tokens: self.tokens.clone(),
-            })
+                self.tokens.clone(),
+            ))
         }
         fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
             self.tokens = snap.tokens.clone();
