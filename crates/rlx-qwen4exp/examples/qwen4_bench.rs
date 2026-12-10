@@ -109,6 +109,7 @@ fn run_prefill_only_chunk(
             argmax_logits: false,
             last_row_logits: true,
             tap_layers: Vec::new(),
+            ..Default::default()
         },
     )?;
     let mut compiled = rlx_core::flow_util::compile_built(built, device)?;
@@ -267,10 +268,7 @@ fn main() -> Result<()> {
             "--mtp" => mtp = Some(args.next().context("--mtp requires a path")?),
             "--dflash" => dflash = Some(args.next().context("--dflash requires a path")?),
             "--mtp-k" => {
-                mtp_k = args
-                    .next()
-                    .context("--mtp-k requires a number")?
-                    .parse()?;
+                mtp_k = args.next().context("--mtp-k requires a number")?.parse()?;
                 if mtp_k == 0 {
                     bail!("--mtp-k must be >= 1");
                 }

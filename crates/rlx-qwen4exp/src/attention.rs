@@ -37,17 +37,18 @@
 //! The score scale is the default `head_dim^-0.5`, which `Op::Attention`
 //! applies itself, so `score_scale` stays `None`.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rlx_flow::Emit;
 use rlx_ir::hir::HirMut;
-use rlx_ir::op::{MaskKind, Op};
+use rlx_ir::number_format::{FloatFormat, FormatScaling};
+use rlx_ir::op::{Activation, BinaryOp, MaskKind, Op, ReduceOp};
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
 use crate::common::{
-    OP_PER_HEAD_RMS_ROPE, ensure_qwen4_fused_ops_registered, linear, rms_gamma, sigmoid,
+    OP_PER_HEAD_RMS_ROPE, ensure_qwen4_fused_ops_registered, linear, rms_gamma, scalar, sigmoid,
 };
 use crate::config::Qwen4ExpConfig;
-use crate::indexer::{QsaDims, emit_qsa_bias};
+use crate::indexer::{QsaCacheIn, QsaCacheOut, QsaDims, emit_qsa_bias, emit_qsa_cached_bias};
 
 /// The key/value cache a gated-attention layer reads at decode.
 ///
@@ -77,6 +78,23 @@ pub struct AttnCache {
 /// produce NaN, large enough to vanish under softmax.
 const MASK_PENALTY: f32 = -1.0e30;
 
+/// KV cache storage precision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvQuantMode {
+    #[default]
+    F32,
+    /// Symmetric per-group-of-64 `int8` codes with IEEE `f16` scales.
+    Int8,
+}
+
+/// Group size along `head_dim` for symmetric `int8` KV quantization.
+///
+/// Matches Basalt's `KV_Q8_GROUP = 64` for `head_dim = 256` while gracefully
+/// handling narrow synthetic test heads (e.g. `head_dim = 8`).
+pub fn kv_group_size(head_dim: usize) -> usize {
+    head_dim.clamp(1, 64)
+}
+
 /// The new token's cache row, to be written back by the caller.
 #[derive(Debug, Clone, Copy)]
 pub struct AttnCacheOut {
@@ -84,6 +102,63 @@ pub struct AttnCacheOut {
     /// and rotating on read would need the whole cache re-rotated every step.
     pub k: HirNodeId,
     pub v: HirNodeId,
+}
+
+/// Symmetric `int8` KV cache prefix inputs for one gated-attention layer.
+#[derive(Debug, Clone, Copy)]
+pub struct Int8KvCacheIn {
+    /// `[1, cap, n_kv_heads · head_dim]` (`DType::I8`).
+    pub k_q: HirNodeId,
+    /// `[1, cap, n_kv_heads · head_dim]` (`DType::I8`).
+    pub v_q: HirNodeId,
+    /// `[1, cap, n_kv_heads · (head_dim / group_size)]` (`DType::F16`).
+    pub k_scale: HirNodeId,
+    /// `[1, cap, n_kv_heads · (head_dim / group_size)]` (`DType::F16`).
+    pub v_scale: HirNodeId,
+    pub group_size: usize,
+    pub mask: HirNodeId,
+    pub cap: usize,
+}
+
+/// Newly quantized `int8` KV rows emitted for one gated-attention step.
+#[derive(Debug, Clone, Copy)]
+pub struct Int8KvCacheOut {
+    pub k_q: HirNodeId,
+    pub v_q: HirNodeId,
+    pub k_scale: HirNodeId,
+    pub v_scale: HirNodeId,
+}
+
+/// Unified cache input for [`emit_attention_longctx`].
+#[derive(Debug, Clone, Copy)]
+pub enum AttnKvIn {
+    F32(AttnCache),
+    Int8(Int8KvCacheIn),
+}
+
+impl AttnKvIn {
+    pub fn mask(&self) -> HirNodeId {
+        match self {
+            Self::F32(c) => c.mask,
+            Self::Int8(c) => c.mask,
+        }
+    }
+
+    pub fn cap(&self) -> usize {
+        match self {
+            Self::F32(c) => c.cap,
+            Self::Int8(c) => c.cap,
+        }
+    }
+}
+
+/// Result of [`emit_attention_longctx`].
+#[derive(Debug, Clone, Copy)]
+pub struct LongCtxAttnOut {
+    pub out: HirNodeId,
+    pub f32_kv: Option<AttnCacheOut>,
+    pub int8_kv: Option<Int8KvCacheOut>,
+    pub qsa: Option<QsaCacheOut>,
 }
 
 /// Static shape/hyper-parameters of one gated-attention layer.
@@ -269,6 +344,127 @@ pub fn emit_attention_with_cache_opts(
     )
 }
 
+fn quantize_kv_int8(
+    emit: &mut Emit<'_>,
+    tag: &str,
+    x: HirNodeId,
+    s: usize,
+    nkv: usize,
+    hd: usize,
+    group_size: usize,
+) -> (HirNodeId, HirNodeId, HirNodeId) {
+    let f = DType::F32;
+    let groups = hd / group_size;
+    let rows = s * nkv * groups;
+    let inv_127 = scalar(emit, &format!("{tag}.inv127"), 1.0 / 127.0);
+    let tiny = scalar(emit, &format!("{tag}.tiny"), 1.0e-30);
+    let one = scalar(emit, &format!("{tag}.one"), 1.0);
+    let qmin = scalar(emit, &format!("{tag}.qmin"), -127.0);
+    let qmax = scalar(emit, &format!("{tag}.qmax"), 127.0);
+
+    let mut gb = HirMut::new(emit.hir());
+    let x2 = gb.reshape_(x, vec![rows as i64, group_size as i64]);
+    let abs_x = gb.add_node(
+        Op::Activation(Activation::Abs),
+        vec![x2],
+        Shape::new(&[rows, group_size], f),
+    );
+    let amax = gb.add_node(
+        Op::Reduce {
+            op: ReduceOp::Max,
+            axes: vec![1],
+            keep_dim: true,
+        },
+        vec![abs_x],
+        Shape::new(&[rows, 1], f),
+    );
+    let scale_raw = gb.mul(amax, inv_127);
+    let scale_val = gb.add_node(
+        Op::RoundToFormat {
+            format: FloatFormat::F16,
+            scaling: FormatScaling::None,
+        },
+        vec![scale_raw],
+        Shape::new(&[rows, 1], f),
+    );
+    let safe_scale = gb.add_node(
+        Op::Binary(BinaryOp::Max),
+        vec![scale_val, tiny],
+        Shape::new(&[rows, 1], f),
+    );
+    let inv_scale = gb.add_node(
+        Op::Binary(BinaryOp::Div),
+        vec![one, safe_scale],
+        Shape::new(&[rows, 1], f),
+    );
+    let scaled = gb.mul(x2, inv_scale);
+    let rounded = gb.add_node(
+        Op::Activation(Activation::Round),
+        vec![scaled],
+        Shape::new(&[rows, group_size], f),
+    );
+    let ge_min = gb.add_node(
+        Op::Binary(BinaryOp::Max),
+        vec![rounded, qmin],
+        Shape::new(&[rows, group_size], f),
+    );
+    let clamped = gb.add_node(
+        Op::Binary(BinaryOp::Min),
+        vec![ge_min, qmax],
+        Shape::new(&[rows, group_size], f),
+    );
+    let q_f32 = gb.reshape_(clamped, vec![1, s as i64, (nkv * hd) as i64]);
+    let q_i8 = gb.add_node(
+        Op::Cast { to: DType::I8 },
+        vec![q_f32],
+        Shape::new(&[1, s, nkv * hd], DType::I8),
+    );
+    let q_deq_f32 = gb.add_node(
+        Op::Cast { to: DType::F32 },
+        vec![q_i8],
+        Shape::new(&[1, s, nkv * hd], f),
+    );
+    let q_deq2 = gb.reshape_(q_deq_f32, vec![rows as i64, group_size as i64]);
+    let deq2 = gb.mul(q_deq2, scale_val);
+    let deq_f32 = gb.reshape_(deq2, vec![1, s as i64, (nkv * hd) as i64]);
+
+    let scale_flat = gb.reshape_(scale_val, vec![1, s as i64, (nkv * groups) as i64]);
+    let scale_f16 = gb.add_node(
+        Op::Cast { to: DType::F16 },
+        vec![scale_flat],
+        Shape::new(&[1, s, nkv * groups], DType::F16),
+    );
+    (q_i8, scale_f16, deq_f32)
+}
+
+fn dequantize_kv_int8(
+    gb: &mut HirMut<'_>,
+    q_i8: HirNodeId,
+    scale_f16: HirNodeId,
+    seq_len: usize,
+    nkv: usize,
+    hd: usize,
+    group_size: usize,
+) -> HirNodeId {
+    let f = DType::F32;
+    let groups = hd / group_size;
+    let rows = seq_len * nkv * groups;
+    let q_f32 = gb.add_node(
+        Op::Cast { to: DType::F32 },
+        vec![q_i8],
+        Shape::new(&[1, seq_len, nkv * hd], f),
+    );
+    let s_f32 = gb.add_node(
+        Op::Cast { to: DType::F32 },
+        vec![scale_f16],
+        Shape::new(&[1, seq_len, nkv * groups], f),
+    );
+    let q2 = gb.reshape_(q_f32, vec![rows as i64, group_size as i64]);
+    let s2 = gb.reshape_(s_f32, vec![rows as i64, 1]);
+    let deq2 = gb.mul(q2, s2);
+    gb.reshape_(deq2, vec![1, seq_len as i64, (nkv * hd) as i64])
+}
+
 /// [`emit_attention_with_cache_opts`] accepting an optional pre-built
 /// `cached_bias` (from [`build_cached_chunk_bias`]) so decode graphs with many
 /// attention layers share one bias tensor instead of recomputing it per layer.
@@ -286,28 +482,78 @@ pub fn emit_attention_with_cache_and_bias_opts(
     rocm_fused_ops: bool,
 ) -> Result<(HirNodeId, Option<AttnCacheOut>)> {
     if cache.is_some() && qsa.is_some_and(|q| !q.is_dense() || q.force_emit) {
-        anyhow::bail!(
+        bail!(
             "qwen4exp: the QSA indexer cannot run against a key/value cache — \
              its blocks are groups of {} consecutive cells and a cached decode \
              appends out of order. Only the dense short-circuit is cached.",
             qsa.map(|q| q.ratio).unwrap_or(0)
         );
     }
+    let res = emit_attention_longctx(
+        emit,
+        prefix,
+        x,
+        cos,
+        sin,
+        d,
+        qsa,
+        None,
+        cache.map(AttnKvIn::F32),
+        shared_cached_bias,
+        rocm_fused_ops,
+    )?;
+    Ok((res.out, res.f32_kv))
+}
+
+/// Emit gated GQA attention supporting optional cached sparse QSA selection
+/// (`qsa_cache`) and optional symmetric `int8` KV cache (`AttnKvIn::Int8`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_attention_longctx(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    x: HirNodeId,
+    cos: HirNodeId,
+    sin: HirNodeId,
+    d: AttnDims,
+    qsa: Option<QsaDims>,
+    qsa_cache: Option<QsaCacheIn>,
+    kv_cache: Option<AttnKvIn>,
+    shared_cached_bias: Option<HirNodeId>,
+    rocm_fused_ops: bool,
+) -> Result<LongCtxAttnOut> {
     let f = DType::F32;
     let (s, si) = (d.seq, d.seq as i64);
     let (nh, nkv, hd) = (d.n_heads, d.n_kv_heads, d.head_dim);
     let q_dim = nh * hd;
 
+    if let Some(AttnKvIn::Int8(c)) = kv_cache
+        && (c.group_size == 0 || !hd.is_multiple_of(c.group_size))
+    {
+        bail!(
+            "qwen4exp: head_dim ({hd}) must be divisible by int8 KV group_size ({})",
+            c.group_size
+        );
+    }
+
     // The indexer reads the same block input as q/k/v, so it must run before
     // anything consumes `x`.
-    let bias = match qsa {
-        Some(q) if cache.is_none() => emit_qsa_bias(emit, prefix, x, cos, sin, q, nh)?,
-        _ => None,
+    let (prefill_bias, cached_qsa_bias, qsa_out) = match (qsa, qsa_cache, kv_cache) {
+        (Some(q), None, None) => (emit_qsa_bias(emit, prefix, x, cos, sin, q, nh)?, None, None),
+        (Some(q), Some(qc), Some(_)) => {
+            let (qb, qo) = emit_qsa_cached_bias(emit, prefix, x, cos, sin, q, nh, qc)?;
+            (None, Some(qb), Some(qo))
+        }
+        (None, Some(_), _) => bail!("qwen4exp: qsa_cache provided without QsaDims"),
+        (_, Some(_), None) => bail!("qwen4exp: qsa_cache requires a KV cache"),
+        _ => (None, None, None),
     };
 
-    let cached_bias = match (shared_cached_bias, cache.filter(|_| s > 1)) {
-        (Some(b), Some(_)) => Some(b),
-        (None, Some(c)) => Some(build_cached_chunk_bias(emit, c.mask, c.cap, s, nh)),
+    let cached_bias = match (cached_qsa_bias, shared_cached_bias, kv_cache) {
+        (Some(qb), _, Some(_)) => Some(qb),
+        (None, Some(b), Some(_)) if s > 1 => Some(b),
+        (None, None, Some(c)) if s > 1 => {
+            Some(build_cached_chunk_bias(emit, c.mask(), c.cap(), s, nh))
+        }
         _ => None,
     };
 
@@ -424,34 +670,68 @@ pub fn emit_attention_with_cache_and_bias_opts(
         (q_rot, k_rot, gate_packed, v_packed)
     };
 
-    let mut gb = HirMut::new(emit.hir());
-
     // With a cache, attend over `[prefix | these tokens]`.
-    let (k_seq, v_seq, cache_out) = match cache {
-        Some(c) => (
-            gb.concat_(vec![c.k, k_rot], 1),
-            gb.concat_(vec![c.v, v_packed], 1),
-            Some(AttnCacheOut {
-                k: k_rot,
-                v: v_packed,
-            }),
-        ),
-        None => (k_rot, v_packed, None),
+    let (k_seq, v_seq, f32_kv, int8_kv) = match kv_cache {
+        Some(AttnKvIn::F32(c)) => {
+            let mut gb = HirMut::new(emit.hir());
+            (
+                gb.concat_(vec![c.k, k_rot], 1),
+                gb.concat_(vec![c.v, v_packed], 1),
+                Some(AttnCacheOut {
+                    k: k_rot,
+                    v: v_packed,
+                }),
+                None,
+            )
+        }
+        Some(AttnKvIn::Int8(c)) => {
+            let (k_q, k_scale, k_cur_deq) = quantize_kv_int8(
+                emit,
+                &format!("{prefix}.kv_q8_k"),
+                k_rot,
+                s,
+                nkv,
+                hd,
+                c.group_size,
+            );
+            let (v_q, v_scale, v_cur_deq) = quantize_kv_int8(
+                emit,
+                &format!("{prefix}.kv_q8_v"),
+                v_packed,
+                s,
+                nkv,
+                hd,
+                c.group_size,
+            );
+            let mut gb = HirMut::new(emit.hir());
+            let k_pre = dequantize_kv_int8(&mut gb, c.k_q, c.k_scale, c.cap, nkv, hd, c.group_size);
+            let v_pre = dequantize_kv_int8(&mut gb, c.v_q, c.v_scale, c.cap, nkv, hd, c.group_size);
+            (
+                gb.concat_(vec![k_pre, k_cur_deq], 1),
+                gb.concat_(vec![v_pre, v_cur_deq], 1),
+                None,
+                Some(Int8KvCacheOut {
+                    k_q,
+                    v_q,
+                    k_scale,
+                    v_scale,
+                }),
+            )
+        }
+        None => (k_rot, v_packed, None, None),
     };
 
+    let mut gb = HirMut::new(emit.hir());
     let factor = nh / nkv.max(1);
     let k_full = repeat_kv(&mut gb, k_seq, nkv, hd, factor);
     let v_full = repeat_kv(&mut gb, v_seq, nkv, hd, factor);
 
     let attn_shape = Shape::new(&[1, s, q_dim], f);
-    let y = match (bias, cache, cached_bias) {
-        // A chunk of several tokens must be causal *among itself* as well as
-        // masked over the prefix, which a per-key `[1, key_len]` row cannot
-        // express — so chunk > 1 gets a real `[1, nh, chunk, key_len]` bias.
+    let y = match (prefill_bias, kv_cache, cached_bias) {
+        // Cached QSA or chunk > 1 uses explicit `[1, nh, s, cap + s]` bias.
         (_, Some(_), Some(b)) => gb.attention_bias(q_rot, k_full, v_full, b, nh, hd, attn_shape),
-        // One query is causal over everything already stored, so the per-key
-        // validity row is the whole mask.
-        (_, Some(c), None) => gb.attention(q_rot, k_full, v_full, c.mask, nh, hd, attn_shape),
+        // Single-token dense decode uses per-key validity row `[1, cap + 1]`.
+        (_, Some(c), None) => gb.attention(q_rot, k_full, v_full, c.mask(), nh, hd, attn_shape),
         (Some(bias), None, _) => gb.attention_bias(q_rot, k_full, v_full, bias, nh, hd, attn_shape),
         (None, None, _) => gb.add_node(
             Op::Attention {
@@ -474,5 +754,10 @@ pub fn emit_attention_with_cache_and_bias_opts(
 
     let out = linear(emit, &format!("{prefix}.attn_output.weight"), gated2d)?;
     let mut gb = HirMut::new(emit.hir());
-    Ok((gb.reshape_(out, vec![1, si, d.hidden as i64]), cache_out))
+    Ok(LongCtxAttnOut {
+        out: gb.reshape_(out, vec![1, si, d.hidden as i64]),
+        f32_kv,
+        int8_kv,
+        qsa: qsa_out,
+    })
 }

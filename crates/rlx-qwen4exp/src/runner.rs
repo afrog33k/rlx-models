@@ -75,6 +75,7 @@ use rlx_core::flow_util::compile_built;
 use rlx_flow::WeightSource;
 use rlx_runtime::{CompiledGraph, Device, LmRunner};
 
+use crate::attention::KvQuantMode;
 use crate::config::{PleHash, Qwen4ExpConfig};
 use crate::decode::{
     DecodeNames, DecodeSession, DecodeStepOpts, LAST_ROW_INPUT, ScanState,
@@ -179,6 +180,11 @@ pub struct RunnerOptions {
     /// decode graph instead of copying the full vocab logits vector back to
     /// host, enabling the Paiton `r2.2` 4-bit LM-head screen + exact Q6_K verify.
     pub argmax_decode: bool,
+    /// Enable the position-ordered QSA indexer key cache so `cap` can exceed
+    /// `indexer_budget`.
+    pub qsa_long_ctx: bool,
+    /// KV cache storage precision (`F32` or `Int8`).
+    pub kv_quant: KvQuantMode,
 }
 
 impl RunnerOptions {
@@ -197,7 +203,31 @@ impl RunnerOptions {
             mtp: None,
             mtp_k: 1,
             argmax_decode: false,
+            qsa_long_ctx: false,
+            kv_quant: KvQuantMode::F32,
         }
+    }
+
+    /// Enable position-ordered QSA long-context caching (`cap > indexer_budget`).
+    pub fn qsa_long_ctx(mut self, yes: bool) -> Self {
+        self.qsa_long_ctx = yes;
+        self
+    }
+
+    /// Set the KV cache storage precision.
+    pub fn kv_quant(mut self, mode: KvQuantMode) -> Self {
+        self.kv_quant = mode;
+        self
+    }
+
+    /// Enable symmetric `int8` KV cache storage.
+    pub fn kv_int8(mut self, yes: bool) -> Self {
+        self.kv_quant = if yes {
+            KvQuantMode::Int8
+        } else {
+            KvQuantMode::F32
+        };
+        self
     }
 
     /// Read the n-gram table from `path` rather than from the model file.
@@ -354,7 +384,9 @@ impl WeightSource for FallbackWeightSource<'_> {
         match self.primary.take(key, transpose) {
             Ok(v) => Ok(v),
             Err(primary_err) => self.fallback.take(key, transpose).map_err(|fallback_err| {
-                anyhow::anyhow!("{primary_err}; fallback source also missed `{key}`: {fallback_err}")
+                anyhow::anyhow!(
+                    "{primary_err}; fallback source also missed `{key}`: {fallback_err}"
+                )
             }),
         }
     }
@@ -451,6 +483,8 @@ impl Qwen4ExpRunner {
             && rocm_fused_ops
             && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
         let resident_kv = scan == ScanState::InPlace
+            && !opts.qsa_long_ctx
+            && opts.kv_quant == KvQuantMode::F32
             && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
         let dec_opts = DecodeStepOpts {
             host_embed: opts.host_embed,
@@ -461,6 +495,8 @@ impl Qwen4ExpRunner {
             argmax_logits: use_gpu_argmax,
             last_row_logits: false,
             tap_layers: Vec::new(),
+            qsa_long_ctx: opts.qsa_long_ctx,
+            kv_quant: opts.kv_quant,
         };
         let pre_opts = DecodeStepOpts {
             host_embed: opts.host_embed,
@@ -471,6 +507,8 @@ impl Qwen4ExpRunner {
             argmax_logits: false,
             last_row_logits: opts.mtp.is_none(),
             tap_layers: Vec::new(),
+            qsa_long_ctx: opts.qsa_long_ctx,
+            kv_quant: opts.kv_quant,
         };
 
         let mut me = {
@@ -544,9 +582,7 @@ impl Qwen4ExpRunner {
             let mtp_cfg = Qwen4ExpConfig::from_gguf_path(mtp_path)
                 .with_context(|| format!("qwen4exp: reading MTP metadata from {mtp_path:?}"))?;
             if mtp_cfg.num_nextn_predict_layers == 0 {
-                bail!(
-                    "qwen4exp: MTP checkpoint {mtp_path:?} declares nextn_predict_layers = 0"
-                );
+                bail!("qwen4exp: MTP checkpoint {mtp_path:?} declares nextn_predict_layers = 0");
             }
             if mtp_cfg.num_hidden_layers != me.cfg.num_hidden_layers
                 || mtp_cfg.hidden_size != me.cfg.hidden_size
@@ -577,6 +613,8 @@ impl Qwen4ExpRunner {
                 argmax_logits: false,
                 last_row_logits: false,
                 tap_layers: Vec::new(),
+                qsa_long_ctx: opts.qsa_long_ctx,
+                kv_quant: opts.kv_quant,
             };
             let mut verify_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
                 .with_context(|| format!("qwen4exp: re-opening {path:?} for MTP verify"))?;
@@ -618,35 +656,41 @@ impl Qwen4ExpRunner {
                 compile_built(headv_model, opts.device)
             })?;
 
-            let mut mtp_loader = rlx_core::weight_loader::GgufLoader::from_file(path_str(mtp_path)?)
-                .with_context(|| format!("qwen4exp: opening MTP weights {mtp_path:?}"))?;
+            let mut mtp_loader =
+                rlx_core::weight_loader::GgufLoader::from_file(path_str(mtp_path)?)
+                    .with_context(|| format!("qwen4exp: opening MTP weights {mtp_path:?}"))?;
             mtp_loader.include_mtp(true);
             let mut mtp_trunk_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
                 .with_context(|| format!("qwen4exp: re-opening {path:?} for MTP shared weights"))?;
             let mtp_has_next_h = mtp_k > 1;
             let mtp_model =
                 with_weight_source(&mtp_cfg, &mut mtp_loader, opts.packed, |mtp_src| {
-                    with_weight_source(&me.cfg, mtp_trunk_loader.as_mut(), opts.packed, |trunk_src| {
-                        let mut merged = FallbackWeightSource {
-                            primary: mtp_src,
-                            fallback: trunk_src,
-                        };
-                        if mtp_has_next_h {
-                            build_qwen4exp_mtp_step_flow_with(
-                                &mtp_cfg,
-                                &mut merged,
-                                1,
-                                opts.host_embed,
-                            )
-                        } else {
-                            build_qwen4exp_mtp_logits_flow_with(
-                                &mtp_cfg,
-                                &mut merged,
-                                1,
-                                opts.host_embed,
-                            )
-                        }
-                    })
+                    with_weight_source(
+                        &me.cfg,
+                        mtp_trunk_loader.as_mut(),
+                        opts.packed,
+                        |trunk_src| {
+                            let mut merged = FallbackWeightSource {
+                                primary: mtp_src,
+                                fallback: trunk_src,
+                            };
+                            if mtp_has_next_h {
+                                build_qwen4exp_mtp_step_flow_with(
+                                    &mtp_cfg,
+                                    &mut merged,
+                                    1,
+                                    opts.host_embed,
+                                )
+                            } else {
+                                build_qwen4exp_mtp_logits_flow_with(
+                                    &mtp_cfg,
+                                    &mut merged,
+                                    1,
+                                    opts.host_embed,
+                                )
+                            }
+                        },
+                    )
                 })?;
             let mtp_compiled = rlx_runtime::with_param_sharing_scope(&me.scope, || {
                 compile_built(mtp_model, opts.device)
@@ -723,6 +767,8 @@ impl Qwen4ExpRunner {
         let cap = Self::resolve_cap(&cfg, &opts)?;
         let scan = resolve_scan(&opts);
         let resident_kv = scan == ScanState::InPlace
+            && !opts.qsa_long_ctx
+            && opts.kv_quant == KvQuantMode::F32
             && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
         let mut split = SplitMergedSource::new(&cfg, weights);
         let built = build_qwen4exp_step_flow_with_rocm_fused(
@@ -741,6 +787,8 @@ impl Qwen4ExpRunner {
                 argmax_logits: false,
                 last_row_logits: false,
                 tap_layers: Vec::new(),
+                qsa_long_ctx: opts.qsa_long_ctx,
+                kv_quant: opts.kv_quant,
             },
             crate::common::qwen4_fused_ops_for(opts.device),
             crate::common::qwen4_rocm_fused_ops_for(opts.device),
@@ -775,6 +823,8 @@ impl Qwen4ExpRunner {
         let cap = Self::resolve_cap(&cfg, &opts)?;
         let scan = resolve_scan(&opts);
         let resident_kv = scan == ScanState::InPlace
+            && !opts.qsa_long_ctx
+            && opts.kv_quant == KvQuantMode::F32
             && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
         let mut split_dec = SplitMergedSource::new(&cfg, decode_weights);
         let fused_gpu_ops = crate::common::qwen4_fused_ops_for(opts.device);
@@ -795,6 +845,8 @@ impl Qwen4ExpRunner {
                 argmax_logits: false,
                 last_row_logits: false,
                 tap_layers: Vec::new(),
+                qsa_long_ctx: opts.qsa_long_ctx,
+                kv_quant: opts.kv_quant,
             },
             fused_gpu_ops,
             rocm_fused_ops,
@@ -816,14 +868,17 @@ impl Qwen4ExpRunner {
                 argmax_logits: false,
                 last_row_logits: true,
                 tap_layers: Vec::new(),
+                qsa_long_ctx: opts.qsa_long_ctx,
+                kv_quant: opts.kv_quant,
             },
             fused_gpu_ops,
             rocm_fused_ops,
         )?;
         let scope = next_param_scope(Path::new("sources"));
         let mut me = Self::assemble(cfg, &opts, cap, decode, 1, &scope)?;
-        let compiled =
-            rlx_runtime::with_param_sharing_scope(&me.scope, || compile_built(pmodel, opts.device))?;
+        let compiled = rlx_runtime::with_param_sharing_scope(&me.scope, || {
+            compile_built(pmodel, opts.device)
+        })?;
         me.prefill = Some(Graph { compiled, chunk });
         me.prefill_layout = Some(plarge);
         Ok(me)
@@ -867,6 +922,11 @@ impl Qwen4ExpRunner {
     /// scan is [`ScanState::InPlace`].
     pub fn state_bytes(&self) -> usize {
         self.session.state_bytes()
+    }
+
+    /// Host-side attention K/V cache footprint in bytes across all indexed layers.
+    pub fn kv_cache_bytes(&self) -> usize {
+        self.session.kv_cache_bytes()
     }
 
     /// Cumulative PLE lookup & transfer telemetry.
@@ -1304,7 +1364,7 @@ impl Qwen4ExpRunner {
         if cap == 0 {
             bail!("qwen4exp: capacity must be > 0");
         }
-        if !cfg.qsa_is_dense(cap + max_chunk) {
+        if !opts.qsa_long_ctx && !cfg.qsa_is_dense(cap + max_chunk) {
             bail!(
                 "qwen4exp: a capacity of {cap} with a max step chunk of {max_chunk} \
                  reaches {} positions, past indexer_budget = {}",
@@ -1391,17 +1451,19 @@ impl Qwen4ExpRunner {
     fn step_on(&mut self, which: StepGraph, tokens: &[u32]) -> Result<Vec<f32>> {
         let chunk = match which {
             StepGraph::Decode => self.decode.chunk,
-            StepGraph::Prefill => self
-                .prefill
-                .as_ref()
-                .expect("chunked prefill step without a graph")
-                .chunk,
-            StepGraph::Verify => self
-                .mtp
-                .as_ref()
-                .expect("verify step without MTP")
-                .verify
-                .chunk,
+            StepGraph::Prefill => {
+                self.prefill
+                    .as_ref()
+                    .expect("chunked prefill step without a graph")
+                    .chunk
+            }
+            StepGraph::Verify => {
+                self.mtp
+                    .as_ref()
+                    .expect("verify step without MTP")
+                    .verify
+                    .chunk
+            }
         };
         let real = tokens.len();
         if real == 0 || real > chunk {
@@ -1498,7 +1560,9 @@ impl Qwen4ExpRunner {
                             .compiled
                             .set_gpu_handle_feed(cn, self.layout.gdn_conv_out_indices[gi])
                     {
-                        bail!("qwen4exp: resident GPU GDN conv binding failed on linear layer {gi}");
+                        bail!(
+                            "qwen4exp: resident GPU GDN conv binding failed on linear layer {gi}"
+                        );
                     }
                 }
                 for pi in 0..self.names.ple.len() {
@@ -1530,28 +1594,30 @@ impl Qwen4ExpRunner {
             StepGraph::Verify => &mut self.mtp.as_mut().expect("verify step without MTP").verify,
         };
 
-        let mut inputs: Vec<(&str, &[f32])> = vec![
-            ("input_ids", ids.as_slice()),
-            (ROPE_COS_INPUT, cos.as_slice()),
-            (ROPE_SIN_INPUT, sin.as_slice()),
-        ];
-        if use_last_row {
-            inputs.push((LAST_ROW_INPUT, last_row_buf.as_slice()));
-        }
-        if let Some(embeds) = host_embeds.as_ref() {
-            inputs.push(("inputs_embeds", embeds.as_slice()));
-        }
-        for (name, buf) in &ple_bufs {
-            inputs.push((name.as_str(), buf.as_slice()));
-        }
-        inputs.extend(self.session.inputs_for_resident(
-            &self.cfg,
-            &self.names,
-            !use_resident_kv,
-            !use_resident_conv,
-        ));
-
         let out = if use_resident_kv || use_resident_conv {
+            if self.session.layout.qsa_long_ctx {
+                self.session.prepare_qsa_step(&self.cfg)?;
+            }
+            let mut inputs: Vec<(&str, &[f32])> = vec![
+                ("input_ids", ids.as_slice()),
+                (ROPE_COS_INPUT, cos.as_slice()),
+                (ROPE_SIN_INPUT, sin.as_slice()),
+            ];
+            if use_last_row {
+                inputs.push((LAST_ROW_INPUT, last_row_buf.as_slice()));
+            }
+            if let Some(embeds) = host_embeds.as_ref() {
+                inputs.push(("inputs_embeds", embeds.as_slice()));
+            }
+            for (name, buf) in &ple_bufs {
+                inputs.push((name.as_str(), buf.as_slice()));
+            }
+            inputs.extend(self.session.inputs_for_resident(
+                &self.cfg,
+                &self.names,
+                !use_resident_kv,
+                !use_resident_conv,
+            ));
             let write_pos = self.session.position();
             let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
             let outs = graph.compiled.run_read_outputs(&inputs, Some(&[0]));
@@ -1564,12 +1630,22 @@ impl Qwen4ExpRunner {
             }
             out
         } else {
-            let packed = graph
-                .compiled
-                .run(&inputs)
-                .pop()
-                .ok_or_else(|| anyhow::anyhow!("qwen4exp: the step graph produced no output"))?;
-            self.session.commit(&packed)?.to_vec()
+            let mut extra_inputs: Vec<(&str, &[f32])> = vec![
+                ("input_ids", ids.as_slice()),
+                (ROPE_COS_INPUT, cos.as_slice()),
+                (ROPE_SIN_INPUT, sin.as_slice()),
+            ];
+            if use_last_row {
+                extra_inputs.push((LAST_ROW_INPUT, last_row_buf.as_slice()));
+            }
+            if let Some(embeds) = host_embeds.as_ref() {
+                extra_inputs.push(("inputs_embeds", embeds.as_slice()));
+            }
+            for (name, buf) in &ple_bufs {
+                extra_inputs.push((name.as_str(), buf.as_slice()));
+            }
+            self.session
+                .run_step(&self.cfg, &self.names, &mut graph.compiled, &extra_inputs)?
         };
 
         for &t in &toks[..real] {
@@ -1622,7 +1698,10 @@ pub(crate) fn path_str(p: &Path) -> Result<&str> {
 
 /// Probe sibling split GGUF shards (`-00001-of-000NN.gguf` -> `-00002-of-000NN.gguf`, …)
 /// for [`PLE_TABLE_TENSOR`] when shard 1 does not carry it directly.
-pub(crate) fn discover_split_ple_shard(first_shard: &Path, head_dim: usize) -> Option<std::path::PathBuf> {
+pub(crate) fn discover_split_ple_shard(
+    first_shard: &Path,
+    head_dim: usize,
+) -> Option<std::path::PathBuf> {
     let name = first_shard.file_name()?.to_str()?;
     let stem = name.strip_suffix(".gguf")?;
     let of_pos = stem.rfind("-of-")?;

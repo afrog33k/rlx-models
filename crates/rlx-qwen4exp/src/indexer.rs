@@ -147,6 +147,151 @@ impl QsaDims {
     }
 }
 
+/// Cached position-ordered indexer inputs for incremental QSA (`cap > budget`).
+#[derive(Debug, Clone, Copy)]
+pub struct QsaCacheIn {
+    /// `[1, max_blocks_past, head_dim]` — already pooled, normed, and rotated block keys.
+    pub pooled: HirNodeId,
+    /// `[1, ratio - 1, head_dim]` — right-aligned raw trailing keys before this chunk.
+    pub tail: HirNodeId,
+    /// `[seq, max_blocks_past + new_blocks_max]` — 1.0 where block is complete and visible.
+    pub block_mask: HirNodeId,
+    /// `[new_blocks_max * ratio]` — indices into `[tail; k_raw]` for newly completed blocks.
+    pub block_gather: HirNodeId,
+    /// `[new_blocks_max, rope_width]` — M-RoPE cos table at newly completed block starts.
+    pub cos_blocks: HirNodeId,
+    /// `[new_blocks_max, rope_width]` — M-RoPE sin table at newly completed block starts.
+    pub sin_blocks: HirNodeId,
+    /// `[new_blocks_max, ratio]` — `k_seq` indices for newly completed blocks.
+    pub new_block_kseq: HirNodeId,
+    /// `[seq, ratio - 1]` — `k_seq` indices for each query's trailing `< ratio` tokens.
+    pub tail_idx: HirNodeId,
+    /// `[seq, ratio - 1]` — 1.0 where tail slot is valid, 0.0 otherwise.
+    pub tail_valid: HirNodeId,
+    pub max_blocks_past: usize,
+    pub new_blocks_max: usize,
+    pub cap: usize,
+}
+
+/// Newly produced indexer state exported by [`emit_qsa_cached_bias`].
+#[derive(Debug, Clone, Copy)]
+pub struct QsaCacheOut {
+    /// `[1, new_blocks_max, head_dim]` — pooled, normed, rotated block keys completed in this step.
+    pub new_pooled: HirNodeId,
+    /// `[1, seq, head_dim]` — raw unnormed/unrotated indexer keys for this step.
+    pub k_raw: HirNodeId,
+}
+
+struct QsaProj {
+    q3: HirNodeId,
+    k_raw: HirNodeId,
+    k_gain: HirNodeId,
+    k_zb: HirNodeId,
+}
+
+fn emit_qsa_projections(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    x: HirNodeId,
+    cos: HirNodeId,
+    sin: HirNodeId,
+    d: QsaDims,
+) -> Result<QsaProj> {
+    let (s, nh, hd) = (d.seq, d.n_heads, d.head_dim);
+    let (si, nhi, hdi) = (s as i64, nh as i64, hd as i64);
+    let x2d = {
+        let mut gb = HirMut::new(emit.hir());
+        gb.reshape_(x, vec![si, d.hidden as i64])
+    };
+    let q = linear(emit, &format!("{prefix}.indexer.q_proj.weight"), x2d)?;
+    let k_raw = linear(emit, &format!("{prefix}.indexer.k_proj.weight"), x2d)?;
+    let q_gain = rms_gamma(
+        emit,
+        &format!("{prefix}.indexer.q_norm.weight"),
+        hd,
+        d.norm_offset,
+    )?;
+    let k_gain = rms_gamma(
+        emit,
+        &format!("{prefix}.indexer.k_norm.weight"),
+        hd,
+        d.norm_offset,
+    )?;
+    let q_zb = emit.synth_zeros(&format!("{prefix}.indexer.q_norm.zb"), hd);
+    let k_zb = emit.synth_zeros(&format!("{prefix}.indexer.k_norm.zb"), hd);
+
+    let mut gb = HirMut::new(emit.hir());
+    let q4 = gb.reshape_(q, vec![1, si, nhi, hdi]);
+    let q4 = gb.rms_norm(q4, q_gain, q_zb, d.eps);
+    let q3 = gb.reshape_(q4, vec![1, si, (nh * hd) as i64]);
+    let q3 = gb.rope_n(q3, cos, sin, hd, d.n_rot);
+
+    Ok(QsaProj {
+        q3,
+        k_raw,
+        k_gain,
+        k_zb,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_and_select_blocks(
+    gb: &mut HirMut<'_>,
+    q3: HirNodeId,
+    all_pooled: HirNodeId,
+    block_visible: HirNodeId,
+    one: HirNodeId,
+    penalty: HirNodeId,
+    qk_scale: HirNodeId,
+    s: usize,
+    total_blocks: usize,
+    nh: usize,
+    hd: usize,
+    sel: usize,
+) -> (HirNodeId, HirNodeId) {
+    let f = DType::F32;
+    let (si, nhi, hdi) = (s as i64, nh as i64, hd as i64);
+    let qh = gb.reshape_(q3, vec![si, nhi, hdi]);
+    let qh = gb.transpose_(qh, vec![1, 0, 2]); // [nh, s, hd]
+    let pk_t = gb.transpose_(all_pooled, vec![1, 0]); // [hd, P]
+    let scores = gb.mm(qh, pk_t); // [nh, s, P]
+    let scores = gb.add_node(
+        Op::Activation(Activation::Relu),
+        vec![scores],
+        Shape::new(&[nh, s, total_blocks], f),
+    );
+    let index_scores = gb.sum(scores, vec![0], false); // [s, P]
+    let index_scores = gb.mul(index_scores, qk_scale);
+
+    let inv = gb.sub(one, block_visible);
+    let masked = {
+        let pen = gb.mul(inv, penalty);
+        gb.add(index_scores, pen)
+    };
+    let chosen = gb.add_node(Op::TopK { k: sel }, vec![masked], Shape::new(&[s, sel], f));
+    let sel_valid = gb.add_node(
+        Op::GatherElements { axis: 1 },
+        vec![block_visible, chosen],
+        Shape::new(&[s, sel], f),
+    );
+    (chosen, sel_valid)
+}
+
+fn visibility_to_bias(
+    gb: &mut HirMut<'_>,
+    visible: HirNodeId,
+    one: HirNodeId,
+    penalty: HirNodeId,
+    s: usize,
+    key_len: usize,
+    attn_heads: usize,
+) -> HirNodeId {
+    let hidden_m = gb.sub(one, visible);
+    let bias = gb.mul(hidden_m, penalty);
+    let bias = gb.reshape_(bias, vec![1, 1, s as i64, key_len as i64]);
+    gb.expand_(bias, vec![1, attn_heads as i64, s as i64, key_len as i64])
+}
+
 /// Emit the additive attention bias implied by QSA selection: `0` where a key
 /// is selected and visible, `MASK_PENALTY` where it is not.
 ///
@@ -173,35 +318,11 @@ pub fn emit_qsa_bias(
     let f = DType::F32;
     let (s, p, r) = (d.seq, d.blocks(), d.ratio);
     let (nh, hd) = (d.n_heads, d.head_dim);
-    let (si, pi, ri, nhi, hdi) = (s as i64, p as i64, r as i64, nh as i64, hd as i64);
+    let (si, pi, ri, hdi) = (s as i64, p as i64, r as i64, hd as i64);
     let sel = d.select_k();
 
-    let x2d = {
-        let mut gb = HirMut::new(emit.hir());
-        gb.reshape_(x, vec![si, d.hidden as i64])
-    };
+    let proj = emit_qsa_projections(emit, prefix, x, cos, sin, d)?;
 
-    // ── projections ──
-    // The converter split the reference's single `index_qk_proj` into these
-    // two (the q half first, `indexer_n_heads * head_dim` rows of it).
-    let q = linear(emit, &format!("{prefix}.indexer.q_proj.weight"), x2d)?;
-    let k_raw = linear(emit, &format!("{prefix}.indexer.k_proj.weight"), x2d)?;
-    let q_gain = rms_gamma(
-        emit,
-        &format!("{prefix}.indexer.q_norm.weight"),
-        hd,
-        d.norm_offset,
-    )?;
-    let k_gain = rms_gamma(
-        emit,
-        &format!("{prefix}.indexer.k_norm.weight"),
-        hd,
-        d.norm_offset,
-    )?;
-    let q_zb = emit.synth_zeros(&format!("{prefix}.indexer.q_norm.zb"), hd);
-    let k_zb = emit.synth_zeros(&format!("{prefix}.indexer.k_norm.zb"), hd);
-
-    // ── constants, hoisted before the graph builder borrows `emit` ──
     let block_visible = emit.synth_param(
         &format!("{prefix}.qsa.block_causal"),
         block_causal_mask(s, p, r),
@@ -222,14 +343,11 @@ pub fn emit_qsa_bias(
     let qk_scale = scalar(emit, &format!("{prefix}.qsa.scale"), (hd as f32).powf(-0.5));
     let inv_ratio = scalar(emit, &format!("{prefix}.qsa.inv_ratio"), 1.0 / r as f32);
     let ratio_c = scalar(emit, &format!("{prefix}.qsa.ratio"), r as f32);
-    // `offsets[j] = j` turns a block id into its member token ids.
     let offsets = emit.synth_param(
         &format!("{prefix}.qsa.offsets"),
         (0..r).map(|j| j as f32).collect(),
         Shape::new(&[r], f),
     );
-    // Row `p` of the M-RoPE table a block's pooled key rotates at — the
-    // position of its FIRST member, `r·p`.
     let block_start = emit.synth_param(
         &format!("{prefix}.qsa.block_start"),
         (0..p).map(|i| (i * r) as f32).collect(),
@@ -238,66 +356,33 @@ pub fn emit_qsa_bias(
 
     let mut gb = HirMut::new(emit.hir());
 
-    // ── query: per-head RMSNorm, then rotate at its own position ──
-    let q4 = gb.reshape_(q, vec![1, si, nhi, hdi]);
-    let q4 = gb.rms_norm(q4, q_gain, q_zb, d.eps);
-    let q3 = gb.reshape_(q4, vec![1, si, (nh * hd) as i64]);
-    let q3 = gb.rope_n(q3, cos, sin, hd, d.n_rot);
-
     // ── block keys: mean of the raw keys, THEN norm, THEN rotate ──
-    let trimmed = gb.narrow_(k_raw, 0, 0, p * r);
+    let trimmed = gb.narrow_(proj.k_raw, 0, 0, p * r);
     let grouped = gb.reshape_(trimmed, vec![pi, ri, hdi]);
     let summed = gb.sum(grouped, vec![1], false); // [P, hd]
     let pooled = gb.mul(summed, inv_ratio);
-    let pooled = gb.rms_norm(pooled, k_gain, k_zb, d.eps);
+    let pooled = gb.rms_norm(pooled, proj.k_gain, proj.k_zb, d.eps);
     let pooled3 = gb.reshape_(pooled, vec![1, pi, hdi]);
-    // Gathering the table rather than rebuilding it keeps the block keys on
-    // exactly the positions the queries use, including a multimodal M-RoPE
-    // layout the caller fed in.
     let cos_b = gb.gather_(cos, block_start, 0);
     let sin_b = gb.gather_(sin, block_start, 0);
     let pooled3 = gb.rope_n(pooled3, cos_b, sin_b, hd, d.n_rot);
     let pooled2 = gb.reshape_(pooled3, vec![pi, hdi]);
 
-    // ── score every query against every block, per indexer head ──
-    let qh = gb.reshape_(q3, vec![si, nhi, hdi]);
-    let qh = gb.transpose_(qh, vec![1, 0, 2]); // [nh, s, hd]
-    let pk_t = gb.transpose_(pooled2, vec![1, 0]); // [hd, P]
-    let scores = gb.mm(qh, pk_t); // [nh, s, P]
-    let scores = gb.add_node(
-        Op::Activation(Activation::Relu),
-        vec![scores],
-        Shape::new(&[nh, s, p], f),
-    );
-    // The reference sums the rectified head scores UNWEIGHTED and scales once
-    // by `head_dim^-0.5` — there is no per-head weight projection here, unlike
-    // DeepSeek's lightning indexer.
-    let index_scores = gb.sum(scores, vec![0], false); // [s, P]
-    let index_scores = gb.mul(index_scores, qk_scale);
-
-    // ── mask incomplete/invisible blocks, take the top `select_k` ──
-    let inv = gb.sub(one, block_visible);
-    let masked = {
-        let pen = gb.mul(inv, penalty);
-        gb.add(index_scores, pen)
-    };
-    let chosen = gb.add_node(Op::TopK { k: sel }, vec![masked], Shape::new(&[s, sel], f));
-
-    // **Top-k does not filter.** It returns `select_k` indices whatever the
-    // scores are, so a query with fewer visible blocks than the budget — every
-    // query early in the sequence — gets blocks whose tokens are in its
-    // future. Scattering those unmasked would let a query attend forwards.
-    //
-    // Re-read each selection's visibility and use it as the scatter's update,
-    // so an invalid pick writes 0.0 instead of 1.0. `Max` reduction means a
-    // token reached by both a valid and an invalid pick stays visible.
-    let sel_valid = gb.add_node(
-        Op::GatherElements { axis: 1 },
-        vec![block_visible, chosen],
-        Shape::new(&[s, sel], f),
+    let (chosen, sel_valid) = score_and_select_blocks(
+        &mut gb,
+        proj.q3,
+        pooled2,
+        block_visible,
+        one,
+        penalty,
+        qk_scale,
+        s,
+        p,
+        nh,
+        hd,
+        sel,
     );
 
-    // ── expand selected blocks to token ids and scatter visibility ──
     let base = gb.mul(chosen, ratio_c); // [s, sel]
     let mut visible = zeros;
     for j in 0..r {
@@ -313,18 +398,147 @@ pub fn emit_qsa_bias(
         );
     }
 
-    // ── the query's own incomplete tail is always visible ──
     visible = gb.add_node(
         Op::Binary(BinaryOp::Max),
         vec![visible, tail],
         Shape::new(&[s, s], f),
     );
 
-    // ── visibility → additive bias, per attention head ──
-    let hidden_m = gb.sub(one, visible);
-    let bias = gb.mul(hidden_m, penalty);
-    let bias = gb.reshape_(bias, vec![1, 1, si, si]);
-    Ok(Some(gb.expand_(bias, vec![1, attn_heads as i64, si, si])))
+    Ok(Some(visibility_to_bias(
+        &mut gb, visible, one, penalty, s, s, attn_heads,
+    )))
+}
+
+/// Emit the additive QSA attention bias `[1, attn_heads, seq, cap + seq]` for a
+/// cached decode / verify / chunked-prefill step using position-ordered pooled
+/// indexer keys (`qsa_in.pooled`) and trailing raw keys (`qsa_in.tail`).
+pub fn emit_qsa_cached_bias(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    x: HirNodeId,
+    cos: HirNodeId,
+    sin: HirNodeId,
+    d: QsaDims,
+    attn_heads: usize,
+    qsa_in: QsaCacheIn,
+) -> Result<(HirNodeId, QsaCacheOut)> {
+    let f = DType::F32;
+    let (s, r) = (d.seq, d.ratio);
+    let (nh, hd) = (d.n_heads, d.head_dim);
+    let (si, ri, hdi) = (s as i64, r as i64, hd as i64);
+    let p_past = qsa_in.max_blocks_past;
+    let p_new = qsa_in.new_blocks_max;
+    let total_blocks = p_past + p_new;
+    let key_len = qsa_in.cap + s;
+    let sel = (d.budget / r.max(1)).min(total_blocks).max(1);
+
+    let proj = emit_qsa_projections(emit, prefix, x, cos, sin, d)?;
+
+    let zeros = {
+        let z = emit.synth_zeros(&format!("{prefix}.qsa_c.zeros"), s * key_len);
+        let mut gb = HirMut::new(emit.hir());
+        gb.reshape_(z, vec![si, key_len as i64])
+    };
+    let one = scalar(emit, &format!("{prefix}.qsa_c.one"), 1.0);
+    let penalty = scalar(emit, &format!("{prefix}.qsa_c.neg"), MASK_PENALTY);
+    let qk_scale = scalar(
+        emit,
+        &format!("{prefix}.qsa_c.scale"),
+        (hd as f32).powf(-0.5),
+    );
+    let inv_ratio = scalar(emit, &format!("{prefix}.qsa_c.inv_ratio"), 1.0 / r as f32);
+    let past_kseq = if p_past > 0 {
+        let data: Vec<f32> = (0..p_past)
+            .flat_map(|b| (0..r).map(move |j| (b * r + j) as f32))
+            .collect();
+        Some(emit.synth_param(
+            &format!("{prefix}.qsa_c.past_kseq"),
+            data,
+            Shape::new(&[p_past, r], f),
+        ))
+    } else {
+        None
+    };
+
+    let mut gb = HirMut::new(emit.hir());
+
+    // ── pool newly completed blocks from right-aligned tail + k_raw ──
+    let merged_raw = if r > 1 {
+        let tail2d = gb.reshape_(qsa_in.tail, vec![(r - 1) as i64, hdi]);
+        gb.concat_(vec![tail2d, proj.k_raw], 0)
+    } else {
+        proj.k_raw
+    };
+    let gathered_raw = gb.gather_(merged_raw, qsa_in.block_gather, 0);
+    let grouped = gb.reshape_(gathered_raw, vec![p_new as i64, ri, hdi]);
+    let summed = gb.sum(grouped, vec![1], false);
+    let pooled = gb.mul(summed, inv_ratio);
+    let pooled = gb.rms_norm(pooled, proj.k_gain, proj.k_zb, d.eps);
+    let pooled3 = gb.reshape_(pooled, vec![1, p_new as i64, hdi]);
+    let pooled3 = gb.rope_n(pooled3, qsa_in.cos_blocks, qsa_in.sin_blocks, hd, d.n_rot);
+    let new_pooled2 = gb.reshape_(pooled3, vec![p_new as i64, hdi]);
+
+    let all_pooled = if p_past > 0 {
+        let past_pooled2 = gb.reshape_(qsa_in.pooled, vec![p_past as i64, hdi]);
+        gb.concat_(vec![past_pooled2, new_pooled2], 0)
+    } else {
+        new_pooled2
+    };
+
+    let (chosen, sel_valid) = score_and_select_blocks(
+        &mut gb,
+        proj.q3,
+        all_pooled,
+        qsa_in.block_mask,
+        one,
+        penalty,
+        qk_scale,
+        s,
+        total_blocks,
+        nh,
+        hd,
+        sel,
+    );
+
+    let block_to_kseq = match past_kseq {
+        Some(pk) => gb.concat_(vec![pk, qsa_in.new_block_kseq], 0),
+        None => qsa_in.new_block_kseq,
+    };
+    let chosen_flat = gb.reshape_(chosen, vec![(s * sel) as i64]);
+    let kseq_flat = gb.gather_(block_to_kseq, chosen_flat, 0);
+    let kseq_3d = gb.reshape_(kseq_flat, vec![si, sel as i64, ri]);
+
+    let mut visible = zeros;
+    for j in 0..r {
+        let col = gb.narrow_(kseq_3d, 2, j, 1);
+        let idx = gb.reshape_(col, vec![si, sel as i64]);
+        visible = gb.add_node(
+            Op::ScatterElements {
+                axis: 1,
+                reduction: ScatterNdReduction::Max,
+            },
+            vec![visible, idx, sel_valid],
+            Shape::new(&[s, key_len], f),
+        );
+    }
+
+    if r > 1 {
+        visible = gb.add_node(
+            Op::ScatterElements {
+                axis: 1,
+                reduction: ScatterNdReduction::Max,
+            },
+            vec![visible, qsa_in.tail_idx, qsa_in.tail_valid],
+            Shape::new(&[s, key_len], f),
+        );
+    }
+
+    let bias = visibility_to_bias(&mut gb, visible, one, penalty, s, key_len, attn_heads);
+    let out = QsaCacheOut {
+        new_pooled: gb.reshape_(new_pooled2, vec![1, p_new as i64, hdi]),
+        k_raw: gb.reshape_(proj.k_raw, vec![1, si, hdi]),
+    };
+    Ok((bias, out))
 }
 
 /// `[seq, blocks]`, 1.0 where block `p` is *complete* as of query `q` — its

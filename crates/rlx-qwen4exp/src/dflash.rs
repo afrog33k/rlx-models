@@ -257,9 +257,7 @@ impl Qwen4DflashTarget {
             self.block_size
         };
         if commit == 0 || commit > max_commit {
-            bail!(
-                "qwen4exp(dflash): invalid commit length {commit} (max_commit={max_commit})"
-            );
+            bail!("qwen4exp(dflash): invalid commit length {commit} (max_commit={max_commit})");
         }
         let gdn_conv_dim = self.cfg.gdn_conv_dim();
         let ple_conv_dim = self.cfg.hc_dim();
@@ -325,19 +323,15 @@ impl Qwen4DflashTarget {
             let (k_out, v_out) = active_layout.kv_out_indices[ai];
             let dst_off = start_pos * kv_w;
             let span = commit * kv_w;
-            if !active_graph.copy_output_to_handle(
-                &self.names.attn[ai][0],
-                k_out,
-                0,
-                dst_off,
-                span,
-            ) || !active_graph.copy_output_to_handle(
-                &self.names.attn[ai][1],
-                v_out,
-                0,
-                dst_off,
-                span,
-            ) {
+            if !active_graph.copy_output_to_handle(&self.names.attn[ai][0], k_out, 0, dst_off, span)
+                || !active_graph.copy_output_to_handle(
+                    &self.names.attn[ai][1],
+                    v_out,
+                    0,
+                    dst_off,
+                    span,
+                )
+            {
                 bail!("qwen4exp(dflash): KV D2D commit failed on attention layer {ai}");
             }
         }
@@ -355,9 +349,7 @@ impl Qwen4DflashTarget {
             .map(|(_, _, c)| *c)
             .unwrap_or(self.block_size);
         if real == 0 || real > max_chunk {
-            bail!(
-                "qwen4exp(dflash): verify batch len {real} out of range 1..={max_chunk}",
-            );
+            bail!("qwen4exp(dflash): verify batch len {real} out of range 1..={max_chunk}",);
         }
         let start_pos = self.session.position();
         if start_pos + real > self.cap {
@@ -370,7 +362,11 @@ impl Qwen4DflashTarget {
         let use_burst = self.burst_verify.is_some() && real > self.block_size;
         self.switch_verify_mode(use_burst)?;
 
-        let active_chunk = if use_burst { max_chunk } else { self.block_size };
+        let active_chunk = if use_burst {
+            max_chunk
+        } else {
+            self.block_size
+        };
         self.verify_toks[..active_chunk].fill(self.cfg.ple_eos_token_id);
         self.verify_toks[..real].copy_from_slice(batch);
         for (dst, &src) in self.verify_ids[..active_chunk]
@@ -382,8 +378,11 @@ impl Qwen4DflashTarget {
         for (i, pos_slot) in self.verify_pos[..active_chunk].iter_mut().enumerate() {
             *pos_slot = text_section_pos(start_pos + i);
         }
-        let (cos, sin) =
-            mrope_tables(&self.cfg, active_chunk, Some(&self.verify_pos[..active_chunk]));
+        let (cos, sin) = mrope_tables(
+            &self.cfg,
+            active_chunk,
+            Some(&self.verify_pos[..active_chunk]),
+        );
         let toks_copy = self.verify_toks[..active_chunk].to_vec();
         let ple_bufs = self.ple_inputs(&toks_copy)?;
         let host_embeds = host_embeds_for(
@@ -424,11 +423,7 @@ impl Qwen4DflashTarget {
                 self.gdn_conv_write as f32,
             ];
             inputs.push((GDN_RING_CTRL_INPUT, self.gdn_ring_ctrl.as_slice()));
-            if flush != 0 {
-                Some(write_start)
-            } else {
-                None
-            }
+            if flush != 0 { Some(write_start) } else { None }
         } else {
             None
         };
@@ -523,8 +518,7 @@ impl DflashTarget for Qwen4DflashTarget {
                     }
                     inputs.extend(self.session.inputs(&self.cfg, &self.names));
 
-                    let mut outs =
-                        prefill_graph.run_read_outputs(&inputs, Some(&[0, taps_idx]));
+                    let mut outs = prefill_graph.run_read_outputs(&inputs, Some(&[0, taps_idx]));
                     if outs.len() != 2 {
                         bail!(
                             "qwen4exp(dflash): expected 2 prefill outputs, got {}",
@@ -777,6 +771,7 @@ impl Qwen4DflashRunner {
             argmax_logits: use_gpu_argmax,
             last_row_logits: false,
             tap_layers: capture_layers.clone(),
+            ..Default::default()
         };
         let mut owned_verify_loader;
         let verify_loader_ref = if opts.packed {
@@ -799,8 +794,9 @@ impl Qwen4DflashRunner {
                     rocm_fused,
                 )
             })?;
-        let verify_compiled =
-            rlx_runtime::with_param_sharing_scope(&scope, || compile_built(verify_built, opts.device))?;
+        let verify_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {
+            compile_built(verify_built, opts.device)
+        })?;
 
         let prefill = if opts.prefill_chunk > 1 {
             let chunk = opts.prefill_chunk;
@@ -813,6 +809,7 @@ impl Qwen4DflashRunner {
                 argmax_logits: false,
                 last_row_logits: true,
                 tap_layers: capture_layers.clone(),
+                ..Default::default()
             };
             let mut pre_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
             let (pre_built, pre_layout) =
@@ -898,10 +895,7 @@ impl Qwen4DflashRunner {
             .as_ref()
             .map(|(_, l, _)| l.clone())
             .unwrap_or_else(|| verify_layout.clone());
-        let session_chunk = prefill
-            .as_ref()
-            .map(|(_, _, c)| *c)
-            .unwrap_or(block_size);
+        let session_chunk = prefill.as_ref().map(|(_, _, c)| *c).unwrap_or(block_size);
         let session = DecodeSession::with_chunk(&cfg, session_layout, cap, session_chunk);
         let names = DecodeNames::new(&cfg);
         let tap_width = verify_layout.tap_width;
@@ -1063,8 +1057,7 @@ impl Qwen4DflashRunner {
 
             let inject_rows = accepted + 1;
             let tap_dim = self.target.tap_dim();
-            let can_inject =
-                self.drafter.n_past() + inject_rows <= self.target.cap;
+            let can_inject = self.drafter.n_past() + inject_rows <= self.target.cap;
             if can_inject && self.target.consumed < self.target.cap {
                 let t_i = Instant::now();
                 self.drafter.inject(&step.taps[..inject_rows * tap_dim])?;
