@@ -45,10 +45,14 @@ use rlx_ir::op::{Activation, BinaryOp, MaskKind, Op, ReduceOp};
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
 use crate::common::{
-    OP_PER_HEAD_RMS_ROPE, ensure_qwen4_fused_ops_registered, linear, rms_gamma, scalar, sigmoid,
+    OP_KV_Q8_ATTEND, OP_KV_Q8_QUANTIZE, OP_PER_HEAD_RMS_ROPE, ensure_qwen4_fused_ops_registered,
+    linear, rms_gamma, scalar, sigmoid,
 };
 use crate::config::Qwen4ExpConfig;
-use crate::indexer::{QsaCacheIn, QsaCacheOut, QsaDims, emit_qsa_bias, emit_qsa_cached_bias};
+use crate::indexer::{
+    QsaCacheIn, QsaCacheOut, QsaDims, QsaGpuIn, QsaGpuOut, emit_qsa_bias, emit_qsa_cached_bias,
+    emit_qsa_gpu_append_and_select,
+};
 
 /// The key/value cache a gated-attention layer reads at decode.
 ///
@@ -127,6 +131,51 @@ pub struct Int8KvCacheOut {
     pub v_q: HirNodeId,
     pub k_scale: HirNodeId,
     pub v_scale: HirNodeId,
+}
+
+/// Resident GPU KV inputs for [`emit_attention_gpu_qsa_kv`].
+#[derive(Debug, Clone, Copy)]
+pub enum GpuKvCacheIn {
+    F32 {
+        k: HirNodeId,
+        v: HirNodeId,
+        ctrl: HirNodeId,
+        cap: usize,
+    },
+    Int8 {
+        k_q: HirNodeId,
+        v_q: HirNodeId,
+        k_scale: HirNodeId,
+        v_scale: HirNodeId,
+        group_size: usize,
+        ctrl: HirNodeId,
+        cap: usize,
+    },
+}
+
+impl GpuKvCacheIn {
+    pub fn ctrl(&self) -> HirNodeId {
+        match self {
+            Self::F32 { ctrl, .. } | Self::Int8 { ctrl, .. } => *ctrl,
+        }
+    }
+}
+
+/// Result of [`emit_attention_gpu_qsa_kv`].
+#[derive(Debug, Clone, Copy)]
+pub struct GpuAttnOut {
+    pub out: HirNodeId,
+    pub kv_q8_stage: Option<HirNodeId>,
+    pub f32_kv: Option<AttnCacheOut>,
+    pub qsa_gpu: Option<QsaGpuOut>,
+}
+
+/// Packed byte size of the per-step `kv_q_stage` output of `rlx.qwen4_kv_q8_quantize`.
+pub fn kv_q8_stage_bytes(seq: usize, n_kv: usize, head_dim: usize, group_size: usize) -> usize {
+    let groups = (head_dim / group_size.max(1)).max(1);
+    let q_blk = (seq * n_kv * head_dim).div_ceil(16) * 16;
+    let s_blk = (seq * n_kv * groups * 2).div_ceil(16) * 16;
+    2 * q_blk + 2 * s_blk
 }
 
 /// Unified cache input for [`emit_attention_longctx`].
@@ -759,5 +808,253 @@ pub fn emit_attention_longctx(
         f32_kv,
         int8_kv,
         qsa: qsa_out,
+    })
+}
+
+/// Emit GPU-lowered QSA + resident `Int8`/`F32` KV attention (`rlx.qwen4_qsa_append_and_select`,
+/// `rlx.qwen4_kv_q8_quantize`, and `rlx.qwen4_kv_q8_attend`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_attention_gpu_qsa_kv(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    x: HirNodeId,
+    cos: HirNodeId,
+    sin: HirNodeId,
+    d: AttnDims,
+    qsa: Option<QsaDims>,
+    qsa_gpu: Option<QsaGpuIn>,
+    kv_in: GpuKvCacheIn,
+    rocm_fused_ops: bool,
+) -> Result<GpuAttnOut> {
+    ensure_qwen4_fused_ops_registered();
+    let f = DType::F32;
+    let (s, si) = (d.seq, d.seq as i64);
+    let (nh, nkv, hd) = (d.n_heads, d.n_kv_heads, d.head_dim);
+    let q_dim = nh * hd;
+    if let GpuKvCacheIn::Int8 { group_size, .. } = kv_in
+        && (group_size == 0 || !hd.is_multiple_of(group_size))
+    {
+        bail!("qwen4exp: head_dim ({hd}) must be divisible by int8 KV group_size ({group_size})");
+    }
+    let qsa_out = match (qsa, qsa_gpu) {
+        (Some(qd), Some(qg)) => Some(emit_qsa_gpu_append_and_select(
+            emit, prefix, x, cos, sin, qd, qg,
+        )?),
+        (None, Some(_)) => bail!("qwen4exp: qsa_gpu provided without QsaDims"),
+        _ => None,
+    };
+    let x2d = {
+        let mut gb = HirMut::new(emit.hir());
+        gb.reshape_(x, vec![si, d.hidden as i64])
+    };
+    let q_gate = linear(emit, &format!("{prefix}.attn_q.weight"), x2d)?;
+    let (q_rot, k_rot, gate_packed, v_packed) = if rocm_fused_ops && hd <= 256 {
+        let q_norm_w = rms_gamma(
+            emit,
+            &format!("{prefix}.attn_q_norm.weight"),
+            hd,
+            d.norm_offset,
+        )?;
+        let k_norm_w = rms_gamma(
+            emit,
+            &format!("{prefix}.attn_k_norm.weight"),
+            hd,
+            d.norm_offset,
+        )?;
+        let k_proj = linear(emit, &format!("{prefix}.attn_k.weight"), x2d)?;
+        let v_proj = linear(emit, &format!("{prefix}.attn_v.weight"), x2d)?;
+        let mut gb = HirMut::new(emit.hir());
+        let qg4 = gb.reshape_(q_gate, vec![1, si, nh as i64, 2 * hd as i64]);
+        let g = gb.narrow_(qg4, 3, hd, hd);
+        let gate_packed = gb.reshape_(g, vec![1, si, q_dim as i64]);
+        let rot_half = d.n_rot / 2;
+        let mut q_attrs = Vec::with_capacity(24);
+        q_attrs.extend_from_slice(&(s as u32).to_le_bytes());
+        q_attrs.extend_from_slice(&(nh as u32).to_le_bytes());
+        q_attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+        q_attrs.extend_from_slice(&(rot_half as u32).to_le_bytes());
+        q_attrs.extend_from_slice(&((2 * hd) as u32).to_le_bytes());
+        q_attrs.extend_from_slice(&d.eps.to_le_bytes());
+        let q_rot = gb.add_node(
+            Op::Custom {
+                name: OP_PER_HEAD_RMS_ROPE.to_string(),
+                num_inputs: 4,
+                attrs: q_attrs,
+            },
+            vec![qg4, q_norm_w, cos, sin],
+            Shape::new(&[1, s, q_dim], f),
+        );
+        let mut k_attrs = Vec::with_capacity(24);
+        k_attrs.extend_from_slice(&(s as u32).to_le_bytes());
+        k_attrs.extend_from_slice(&(nkv as u32).to_le_bytes());
+        k_attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+        k_attrs.extend_from_slice(&(rot_half as u32).to_le_bytes());
+        k_attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+        k_attrs.extend_from_slice(&d.eps.to_le_bytes());
+        let k_rot = gb.add_node(
+            Op::Custom {
+                name: OP_PER_HEAD_RMS_ROPE.to_string(),
+                num_inputs: 4,
+                attrs: k_attrs,
+            },
+            vec![k_proj, k_norm_w, cos, sin],
+            Shape::new(&[1, s, nkv * hd], f),
+        );
+        let v_packed = gb.reshape_(v_proj, vec![1, si, (nkv * hd) as i64]);
+        (q_rot, k_rot, gate_packed, v_packed)
+    } else {
+        let (q_packed, gate_packed) = {
+            let mut gb = HirMut::new(emit.hir());
+            let qg = gb.reshape_(q_gate, vec![1, si, nh as i64, 2 * hd as i64]);
+            let q = gb.narrow_(qg, 3, 0, hd);
+            let g = gb.narrow_(qg, 3, hd, hd);
+            (
+                gb.reshape_(q, vec![1, si, q_dim as i64]),
+                gb.reshape_(g, vec![1, si, q_dim as i64]),
+            )
+        };
+        let k_proj = linear(emit, &format!("{prefix}.attn_k.weight"), x2d)?;
+        let v_proj = linear(emit, &format!("{prefix}.attn_v.weight"), x2d)?;
+        let (k_packed, v_packed) = {
+            let mut gb = HirMut::new(emit.hir());
+            (
+                gb.reshape_(k_proj, vec![1, si, (nkv * hd) as i64]),
+                gb.reshape_(v_proj, vec![1, si, (nkv * hd) as i64]),
+            )
+        };
+        let q_normed = per_head_rms(
+            emit,
+            &format!("{prefix}.attn_q_norm"),
+            q_packed,
+            nh,
+            hd,
+            d.eps,
+            d.norm_offset,
+        )?;
+        let k_normed = per_head_rms(
+            emit,
+            &format!("{prefix}.attn_k_norm"),
+            k_packed,
+            nkv,
+            hd,
+            d.eps,
+            d.norm_offset,
+        )?;
+        let mut gb = HirMut::new(emit.hir());
+        let q_rot = gb.rope_n(q_normed, cos, sin, hd, d.n_rot);
+        let k_rot = gb.rope_n(k_normed, cos, sin, hd, d.n_rot);
+        (q_rot, k_rot, gate_packed, v_packed)
+    };
+
+    let mut gb = HirMut::new(emit.hir());
+    let (has_qsa, sel_stride, sel_node) = match qsa_out {
+        Some(qo) => (1u32, qo.sel_stride as u32, qo.qsa_out),
+        None => (0u32, 1u32, kv_in.ctrl()),
+    };
+    let scale = 1.0_f32 / (hd as f32).sqrt();
+    let (y, kv_q8_stage, f32_kv) = match kv_in {
+        GpuKvCacheIn::Int8 {
+            k_q,
+            v_q,
+            k_scale,
+            v_scale,
+            group_size,
+            ctrl,
+            cap,
+        } => {
+            let stage_bytes = kv_q8_stage_bytes(s, nkv, hd, group_size);
+            let mut q_attrs = Vec::with_capacity(16);
+            q_attrs.extend_from_slice(&(s as u32).to_le_bytes());
+            q_attrs.extend_from_slice(&(nkv as u32).to_le_bytes());
+            q_attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+            q_attrs.extend_from_slice(&(group_size as u32).to_le_bytes());
+            let stage = gb.add_node(
+                Op::Custom {
+                    name: OP_KV_Q8_QUANTIZE.to_string(),
+                    num_inputs: 2,
+                    attrs: q_attrs,
+                },
+                vec![k_rot, v_packed],
+                Shape::new(&[stage_bytes], DType::U8),
+            );
+            let max_cells = if let Some(qd) = qsa
+                && has_qsa != 0
+            {
+                qd.budget + qd.ratio.saturating_sub(1)
+            } else {
+                cap + s
+            };
+            let mut a_attrs = Vec::with_capacity(40);
+            a_attrs.extend_from_slice(&(nh as u32).to_le_bytes());
+            a_attrs.extend_from_slice(&(nkv as u32).to_le_bytes());
+            a_attrs.extend_from_slice(&(s as u32).to_le_bytes());
+            a_attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+            a_attrs.extend_from_slice(&(group_size as u32).to_le_bytes());
+            a_attrs.extend_from_slice(&sel_stride.to_le_bytes());
+            a_attrs.extend_from_slice(&has_qsa.to_le_bytes());
+            a_attrs.extend_from_slice(&1u32.to_le_bytes());
+            a_attrs.extend_from_slice(&(max_cells as u32).to_le_bytes());
+            a_attrs.extend_from_slice(&scale.to_le_bytes());
+            let y = gb.add_node(
+                Op::Custom {
+                    name: OP_KV_Q8_ATTEND.to_string(),
+                    num_inputs: 8,
+                    attrs: a_attrs,
+                },
+                vec![q_rot, k_q, v_q, k_scale, v_scale, stage, sel_node, ctrl],
+                Shape::new(&[1, s, q_dim], f),
+            );
+            (y, Some(stage), None)
+        }
+        GpuKvCacheIn::F32 { k, v, ctrl, cap } => {
+            let max_cells = if let Some(qd) = qsa
+                && has_qsa != 0
+            {
+                qd.budget + qd.ratio.saturating_sub(1)
+            } else {
+                cap + s
+            };
+            let mut a_attrs = Vec::with_capacity(40);
+            a_attrs.extend_from_slice(&(nh as u32).to_le_bytes());
+            a_attrs.extend_from_slice(&(nkv as u32).to_le_bytes());
+            a_attrs.extend_from_slice(&(s as u32).to_le_bytes());
+            a_attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+            a_attrs.extend_from_slice(&1u32.to_le_bytes());
+            a_attrs.extend_from_slice(&sel_stride.to_le_bytes());
+            a_attrs.extend_from_slice(&has_qsa.to_le_bytes());
+            a_attrs.extend_from_slice(&0u32.to_le_bytes());
+            a_attrs.extend_from_slice(&(max_cells as u32).to_le_bytes());
+            a_attrs.extend_from_slice(&scale.to_le_bytes());
+            let y = gb.add_node(
+                Op::Custom {
+                    name: OP_KV_Q8_ATTEND.to_string(),
+                    num_inputs: 8,
+                    attrs: a_attrs,
+                },
+                vec![q_rot, k, v, k_rot, v_packed, q_rot, sel_node, ctrl],
+                Shape::new(&[1, s, q_dim], f),
+            );
+            (
+                y,
+                None,
+                Some(AttnCacheOut {
+                    k: k_rot,
+                    v: v_packed,
+                }),
+            )
+        }
+    };
+
+    let g = sigmoid(&mut gb, gate_packed);
+    let gated = gb.mul(y, g);
+    let gated2d = gb.reshape_(gated, vec![si, q_dim as i64]);
+    let _ = gb;
+    let out = linear(emit, &format!("{prefix}.attn_output.weight"), gated2d)?;
+    let mut gb = HirMut::new(emit.hir());
+    Ok(GpuAttnOut {
+        out: gb.reshape_(out, vec![1, si, d.hidden as i64]),
+        kv_q8_stage,
+        f32_kv,
+        qsa_gpu: qsa_out,
     })
 }

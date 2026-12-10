@@ -6,9 +6,12 @@
 
 use rlx_core::flow_util::{WeightMapSource, compile_built};
 use rlx_core::weight_map::WeightMap;
+use rlx_ir::op::Op;
 use rlx_qwen4exp::attention::{AttnDims, KvQuantMode, emit_attention, kv_group_size};
+use rlx_qwen4exp::common::{OP_KV_Q8_ATTEND, OP_KV_Q8_QUANTIZE, OP_QSA_APPEND_AND_SELECT};
 use rlx_qwen4exp::decode::{
     DecodeNames, DecodeSession, DecodeStepOpts, ScanState, build_qwen4exp_step_flow_opts,
+    build_qwen4exp_step_flow_with_rocm_fused,
 };
 use rlx_qwen4exp::indexer::QsaDims;
 use rlx_qwen4exp::rope::{mrope_tables, text_section_pos};
@@ -466,5 +469,92 @@ fn int8_kv_group64_end_to_end_qsa_longctx_parity() {
             rel < 1.5e-2,
             "group64 decode step {step}: F32 vs Int8 diverged: max_abs={max_abs:.6}, rel={rel:.3e}"
         );
+    }
+}
+
+#[test]
+fn qsa_longctx_gpu_ir_lowering_emits_valid_custom_ops_and_layouts() {
+    for (chunk, verify_resident) in [(8usize, true), (1usize, false)] {
+        for (qsa_long_ctx, kv_quant, budget, cap) in [
+            (true, KvQuantMode::Int8, 8usize, 32usize),
+            (true, KvQuantMode::F32, 8usize, 32usize),
+            (false, KvQuantMode::Int8, 16usize, 8usize),
+        ] {
+            let cfg = synth::tiny_config(budget);
+            let mut w = weights(&cfg);
+            let step_opts = DecodeStepOpts {
+                resident_kv: true,
+                resident_conv: verify_resident,
+                verify_resident,
+                qsa_long_ctx,
+                kv_quant,
+                ..Default::default()
+            };
+            let scan_mode = if verify_resident {
+                ScanState::Portable
+            } else {
+                ScanState::InPlace
+            };
+            let (built, layout) = build_qwen4exp_step_flow_with_rocm_fused(
+                &cfg,
+                &mut WeightMapSource(&mut w),
+                cap,
+                chunk,
+                OutputKind::Logits,
+                scan_mode,
+                step_opts,
+                false,
+                true,
+            )
+            .expect("build gpu-lowered step flow");
+
+            assert!(layout.gpu_lowered_qsa_kv);
+            assert!(layout.resident_kv);
+            let n_attn = layout.attn.len();
+            assert!(n_attn > 0);
+            if kv_quant == KvQuantMode::Int8 {
+                assert_eq!(layout.gpu_kv_q8_stage_out_indices.len(), n_attn);
+            } else {
+                assert!(layout.gpu_kv_q8_stage_out_indices.is_empty());
+            }
+            if qsa_long_ctx {
+                assert_eq!(layout.gpu_qsa_out_indices.len(), n_attn);
+                assert!(layout.gpu_qsa_sel_stride > 0);
+            } else {
+                assert!(layout.gpu_qsa_out_indices.is_empty());
+            }
+
+            let (graph, _params) = built.into_graph_parts().expect("lower BuiltModel to Graph");
+            let verify_errs = rlx_ir::verify_all(&graph);
+            assert!(
+                verify_errs.is_empty(),
+                "GPU-lowered QSA/KvQ8 graph verification errors: {verify_errs:?}"
+            );
+
+            let custom_counts = |target: &str| -> usize {
+                graph
+                    .nodes()
+                    .iter()
+                    .filter(|n| matches!(&n.op, Op::Custom { name, .. } if name == target))
+                    .count()
+            };
+            assert_eq!(
+                custom_counts(OP_QSA_APPEND_AND_SELECT),
+                if qsa_long_ctx { n_attn } else { 0 }
+            );
+            assert_eq!(
+                custom_counts(OP_KV_Q8_QUANTIZE),
+                if kv_quant == KvQuantMode::Int8 {
+                    n_attn
+                } else {
+                    0
+                }
+            );
+            assert_eq!(custom_counts(OP_KV_Q8_ATTEND), n_attn);
+
+            #[cfg(feature = "rocm")]
+            rlx_runtime::legalize_graph_for_device(graph, Device::Rocm)
+                .expect("ROCm legalization accepts GPU-lowered QSA/KvQ8 custom ops offline");
+        }
     }
 }

@@ -72,7 +72,9 @@ use rlx_ir::hir::HirMut;
 use rlx_ir::op::{Activation, BinaryOp, Op, ScatterNdReduction};
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
-use crate::common::{linear, rms_gamma, scalar};
+use crate::common::{
+    OP_QSA_APPEND_AND_SELECT, ensure_qwen4_fused_ops_registered, linear, rms_gamma, scalar,
+};
 use crate::config::Qwen4ExpConfig;
 
 /// Additive penalty standing in for `-inf`; finite so that an all-masked row
@@ -180,6 +182,89 @@ pub struct QsaCacheOut {
     pub new_pooled: HirNodeId,
     /// `[1, seq, head_dim]` — raw unnormed/unrotated indexer keys for this step.
     pub k_raw: HirNodeId,
+}
+
+/// Resident GPU inputs for `Op::Custom("rlx.qwen4_qsa_append_and_select")`.
+#[derive(Debug, Clone, Copy)]
+pub struct QsaGpuIn {
+    pub pooled: HirNodeId,
+    pub tail: HirNodeId,
+    pub cos_blocks: HirNodeId,
+    pub sin_blocks: HirNodeId,
+    pub ctrl: HirNodeId,
+    pub max_blocks_past: usize,
+    pub new_blocks_max: usize,
+    pub cap: usize,
+}
+
+/// Outputs of [`emit_qsa_gpu_append_and_select`].
+#[derive(Debug, Clone, Copy)]
+pub struct QsaGpuOut {
+    pub qsa_out: HirNodeId,
+    pub k_raw: HirNodeId,
+    pub sel_stride: usize,
+}
+
+/// 16-byte-aligned stride (in `u32`/`f32` lanes) per query row of `selected_ids`.
+pub fn qsa_sel_stride(budget: usize, ratio: usize) -> usize {
+    let r = ratio.max(1);
+    let k_sel = (budget / r).max(1);
+    let max_sel = k_sel * r + r.saturating_sub(1);
+    (1 + max_sel).div_ceil(4) * 4
+}
+
+/// Emit GPU-lowered `rlx.qwen4_qsa_append_and_select` returning compact `selected_ids`
+/// packed ahead of `new_pooled`, plus unpooled `k_raw` for tail commit.
+pub fn emit_qsa_gpu_append_and_select(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    x: HirNodeId,
+    cos: HirNodeId,
+    sin: HirNodeId,
+    d: QsaDims,
+    qsa_gpu: QsaGpuIn,
+) -> Result<QsaGpuOut> {
+    ensure_qwen4_fused_ops_registered();
+    let proj = emit_qsa_projections(emit, prefix, x, cos, sin, d)?;
+    let s = d.seq;
+    let r = d.ratio.max(1);
+    let k_sel = (d.budget / r).max(1);
+    let sel_stride = qsa_sel_stride(d.budget, r);
+    let out_elems = s * sel_stride + qsa_gpu.new_blocks_max * d.head_dim;
+    let mut attrs = Vec::with_capacity(36);
+    attrs.extend_from_slice(&(s as u32).to_le_bytes());
+    attrs.extend_from_slice(&(r as u32).to_le_bytes());
+    attrs.extend_from_slice(&(d.n_heads as u32).to_le_bytes());
+    attrs.extend_from_slice(&(d.head_dim as u32).to_le_bytes());
+    attrs.extend_from_slice(&((d.n_rot / 2) as u32).to_le_bytes());
+    attrs.extend_from_slice(&(k_sel as u32).to_le_bytes());
+    attrs.extend_from_slice(&(qsa_gpu.max_blocks_past as u32).to_le_bytes());
+    attrs.extend_from_slice(&(qsa_gpu.new_blocks_max as u32).to_le_bytes());
+    attrs.extend_from_slice(&d.eps.to_le_bytes());
+    let mut gb = HirMut::new(emit.hir());
+    let qsa_out = gb.add_node(
+        Op::Custom {
+            name: OP_QSA_APPEND_AND_SELECT.to_string(),
+            num_inputs: 8,
+            attrs,
+        },
+        vec![
+            qsa_gpu.pooled,
+            qsa_gpu.tail,
+            proj.q3,
+            proj.k_raw,
+            proj.k_gain,
+            qsa_gpu.cos_blocks,
+            qsa_gpu.sin_blocks,
+            qsa_gpu.ctrl,
+        ],
+        Shape::new(&[out_elems], DType::F32),
+    );
+    Ok(QsaGpuOut {
+        qsa_out,
+        k_raw: proj.k_raw,
+        sel_stride,
+    })
 }
 
 struct QsaProj {

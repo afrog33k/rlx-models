@@ -76,15 +76,15 @@ use rlx_ir::op::Op;
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
 use crate::attention::{
-    AttnCache, AttnDims, AttnKvIn, Int8KvCacheIn, KvQuantMode, emit_attention_longctx,
-    kv_group_size,
+    AttnCache, AttnDims, AttnKvIn, GpuKvCacheIn, Int8KvCacheIn, KvQuantMode,
+    emit_attention_gpu_qsa_kv, emit_attention_longctx, kv_group_size,
 };
 use crate::common::ChunkInputs;
 use crate::config::{LayerKind, PleHash, Qwen4ExpConfig};
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
 use crate::gdn::{GdnDims, GdnLazyRing, GdnState, emit_gdn_with_state_lazy_opts};
 use crate::hc::{HcDims, emit_hc_combine_with, emit_hc_mix_with, emit_hc_split};
-use crate::indexer::{QsaCacheIn, QsaDims};
+use crate::indexer::{QsaCacheIn, QsaDims, QsaGpuIn, qsa_sel_stride};
 use crate::moe::{MoeDims, emit_moe_with};
 use crate::ple::{PleDims, emit_ple_with_state_opts, ple_embed_input};
 use crate::rope::{mrope_row, table_width, text_section_pos};
@@ -137,6 +137,8 @@ pub const QSA_SIN_BLOCKS_INPUT: &str = "state.qsa.sin_blocks";
 pub const QSA_NEW_BLOCK_KSEQ_INPUT: &str = "state.qsa.new_block_kseq";
 pub const QSA_TAIL_IDX_INPUT: &str = "state.qsa.tail_idx";
 pub const QSA_TAIL_VALID_INPUT: &str = "state.qsa.tail_valid";
+/// Shared GPU QSA/KV control input `[pos_0, real_len, 0.0, 0.0]`.
+pub const QSA_CTRL_INPUT: &str = "qsa_ctrl";
 /// Input name for a PLE layer's convolution history.
 pub fn ple_state_input(layer: usize) -> String {
     format!("state.ple{layer}.conv")
@@ -230,8 +232,17 @@ pub struct DecodeLayout {
     /// inside `outputs[0]` when `qsa_long_ctx` is true.
     pub qsa_out: Vec<(usize, usize, usize, usize)>,
     /// 1-based extra output `(k_q_idx, v_q_idx, k_scale_idx, v_scale_idx)` per
-    /// attention layer when `kv_quant == KvQuantMode::Int8`.
+    /// attention layer when `kv_quant == KvQuantMode::Int8` (CPU path).
     pub int8_kv_out_indices: Vec<(usize, usize, usize, usize)>,
+    /// True when QSA long-context / `int8` KV lowers directly to ROCm GPU custom ops.
+    pub gpu_lowered_qsa_kv: bool,
+    /// 1-based extra output index of `kv_q_stage` (`DType::U8`) per attention layer
+    /// when `gpu_lowered_qsa_kv && kv_quant == KvQuantMode::Int8`.
+    pub gpu_kv_q8_stage_out_indices: Vec<usize>,
+    /// 1-based `(qsa_out_idx, k_raw_out_idx)` per attention layer when `gpu_lowered_qsa_kv && qsa_long_ctx`.
+    pub gpu_qsa_out_indices: Vec<(usize, usize)>,
+    /// `u32`/`f32` row stride of `selected_ids` emitted by `rlx.qwen4_qsa_append_and_select`.
+    pub gpu_qsa_sel_stride: usize,
     /// Total packed width.
     pub total: usize,
 }
@@ -258,6 +269,7 @@ impl DecodeLayout {
             &[],
             false,
             KvQuantMode::F32,
+            false,
         )
     }
 
@@ -288,6 +300,7 @@ impl DecodeLayout {
             tap_layers,
             false,
             KvQuantMode::F32,
+            false,
         )
     }
 
@@ -306,13 +319,14 @@ impl DecodeLayout {
         tap_layers: &[usize],
         qsa_long_ctx: bool,
         kv_quant: KvQuantMode,
+        gpu_lowered_qsa_kv: bool,
     ) -> Self {
         let head_width = if last_row_logits && chunk > 1 {
             per_token_head
         } else {
             per_token_head * chunk
         };
-        let kv_resident = resident_kv || verify_resident;
+        let kv_resident = resident_kv || verify_resident || gpu_lowered_qsa_kv;
         let conv_resident = resident_conv || verify_resident;
         let conv_w = (cfg.ssm_conv_kernel - 1) * cfg.gdn_conv_dim();
         let scan_w = cfg.n_v_heads() * cfg.ssm_state_size * cfg.ssm_state_size;
@@ -336,10 +350,20 @@ impl DecodeLayout {
         let (
             mut kv_out_indices,
             mut int8_kv_out_indices,
+            mut gpu_kv_q8_stage_out_indices,
+            mut gpu_qsa_out_indices,
             mut gdn_conv_out_indices,
             mut gdn_scan_ckpt_out_indices,
             mut ple_conv_out_indices,
-        ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        ) = (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
         for i in 0..cfg.num_hidden_layers {
             if cfg.ple_layer_index(i).is_some() {
                 if conv_resident {
@@ -375,26 +399,41 @@ impl DecodeLayout {
                     }
                 }
                 LayerKind::Indexed => {
-                    if kv_quant == KvQuantMode::Int8 {
-                        int8_kv_out_indices.push((
-                            next_side_out,
-                            next_side_out + 1,
-                            next_side_out + 2,
-                            next_side_out + 3,
-                        ));
-                        next_side_out += 4;
-                        attn.push((0, kv_w));
-                    } else if kv_resident {
-                        kv_out_indices.push((next_side_out, next_side_out + 1));
-                        next_side_out += 2;
+                    if gpu_lowered_qsa_kv {
+                        if kv_quant == KvQuantMode::Int8 {
+                            gpu_kv_q8_stage_out_indices.push(next_side_out);
+                            next_side_out += 1;
+                        } else {
+                            kv_out_indices.push((next_side_out, next_side_out + 1));
+                            next_side_out += 2;
+                        }
+                        if qsa_long_ctx {
+                            gpu_qsa_out_indices.push((next_side_out, next_side_out + 1));
+                            next_side_out += 2;
+                        }
                         attn.push((0, kv_w));
                     } else {
-                        attn.push((off, kv_w));
-                        off += 2 * kv_w;
-                    }
-                    if qsa_long_ctx {
-                        qsa_out.push((off, qsa_pooled_w, off + qsa_pooled_w, qsa_kraw_w));
-                        off += qsa_pooled_w + qsa_kraw_w;
+                        if kv_quant == KvQuantMode::Int8 {
+                            int8_kv_out_indices.push((
+                                next_side_out,
+                                next_side_out + 1,
+                                next_side_out + 2,
+                                next_side_out + 3,
+                            ));
+                            next_side_out += 4;
+                            attn.push((0, kv_w));
+                        } else if kv_resident {
+                            kv_out_indices.push((next_side_out, next_side_out + 1));
+                            next_side_out += 2;
+                            attn.push((0, kv_w));
+                        } else {
+                            attn.push((off, kv_w));
+                            off += 2 * kv_w;
+                        }
+                        if qsa_long_ctx {
+                            qsa_out.push((off, qsa_pooled_w, off + qsa_pooled_w, qsa_kraw_w));
+                            off += qsa_pooled_w + qsa_kraw_w;
+                        }
                     }
                 }
             }
@@ -430,6 +469,14 @@ impl DecodeLayout {
             qsa_new_blocks_max,
             qsa_out,
             int8_kv_out_indices,
+            gpu_lowered_qsa_kv,
+            gpu_kv_q8_stage_out_indices,
+            gpu_qsa_out_indices,
+            gpu_qsa_sel_stride: if gpu_lowered_qsa_kv && qsa_long_ctx {
+                qsa_sel_stride(cfg.indexer_budget, r)
+            } else {
+                0
+            },
             total: off,
         }
     }
@@ -585,7 +632,10 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
     let verify_resident = opts.verify_resident;
     let lazy_gdn_ring = opts.lazy_gdn_ring;
     let argmax_logits = opts.argmax_logits && matches!(output, OutputKind::Logits);
-    let resident_kv = if kv_quant == KvQuantMode::Int8 || qsa_long_ctx {
+    let gpu_lowered_qsa_kv = rocm_fused_ops && (qsa_long_ctx || kv_quant == KvQuantMode::Int8);
+    let resident_kv = if gpu_lowered_qsa_kv {
+        true
+    } else if kv_quant == KvQuantMode::Int8 || qsa_long_ctx {
         false
     } else {
         (opts.resident_kv && chunk == 1) || verify_resident
@@ -594,10 +644,9 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
     let last_row_logits = opts.last_row_logits && chunk > 1 && matches!(output, OutputKind::Logits);
     let tap_layers = opts.tap_layers.clone();
     cfg.validate()?;
-    if verify_resident && (qsa_long_ctx || kv_quant == KvQuantMode::Int8) {
+    if verify_resident && (qsa_long_ctx || kv_quant == KvQuantMode::Int8) && !rocm_fused_ops {
         bail!(
-            "qwen4exp: verify_resident GPU handles do not yet lower qsa_long_ctx / int8 KV; \
-             use host-tracked DecodeSession for CPU parity or Phase 2 GPU lowering"
+            "qwen4exp: verify_resident GPU handles for qsa_long_ctx / int8 KV require ROCm fused ops"
         );
     }
     if verify_resident && scan_mode != ScanState::Portable {
@@ -666,6 +715,7 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
         &tap_layers,
         qsa_long_ctx,
         kv_quant,
+        gpu_lowered_qsa_kv,
     );
 
     let hc = HcDims::from_config(cfg, chunk);
@@ -745,6 +795,16 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
                     let group_size = layout.kv_group_size;
                     let groups = cfg.head_dim / group_size;
                     let scale_row = cfg.num_key_value_heads * groups;
+                    let scale_dt = if gpu_lowered_qsa_kv {
+                        DType::U8
+                    } else {
+                        DType::F16
+                    };
+                    let scale_w = if gpu_lowered_qsa_kv {
+                        scale_row * 2
+                    } else {
+                        scale_row
+                    };
                     for which in ["k", "v"] {
                         flow = flow.input(
                             attn_kv_q_input(i, which),
@@ -752,7 +812,7 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
                         );
                         flow = flow.input(
                             attn_kv_scale_input(i, which),
-                            Shape::new(&[1, cap, scale_row], DType::F16),
+                            Shape::new(&[1, cap, scale_w], scale_dt),
                         );
                     }
                 } else {
@@ -764,47 +824,63 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
                 if qsa_long_ctx {
                     let r = cfg.indexer_compress_ratio.max(1);
                     let max_blocks_past = cap / r;
-                    if max_blocks_past > 0 {
+                    if max_blocks_past > 0 || gpu_lowered_qsa_kv {
                         flow = flow.input(
                             attn_idx_pooled_input(i),
-                            Shape::new(&[1, max_blocks_past, cfg.indexer_head_dim], f),
+                            Shape::new(&[1, max_blocks_past.max(1), cfg.indexer_head_dim], f),
                         );
                     }
-                    if r > 1 {
+                    if r > 1 || gpu_lowered_qsa_kv {
                         flow = flow.input(
                             attn_idx_tail_input(i),
-                            Shape::new(&[1, r - 1, cfg.indexer_head_dim], f),
+                            Shape::new(&[1, r.saturating_sub(1).max(1), cfg.indexer_head_dim], f),
                         );
                     }
                 }
             }
         }
     }
-    flow = flow.input(ATTN_MASK_INPUT, Shape::new(&[1, cap + chunk], f));
-    if qsa_long_ctx {
-        let r = cfg.indexer_compress_ratio.max(1);
-        let max_blocks_past = cap / r;
-        let new_blocks_max = layout.qsa_new_blocks_max;
-        let total_blocks = max_blocks_past + new_blocks_max;
-        flow = flow
-            .input(QSA_BLOCK_MASK_INPUT, Shape::new(&[chunk, total_blocks], f))
-            .input(QSA_BLOCK_GATHER_INPUT, Shape::new(&[new_blocks_max * r], f))
-            .input(
-                QSA_COS_BLOCKS_INPUT,
-                Shape::new(&[new_blocks_max, rope_width], f),
-            )
-            .input(
-                QSA_SIN_BLOCKS_INPUT,
-                Shape::new(&[new_blocks_max, rope_width], f),
-            )
-            .input(
-                QSA_NEW_BLOCK_KSEQ_INPUT,
-                Shape::new(&[new_blocks_max, r], f),
-            );
-        if r > 1 {
+    if gpu_lowered_qsa_kv {
+        flow = flow.input(QSA_CTRL_INPUT, Shape::new(&[4], f));
+        if qsa_long_ctx {
+            let new_blocks_max = layout.qsa_new_blocks_max.max(1);
             flow = flow
-                .input(QSA_TAIL_IDX_INPUT, Shape::new(&[chunk, r - 1], f))
-                .input(QSA_TAIL_VALID_INPUT, Shape::new(&[chunk, r - 1], f));
+                .input(
+                    QSA_COS_BLOCKS_INPUT,
+                    Shape::new(&[new_blocks_max, rope_width], f),
+                )
+                .input(
+                    QSA_SIN_BLOCKS_INPUT,
+                    Shape::new(&[new_blocks_max, rope_width], f),
+                );
+        }
+    } else {
+        flow = flow.input(ATTN_MASK_INPUT, Shape::new(&[1, cap + chunk], f));
+        if qsa_long_ctx {
+            let r = cfg.indexer_compress_ratio.max(1);
+            let max_blocks_past = cap / r;
+            let new_blocks_max = layout.qsa_new_blocks_max;
+            let total_blocks = max_blocks_past + new_blocks_max;
+            flow = flow
+                .input(QSA_BLOCK_MASK_INPUT, Shape::new(&[chunk, total_blocks], f))
+                .input(QSA_BLOCK_GATHER_INPUT, Shape::new(&[new_blocks_max * r], f))
+                .input(
+                    QSA_COS_BLOCKS_INPUT,
+                    Shape::new(&[new_blocks_max, rope_width], f),
+                )
+                .input(
+                    QSA_SIN_BLOCKS_INPUT,
+                    Shape::new(&[new_blocks_max, rope_width], f),
+                )
+                .input(
+                    QSA_NEW_BLOCK_KSEQ_INPUT,
+                    Shape::new(&[new_blocks_max, r], f),
+                );
+            if r > 1 {
+                flow = flow
+                    .input(QSA_TAIL_IDX_INPUT, Shape::new(&[chunk, r - 1], f))
+                    .input(QSA_TAIL_VALID_INPUT, Shape::new(&[chunk, r - 1], f));
+            }
         }
     }
     flow = if host_embed {
@@ -841,7 +917,11 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
             .ok_or_else(|| anyhow!("decode flow needs the embedding output"))?
             .hir_id();
         let mut packed: Vec<HirNodeId> = Vec::new();
-        let mask = emit.flow_input(ATTN_MASK_INPUT)?.hir_id();
+        let mask = if !gpu_lowered_qsa_kv {
+            Some(emit.flow_input(ATTN_MASK_INPUT)?.hir_id())
+        } else {
+            None
+        };
         let cos = emit.flow_input(ROPE_COS_INPUT)?.hir_id();
         let sin = emit.flow_input(ROPE_SIN_INPUT)?.hir_id();
         let chunk_in = ChunkInputs {
@@ -854,13 +934,14 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
             None
         };
 
-        let shared_cached_bias = if !qsa_long_ctx
+        let shared_cached_bias = if !gpu_lowered_qsa_kv
+            && !qsa_long_ctx
             && chunk > 1
             && kinds.iter().any(|k| matches!(k, LayerKind::Indexed))
         {
             Some(crate::attention::build_cached_chunk_bias(
                 emit,
-                mask,
+                mask.expect("ATTN_MASK_INPUT registered when !gpu_lowered_qsa_kv"),
                 cap,
                 chunk,
                 attn.n_heads,
@@ -869,6 +950,12 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
             None
         };
 
+        let qsa_ctrl_node =
+            if gpu_lowered_qsa_kv && kinds.iter().any(|k| matches!(k, LayerKind::Indexed)) {
+                Some(emit.flow_input(QSA_CTRL_INPUT)?.hir_id())
+            } else {
+                None
+            };
         let (
             qsa_block_mask,
             qsa_block_gather,
@@ -877,7 +964,20 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
             qsa_new_block_kseq,
             qsa_tail_idx,
             qsa_tail_valid,
-        ) = if qsa_long_ctx && kinds.iter().any(|k| matches!(k, LayerKind::Indexed)) {
+        ) = if gpu_lowered_qsa_kv
+            && qsa_long_ctx
+            && kinds.iter().any(|k| matches!(k, LayerKind::Indexed))
+        {
+            (
+                None,
+                None,
+                Some(emit.flow_input(QSA_COS_BLOCKS_INPUT)?.hir_id()),
+                Some(emit.flow_input(QSA_SIN_BLOCKS_INPUT)?.hir_id()),
+                None,
+                None,
+                None,
+            )
+        } else if qsa_long_ctx && kinds.iter().any(|k| matches!(k, LayerKind::Indexed)) {
             let bm = emit.flow_input(QSA_BLOCK_MASK_INPUT)?.hir_id();
             let bg = emit.flow_input(QSA_BLOCK_GATHER_INPUT)?.hir_id();
             let cb = emit.flow_input(QSA_COS_BLOCKS_INPUT)?.hir_id();
@@ -1016,95 +1116,157 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
                     out
                 }
                 LayerKind::Indexed => {
-                    let kv_in = if kv_quant == KvQuantMode::Int8 {
-                        AttnKvIn::Int8(Int8KvCacheIn {
-                            k_q: emit.flow_input(&attn_kv_q_input(i, "k"))?.hir_id(),
-                            v_q: emit.flow_input(&attn_kv_q_input(i, "v"))?.hir_id(),
-                            k_scale: emit.flow_input(&attn_kv_scale_input(i, "k"))?.hir_id(),
-                            v_scale: emit.flow_input(&attn_kv_scale_input(i, "v"))?.hir_id(),
-                            group_size: kv_group_sz,
-                            mask,
-                            cap,
-                        })
-                    } else {
-                        AttnKvIn::F32(AttnCache {
-                            k: emit.flow_input(&attn_cache_input(i, "k"))?.hir_id(),
-                            v: emit.flow_input(&attn_cache_input(i, "v"))?.hir_id(),
-                            mask,
-                            cap,
-                        })
-                    };
-                    let qsa_in = if qsa_long_ctx {
-                        let dummy = qsa_block_mask.expect("qsa_long_ctx inputs initialized");
-                        let pooled = if qsa_max_blocks_past > 0 {
-                            emit.flow_input(&attn_idx_pooled_input(i))?.hir_id()
+                    if gpu_lowered_qsa_kv {
+                        let ctrl = qsa_ctrl_node.expect("qsa_ctrl initialized");
+                        let gpu_kv = if kv_quant == KvQuantMode::Int8 {
+                            GpuKvCacheIn::Int8 {
+                                k_q: emit.flow_input(&attn_kv_q_input(i, "k"))?.hir_id(),
+                                v_q: emit.flow_input(&attn_kv_q_input(i, "v"))?.hir_id(),
+                                k_scale: emit.flow_input(&attn_kv_scale_input(i, "k"))?.hir_id(),
+                                v_scale: emit.flow_input(&attn_kv_scale_input(i, "v"))?.hir_id(),
+                                group_size: kv_group_sz,
+                                ctrl,
+                                cap,
+                            }
                         } else {
-                            dummy
+                            GpuKvCacheIn::F32 {
+                                k: emit.flow_input(&attn_cache_input(i, "k"))?.hir_id(),
+                                v: emit.flow_input(&attn_cache_input(i, "v"))?.hir_id(),
+                                ctrl,
+                                cap,
+                            }
                         };
-                        let tail = if qsa_r > 1 {
-                            emit.flow_input(&attn_idx_tail_input(i))?.hir_id()
+                        let qsa_gpu_in = if qsa_long_ctx {
+                            Some(QsaGpuIn {
+                                pooled: emit.flow_input(&attn_idx_pooled_input(i))?.hir_id(),
+                                tail: emit.flow_input(&attn_idx_tail_input(i))?.hir_id(),
+                                cos_blocks: qsa_cos_blocks.unwrap(),
+                                sin_blocks: qsa_sin_blocks.unwrap(),
+                                ctrl,
+                                max_blocks_past: qsa_max_blocks_past,
+                                new_blocks_max: qsa_new_blocks_max,
+                                cap,
+                            })
                         } else {
-                            dummy
+                            None
                         };
-                        Some(QsaCacheIn {
-                            pooled,
-                            tail,
-                            block_mask: dummy,
-                            block_gather: qsa_block_gather.unwrap(),
-                            cos_blocks: qsa_cos_blocks.unwrap(),
-                            sin_blocks: qsa_sin_blocks.unwrap(),
-                            new_block_kseq: qsa_new_block_kseq.unwrap(),
-                            tail_idx: qsa_tail_idx.unwrap(),
-                            tail_valid: qsa_tail_valid.unwrap(),
-                            max_blocks_past: qsa_max_blocks_past,
-                            new_blocks_max: qsa_new_blocks_max,
-                            cap,
-                        })
-                    } else {
-                        None
-                    };
-                    let res = emit_attention_longctx(
-                        emit,
-                        &prefix,
-                        gates.mixed,
-                        cos,
-                        sin,
-                        attn,
-                        Some(qsa),
-                        qsa_in,
-                        Some(kv_in),
-                        shared_cached_bias,
-                        rocm_fused_ops,
-                    )?;
-                    let mut gb = HirMut::new(emit.hir());
-                    if let Some(i8_rows) = res.int8_kv {
-                        let groups = attn.head_dim / kv_group_sz;
-                        let scale_w = (chunk * attn.n_kv_heads * groups) as i64;
+                        let res = emit_attention_gpu_qsa_kv(
+                            emit,
+                            &prefix,
+                            gates.mixed,
+                            cos,
+                            sin,
+                            attn,
+                            qsa_long_ctx.then_some(qsa),
+                            qsa_gpu_in,
+                            gpu_kv,
+                            rocm_fused_ops,
+                        )?;
+                        let mut gb = HirMut::new(emit.hir());
                         let mut sink = kv_side_sink.lock().unwrap();
-                        sink.push(gb.reshape_(i8_rows.k_q, vec![1, kv_w as i64]));
-                        sink.push(gb.reshape_(i8_rows.v_q, vec![1, kv_w as i64]));
-                        sink.push(gb.reshape_(i8_rows.k_scale, vec![1, scale_w]));
-                        sink.push(gb.reshape_(i8_rows.v_scale, vec![1, scale_w]));
-                    } else {
-                        let rows = res.f32_kv.expect("f32 KV rows out");
-                        let k_node = gb.reshape_(rows.k, vec![1, kv_w as i64]);
-                        let v_node = gb.reshape_(rows.v, vec![1, kv_w as i64]);
-                        if resident_kv {
-                            let mut sink = kv_side_sink.lock().unwrap();
-                            sink.push(k_node);
-                            sink.push(v_node);
-                        } else {
-                            packed.push(k_node);
-                            packed.push(v_node);
+                        if let Some(stage) = res.kv_q8_stage {
+                            sink.push(stage);
+                        } else if let Some(rows) = res.f32_kv {
+                            sink.push(gb.reshape_(rows.k, vec![1, kv_w as i64]));
+                            sink.push(gb.reshape_(rows.v, vec![1, kv_w as i64]));
                         }
+                        if let Some(qo) = res.qsa_gpu {
+                            sink.push(qo.qsa_out);
+                            sink.push(qo.k_raw);
+                        }
+                        res.out
+                    } else {
+                        let mask = mask.expect("ATTN_MASK_INPUT");
+                        let kv_in = if kv_quant == KvQuantMode::Int8 {
+                            AttnKvIn::Int8(Int8KvCacheIn {
+                                k_q: emit.flow_input(&attn_kv_q_input(i, "k"))?.hir_id(),
+                                v_q: emit.flow_input(&attn_kv_q_input(i, "v"))?.hir_id(),
+                                k_scale: emit.flow_input(&attn_kv_scale_input(i, "k"))?.hir_id(),
+                                v_scale: emit.flow_input(&attn_kv_scale_input(i, "v"))?.hir_id(),
+                                group_size: kv_group_sz,
+                                mask,
+                                cap,
+                            })
+                        } else {
+                            AttnKvIn::F32(AttnCache {
+                                k: emit.flow_input(&attn_cache_input(i, "k"))?.hir_id(),
+                                v: emit.flow_input(&attn_cache_input(i, "v"))?.hir_id(),
+                                mask,
+                                cap,
+                            })
+                        };
+                        let qsa_in = if qsa_long_ctx {
+                            let dummy = qsa_block_mask.expect("qsa_long_ctx inputs initialized");
+                            let pooled = if qsa_max_blocks_past > 0 {
+                                emit.flow_input(&attn_idx_pooled_input(i))?.hir_id()
+                            } else {
+                                dummy
+                            };
+                            let tail = if qsa_r > 1 {
+                                emit.flow_input(&attn_idx_tail_input(i))?.hir_id()
+                            } else {
+                                dummy
+                            };
+                            Some(QsaCacheIn {
+                                pooled,
+                                tail,
+                                block_mask: dummy,
+                                block_gather: qsa_block_gather.unwrap(),
+                                cos_blocks: qsa_cos_blocks.unwrap(),
+                                sin_blocks: qsa_sin_blocks.unwrap(),
+                                new_block_kseq: qsa_new_block_kseq.unwrap(),
+                                tail_idx: qsa_tail_idx.unwrap(),
+                                tail_valid: qsa_tail_valid.unwrap(),
+                                max_blocks_past: qsa_max_blocks_past,
+                                new_blocks_max: qsa_new_blocks_max,
+                                cap,
+                            })
+                        } else {
+                            None
+                        };
+                        let res = emit_attention_longctx(
+                            emit,
+                            &prefix,
+                            gates.mixed,
+                            cos,
+                            sin,
+                            attn,
+                            Some(qsa),
+                            qsa_in,
+                            Some(kv_in),
+                            shared_cached_bias,
+                            rocm_fused_ops,
+                        )?;
+                        let mut gb = HirMut::new(emit.hir());
+                        if let Some(i8_rows) = res.int8_kv {
+                            let groups = attn.head_dim / kv_group_sz;
+                            let scale_w = (chunk * attn.n_kv_heads * groups) as i64;
+                            let mut sink = kv_side_sink.lock().unwrap();
+                            sink.push(gb.reshape_(i8_rows.k_q, vec![1, kv_w as i64]));
+                            sink.push(gb.reshape_(i8_rows.v_q, vec![1, kv_w as i64]));
+                            sink.push(gb.reshape_(i8_rows.k_scale, vec![1, scale_w]));
+                            sink.push(gb.reshape_(i8_rows.v_scale, vec![1, scale_w]));
+                        } else {
+                            let rows = res.f32_kv.expect("f32 KV rows out");
+                            let k_node = gb.reshape_(rows.k, vec![1, kv_w as i64]);
+                            let v_node = gb.reshape_(rows.v, vec![1, kv_w as i64]);
+                            if resident_kv {
+                                let mut sink = kv_side_sink.lock().unwrap();
+                                sink.push(k_node);
+                                sink.push(v_node);
+                            } else {
+                                packed.push(k_node);
+                                packed.push(v_node);
+                            }
+                        }
+                        if let Some(qsa_rows) = res.qsa {
+                            let pw = (qsa_new_blocks_max * qsa.head_dim) as i64;
+                            let kw = (chunk * qsa.head_dim) as i64;
+                            packed.push(gb.reshape_(qsa_rows.new_pooled, vec![1, pw]));
+                            packed.push(gb.reshape_(qsa_rows.k_raw, vec![1, kw]));
+                        }
+                        res.out
                     }
-                    if let Some(qsa_rows) = res.qsa {
-                        let pw = (qsa_new_blocks_max * qsa.head_dim) as i64;
-                        let kw = (chunk * qsa.head_dim) as i64;
-                        packed.push(gb.reshape_(qsa_rows.new_pooled, vec![1, pw]));
-                        packed.push(gb.reshape_(qsa_rows.k_raw, vec![1, kw]));
-                    }
-                    res.out
                 }
             };
             let x_mid = emit_hc_combine_with(emit, branch, x, gates, hc, fused_gpu_ops);
@@ -1276,6 +1438,8 @@ pub struct DecodeSession {
     idx_tail: Vec<Vec<f32>>,
     /// Shared QSA step control buffers when `layout.qsa_long_ctx` is true.
     qsa_step: Option<QsaStepBuffers>,
+    /// Compact `[pos_0, real_len, 0.0, 0.0]` control buffer for GPU-lowered QSA/KvQ8.
+    qsa_ctrl: [f32; 4],
     qsa_ratio: usize,
     idx_head_dim: usize,
     /// Convolution history per PLE layer.
@@ -1315,7 +1479,9 @@ impl DecodeSession {
         let max_blocks_past = cap / r;
         let groups = cfg.head_dim / layout.kv_group_size.max(1);
         let scale_row = cfg.num_key_value_heads * groups;
-        let (attn, attn_q) = if layout.kv_quant == KvQuantMode::Int8 {
+        let (attn, attn_q) = if layout.gpu_lowered_qsa_kv {
+            (Vec::new(), Vec::new())
+        } else if layout.kv_quant == KvQuantMode::Int8 {
             (
                 Vec::new(),
                 (0..layout.attn.len())
@@ -1337,7 +1503,23 @@ impl DecodeSession {
                 Vec::new(),
             )
         };
-        let (idx_pooled, idx_tail, qsa_step) = if layout.qsa_long_ctx {
+        let (idx_pooled, idx_tail, qsa_step) = if layout.gpu_lowered_qsa_kv && layout.qsa_long_ctx {
+            let nb = layout.qsa_new_blocks_max.max(1);
+            let rope_w = table_width(cfg);
+            (
+                Vec::new(),
+                Vec::new(),
+                Some(QsaStepBuffers {
+                    block_mask: Vec::new(),
+                    block_gather: Vec::new(),
+                    cos_blocks: vec![0.0; nb * rope_w],
+                    sin_blocks: vec![0.0; nb * rope_w],
+                    new_block_kseq: Vec::new(),
+                    tail_idx: Vec::new(),
+                    tail_valid: Vec::new(),
+                }),
+            )
+        } else if layout.qsa_long_ctx {
             (
                 (0..layout.attn.len())
                     .map(|_| vec![0f32; max_blocks_past * cfg.indexer_head_dim])
@@ -1375,6 +1557,7 @@ impl DecodeSession {
             idx_pooled,
             idx_tail,
             qsa_step,
+            qsa_ctrl: [0.0; 4],
             qsa_ratio: r,
             idx_head_dim: cfg.indexer_head_dim,
             ple: (0..layout.ple.len()).map(|_| vec![0f32; ple_w]).collect(),
@@ -1421,6 +1604,21 @@ impl DecodeSession {
 
     /// Bytes held in the host-side attention K/V cache across all indexed layers.
     pub fn kv_cache_bytes(&self) -> usize {
+        if self.layout.gpu_lowered_qsa_kv {
+            let n_layers = self.layout.attn.len();
+            let kv_row = self
+                .layout
+                .attn
+                .first()
+                .map(|&(_, w)| w / self.chunk.max(1))
+                .unwrap_or(0);
+            if self.layout.kv_quant == KvQuantMode::Int8 {
+                let gs = self.layout.kv_group_size.max(1);
+                let scale_bytes = (kv_row / gs) * 2;
+                return n_layers * self.cap * (kv_row * 2 + scale_bytes * 2);
+            }
+            return n_layers * self.cap * kv_row * 2 * 4;
+        }
         if self.layout.kv_quant == KvQuantMode::Int8 {
             self.attn_q
                 .iter()
@@ -1489,8 +1687,6 @@ impl DecodeSession {
             }
         }
         if layout.qsa_long_ctx {
-            let max_blocks_past = self.cap / self.qsa_ratio.max(1);
-            let total_blocks = max_blocks_past + layout.qsa_new_blocks_max;
             let rope_w = self
                 .qsa_step
                 .as_ref()
@@ -1503,15 +1699,30 @@ impl DecodeSession {
                     }
                 })
                 .unwrap_or(0);
-            self.qsa_step = Some(QsaStepBuffers {
-                block_mask: vec![0.0; chunk * total_blocks],
-                block_gather: vec![0.0; layout.qsa_new_blocks_max * self.qsa_ratio],
-                cos_blocks: vec![0.0; layout.qsa_new_blocks_max * rope_w],
-                sin_blocks: vec![0.0; layout.qsa_new_blocks_max * rope_w],
-                new_block_kseq: vec![0.0; layout.qsa_new_blocks_max * self.qsa_ratio],
-                tail_idx: vec![0.0; chunk * self.qsa_ratio.saturating_sub(1)],
-                tail_valid: vec![0.0; chunk * self.qsa_ratio.saturating_sub(1)],
-            });
+            if layout.gpu_lowered_qsa_kv {
+                let nb = layout.qsa_new_blocks_max.max(1);
+                self.qsa_step = Some(QsaStepBuffers {
+                    block_mask: Vec::new(),
+                    block_gather: Vec::new(),
+                    cos_blocks: vec![0.0; nb * rope_w],
+                    sin_blocks: vec![0.0; nb * rope_w],
+                    new_block_kseq: Vec::new(),
+                    tail_idx: Vec::new(),
+                    tail_valid: Vec::new(),
+                });
+            } else {
+                let max_blocks_past = self.cap / self.qsa_ratio.max(1);
+                let total_blocks = max_blocks_past + layout.qsa_new_blocks_max;
+                self.qsa_step = Some(QsaStepBuffers {
+                    block_mask: vec![0.0; chunk * total_blocks],
+                    block_gather: vec![0.0; layout.qsa_new_blocks_max * self.qsa_ratio],
+                    cos_blocks: vec![0.0; layout.qsa_new_blocks_max * rope_w],
+                    sin_blocks: vec![0.0; layout.qsa_new_blocks_max * rope_w],
+                    new_block_kseq: vec![0.0; layout.qsa_new_blocks_max * self.qsa_ratio],
+                    tail_idx: vec![0.0; chunk * self.qsa_ratio.saturating_sub(1)],
+                    tail_valid: vec![0.0; chunk * self.qsa_ratio.saturating_sub(1)],
+                });
+            }
         }
         self.layout = layout;
         Ok(())
@@ -1643,7 +1854,7 @@ impl DecodeSession {
                         v.push((names.attn[ai][0].as_str(), k.as_slice()));
                         v.push((names.attn[ai][1].as_str(), val.as_slice()));
                     }
-                    if self.layout.qsa_long_ctx {
+                    if self.layout.qsa_long_ctx && !self.layout.gpu_lowered_qsa_kv {
                         if !self.idx_pooled[ai].is_empty() {
                             v.push((
                                 names.idx_pooled[ai].as_str(),
@@ -1658,10 +1869,18 @@ impl DecodeSession {
                 }
             }
         }
-        v.push((ATTN_MASK_INPUT, self.mask.as_slice()));
+        if !self.layout.gpu_lowered_qsa_kv {
+            v.push((ATTN_MASK_INPUT, self.mask.as_slice()));
+        }
         v.push((PAD_MASK_INPUT, self.pad.as_slice()));
         v.push((CONV_SHIFT_INPUT, self.shift.as_slice()));
-        if let Some(qb) = self.qsa_step.as_ref() {
+        if self.layout.gpu_lowered_qsa_kv {
+            v.push((QSA_CTRL_INPUT, self.qsa_ctrl.as_slice()));
+            if let Some(qb) = self.qsa_step.as_ref() {
+                v.push((QSA_COS_BLOCKS_INPUT, qb.cos_blocks.as_slice()));
+                v.push((QSA_SIN_BLOCKS_INPUT, qb.sin_blocks.as_slice()));
+            }
+        } else if let Some(qb) = self.qsa_step.as_ref() {
             v.push((QSA_BLOCK_MASK_INPUT, qb.block_mask.as_slice()));
             v.push((QSA_BLOCK_GATHER_INPUT, qb.block_gather.as_slice()));
             v.push((QSA_COS_BLOCKS_INPUT, qb.cos_blocks.as_slice()));
@@ -1677,6 +1896,34 @@ impl DecodeSession {
 
     /// Populate the shared QSA long-context step control inputs for the
     /// upcoming step at `self.pos` with `self.real_len()` tokens.
+    /// Populate compact `[pos_0, real_len, 0, 0]` and block M-RoPE inputs
+    /// for a GPU-lowered QSA / `int8` KV step.
+    pub fn prepare_qsa_gpu_ctrl(&mut self, cfg: &Qwen4ExpConfig) -> Result<()> {
+        let real = self.real_len();
+        self.qsa_ctrl = [self.pos as f32, real as f32, 0.0, 0.0];
+        if let Some(qb) = self.qsa_step.as_mut() {
+            let r = self.qsa_ratio.max(1);
+            let p_past = self.pos / r;
+            let rope_w = table_width(cfg);
+            let new_blocks_max = self.layout.qsa_new_blocks_max.max(1);
+            let (cos0, sin0) = mrope_row(cfg, text_section_pos(0), rope_w);
+            for b in 0..new_blocks_max {
+                let tok0 = (p_past + b) * r;
+                let block_last = tok0 + (r - 1);
+                let c_off = b * rope_w;
+                if block_last < self.pos + real {
+                    let (cb, sb) = mrope_row(cfg, text_section_pos(tok0), rope_w);
+                    qb.cos_blocks[c_off..c_off + rope_w].copy_from_slice(&cb);
+                    qb.sin_blocks[c_off..c_off + rope_w].copy_from_slice(&sb);
+                } else {
+                    qb.cos_blocks[c_off..c_off + rope_w].copy_from_slice(&cos0);
+                    qb.sin_blocks[c_off..c_off + rope_w].copy_from_slice(&sin0);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn prepare_qsa_step(&mut self, cfg: &Qwen4ExpConfig) -> Result<()> {
         let real = self.real_len();
         let r = self.qsa_ratio.max(1);
@@ -2127,6 +2374,86 @@ impl DecodeSession {
         self.shift = [0.0];
         self.history.clone_from(&snap.history);
     }
+}
+
+/// Commit `commit` tokens of GPU-lowered `int8`/F32 KV and/or QSA indexer state
+/// directly on device (`commit <= chunk`).
+pub fn commit_qsa_kv_gpu_step(
+    compiled: &mut rlx_runtime::CompiledGraph,
+    layout: &DecodeLayout,
+    names: &DecodeNames,
+    cfg: &Qwen4ExpConfig,
+    pos: usize,
+    commit: usize,
+    chunk: usize,
+) -> Result<()> {
+    if !layout.gpu_lowered_qsa_kv {
+        return Ok(());
+    }
+    let kv_w = cfg.num_key_value_heads * cfg.head_dim;
+    if layout.kv_quant == KvQuantMode::Int8 {
+        let groups = cfg.head_dim / layout.kv_group_size.max(1);
+        let scale_b = cfg.num_key_value_heads * groups * 2;
+        let items: Vec<(usize, &str, &str, &str, &str)> = layout
+            .gpu_kv_q8_stage_out_indices
+            .iter()
+            .enumerate()
+            .map(|(ai, &out_idx)| {
+                (
+                    out_idx,
+                    names.attn_q[ai][0].as_str(),
+                    names.attn_q[ai][1].as_str(),
+                    names.attn_scale[ai][0].as_str(),
+                    names.attn_scale[ai][1].as_str(),
+                )
+            })
+            .collect();
+        if !items.is_empty()
+            && !compiled.commit_kv_q8_batch(&items, pos, commit, chunk, kv_w, scale_b)
+        {
+            bail!("qwen4exp: GPU commit_kv_q8_batch failed at pos={pos}, commit={commit}");
+        }
+    } else {
+        let dst_off = pos * kv_w;
+        let span = commit * kv_w;
+        for (ai, &(k_out, v_out)) in layout.kv_out_indices.iter().enumerate() {
+            if !compiled.copy_output_to_handle(&names.attn[ai][0], k_out, 0, dst_off, span)
+                || !compiled.copy_output_to_handle(&names.attn[ai][1], v_out, 0, dst_off, span)
+            {
+                bail!("qwen4exp: GPU F32 KV D2D commit failed on attention layer {ai}");
+            }
+        }
+    }
+    if layout.qsa_long_ctx {
+        let r = cfg.indexer_compress_ratio.max(1);
+        let items: Vec<(usize, usize, &str, &str)> = layout
+            .gpu_qsa_out_indices
+            .iter()
+            .enumerate()
+            .map(|(ai, &(qsa_out, kraw_out))| {
+                (
+                    qsa_out,
+                    kraw_out,
+                    names.idx_pooled[ai].as_str(),
+                    names.idx_tail[ai].as_str(),
+                )
+            })
+            .collect();
+        if !items.is_empty()
+            && !compiled.commit_qsa_batch(
+                &items,
+                pos,
+                commit,
+                chunk,
+                r,
+                cfg.indexer_head_dim,
+                layout.gpu_qsa_sel_stride,
+            )
+        {
+            bail!("qwen4exp: GPU commit_qsa_batch failed at pos={pos}, commit={commit}");
+        }
+    }
+    Ok(())
 }
 
 /// Pre-formatted input names, so the hot loop does no string formatting.

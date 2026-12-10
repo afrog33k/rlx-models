@@ -20,7 +20,9 @@ use rlx_flow::{Emit, GgufPackedBank, GgufPackedLinear};
 use rlx_ir::hir::HirMut;
 use rlx_ir::op::{Activation, Op};
 use rlx_ir::quant::QuantScheme;
-use rlx_ir::{DType, HirGraphExt, HirNodeId, Node, NodeId, OpExtension, Shape, VjpContext, register_op};
+use rlx_ir::{
+    DType, HirGraphExt, HirNodeId, Node, NodeId, OpExtension, Shape, VjpContext, register_op,
+};
 use std::sync::{Arc, OnceLock};
 
 pub const OP_HC_GROUPED_RMS_NORM: &str = "rlx.qwen4_hc_grouped_rms_norm";
@@ -37,6 +39,9 @@ pub const OP_GDN_PREP: &str = "rlx.qwen4_gdn_prep";
 pub const OP_GDN_PREP_MASKED: &str = "rlx.qwen4_gdn_prep_masked";
 pub const OP_GDN_GATED_RMS_NORM: &str = "rlx.qwen4_gdn_gated_rms_norm";
 pub const OP_PER_HEAD_RMS_ROPE: &str = "rlx.qwen4_per_head_rms_rope";
+pub const OP_QSA_APPEND_AND_SELECT: &str = "rlx.qwen4_qsa_append_and_select";
+pub const OP_KV_Q8_QUANTIZE: &str = "rlx.qwen4_kv_q8_quantize";
+pub const OP_KV_Q8_ATTEND: &str = "rlx.qwen4_kv_q8_attend";
 
 /// Parse `RLX_QWEN4_FUSED_OPS` raw value: enabled unless `"0"`, `"false"`, or `"off"`.
 pub fn parse_fused_ops_env(val: Option<&str>) -> bool {
@@ -83,6 +88,9 @@ enum Qwen4CustomOpKind {
     GdnPrepMasked,
     GdnGatedRmsNorm,
     PerHeadRmsRope,
+    QsaAppendAndSelect,
+    KvQ8Quantize,
+    KvQ8Attend,
 }
 
 struct Qwen4CustomOpIr {
@@ -154,15 +162,47 @@ impl OpExtension for Qwen4CustomOpIr {
                 let head_dim = read_u32_le(attrs, 8).unwrap_or(1) as usize;
                 Shape::new(&[1, seq, heads * head_dim], DType::F32)
             }
+            Qwen4CustomOpKind::QsaAppendAndSelect => {
+                let s = read_u32_le(attrs, 0).unwrap_or(1) as usize;
+                let r = read_u32_le(attrs, 4).unwrap_or(1).max(1) as usize;
+                let hd_idx = read_u32_le(attrs, 12).unwrap_or(1) as usize;
+                let k_sel = read_u32_le(attrs, 20).unwrap_or(1) as usize;
+                let b_new_max = read_u32_le(attrs, 28).unwrap_or(1) as usize;
+                let max_sel = k_sel * r + r.saturating_sub(1);
+                let sel_stride = (1 + max_sel).div_ceil(4) * 4;
+                Shape::new(&[s * sel_stride + b_new_max * hd_idx], DType::F32)
+            }
+            Qwen4CustomOpKind::KvQ8Quantize => {
+                let s = read_u32_le(attrs, 0).unwrap_or(1) as usize;
+                let n_kv = read_u32_le(attrs, 4).unwrap_or(1) as usize;
+                let head_dim = read_u32_le(attrs, 8).unwrap_or(1) as usize;
+                let group_size = read_u32_le(attrs, 12).unwrap_or(1).max(1) as usize;
+                let groups = (head_dim / group_size).max(1);
+                let q_blk = (s * n_kv * head_dim).div_ceil(16) * 16;
+                let s_blk = (s * n_kv * groups * 2).div_ceil(16) * 16;
+                Shape::new(&[2 * q_blk + 2 * s_blk], DType::U8)
+            }
+            Qwen4CustomOpKind::KvQ8Attend => {
+                let heads = read_u32_le(attrs, 0).unwrap_or(1) as usize;
+                let seq_q = read_u32_le(attrs, 8).unwrap_or(1) as usize;
+                let head_dim = read_u32_le(attrs, 12).unwrap_or(1) as usize;
+                Shape::new(&[1, seq_q, heads * head_dim], DType::F32)
+            }
         }
     }
 
     fn verify(&self, node: &Node, inputs: &[&Shape]) -> Vec<String> {
         let mut errs = Vec::new();
-        for (idx, s) in inputs.iter().enumerate() {
-            if s.dtype() != DType::F32 {
-                errs.push(format!("input[{idx}] must be F32, got {}", s.dtype()));
+        if !matches!(self.kind, Qwen4CustomOpKind::KvQ8Attend) {
+            for (idx, s) in inputs.iter().enumerate() {
+                if s.dtype() != DType::F32 {
+                    errs.push(format!("input[{idx}] must be F32, got {}", s.dtype()));
+                }
             }
+        } else if let Some(q) = inputs.first()
+            && q.dtype() != DType::F32
+        {
+            errs.push(format!("input[0] must be F32, got {}", q.dtype()));
         }
         let Op::Custom { attrs, .. } = &node.op else {
             return errs;
@@ -303,6 +343,21 @@ impl OpExtension for Qwen4CustomOpIr {
                     errs.push(format!("expected 24 attr bytes, got {}", attrs.len()));
                 }
             }
+            Qwen4CustomOpKind::QsaAppendAndSelect => {
+                if attrs.len() != 36 {
+                    errs.push(format!("expected 36 attr bytes, got {}", attrs.len()));
+                }
+            }
+            Qwen4CustomOpKind::KvQ8Quantize => {
+                if attrs.len() != 16 {
+                    errs.push(format!("expected 16 attr bytes, got {}", attrs.len()));
+                }
+            }
+            Qwen4CustomOpKind::KvQ8Attend => {
+                if attrs.len() != 40 {
+                    errs.push(format!("expected 40 attr bytes, got {}", attrs.len()));
+                }
+            }
         }
         errs
     }
@@ -317,20 +372,39 @@ pub fn ensure_qwen4_fused_ops_registered() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
         for (name, n_inputs, kind) in [
-            (OP_HC_GROUPED_RMS_NORM, 2, Qwen4CustomOpKind::HcGroupedRmsNorm),
+            (
+                OP_HC_GROUPED_RMS_NORM,
+                2,
+                Qwen4CustomOpKind::HcGroupedRmsNorm,
+            ),
             (OP_HC_LO_SILU, 1, Qwen4CustomOpKind::HcLoSilu),
             (OP_HC_MIX_COLLAPSE, 2, Qwen4CustomOpKind::HcMixCollapse),
             (OP_HC_COMBINE, 3, Qwen4CustomOpKind::HcCombine),
             (OP_SWIGLU2, 2, Qwen4CustomOpKind::SwiGlu2),
             (OP_MOE_COMBINE, 4, Qwen4CustomOpKind::MoeCombine),
             (OP_CARRIED_CONV1D, 3, Qwen4CustomOpKind::CarriedConv1d),
-            (OP_CARRIED_CONV1D_SHIFT, 4, Qwen4CustomOpKind::CarriedConv1dShift),
-            (OP_CARRIED_CONV1D_RING, 4, Qwen4CustomOpKind::CarriedConv1dRing),
+            (
+                OP_CARRIED_CONV1D_SHIFT,
+                4,
+                Qwen4CustomOpKind::CarriedConv1dShift,
+            ),
+            (
+                OP_CARRIED_CONV1D_RING,
+                4,
+                Qwen4CustomOpKind::CarriedConv1dRing,
+            ),
             (OP_GDN_LAZY, 8, Qwen4CustomOpKind::GdnLazy),
             (OP_GDN_PREP, 5, Qwen4CustomOpKind::GdnPrep),
             (OP_GDN_PREP_MASKED, 6, Qwen4CustomOpKind::GdnPrepMasked),
             (OP_GDN_GATED_RMS_NORM, 3, Qwen4CustomOpKind::GdnGatedRmsNorm),
             (OP_PER_HEAD_RMS_ROPE, 4, Qwen4CustomOpKind::PerHeadRmsRope),
+            (
+                OP_QSA_APPEND_AND_SELECT,
+                8,
+                Qwen4CustomOpKind::QsaAppendAndSelect,
+            ),
+            (OP_KV_Q8_QUANTIZE, 2, Qwen4CustomOpKind::KvQ8Quantize),
+            (OP_KV_Q8_ATTEND, 8, Qwen4CustomOpKind::KvQ8Attend),
         ] {
             register_op(Arc::new(Qwen4CustomOpIr {
                 name,

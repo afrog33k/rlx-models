@@ -256,8 +256,7 @@ fn zero_beta(g: &mut Graph, params: &mut Params, name: &str, n: usize) -> NodeId
 pub(crate) fn packed_byte_len(scheme: rlx_ir::quant::QuantScheme, elems: usize) -> Option<usize> {
     let bs = scheme.gguf_block_size() as usize;
     let bb = scheme.gguf_block_bytes() as usize;
-    (scheme.is_gguf() && bs > 0 && bb > 0 && elems.is_multiple_of(bs))
-        .then(|| (elems / bs) * bb)
+    (scheme.is_gguf() && bs > 0 && bb > 0 && elems.is_multiple_of(bs)).then(|| (elems / bs) * bb)
 }
 
 /// Two-slice LM-head shortlist plan (`98304` common tokens + `[248032..248096)`
@@ -603,7 +602,9 @@ pub fn build_decoder_graph_with_opts(
     host_embed: bool,
     packed: &mut Packed,
 ) -> Result<(Graph, Params, DecoderOutputs)> {
-    build_decoder_graph_with_rocm_opts(cfg, weights, batch, block, past_seq, host_embed, false, packed)
+    build_decoder_graph_with_rocm_opts(
+        cfg, weights, batch, block, past_seq, host_embed, false, packed,
+    )
 }
 
 /// [`build_decoder_graph_with_opts`] with optional native ROCm custom-op fusion.
@@ -619,6 +620,27 @@ pub fn build_decoder_graph_with_rocm_opts(
     packed: &mut Packed,
 ) -> Result<(Graph, Params, DecoderOutputs)> {
     build_decoder_graph_with_rocm_flags(
+        cfg, weights, batch, block, past_seq, host_embed, rocm_fused, rocm_fused, false, packed,
+    )
+}
+
+/// Like [`build_decoder_graph_with_rocm_opts`], optionally expecting a 4D
+/// `[batch, 1, block, past_seq + block]` additive sliding-window attention bias
+/// in `attn_mask` so a fixed-size modular ring cache can serve arbitrary
+/// `n_past > sliding_window` without growing `past_seq`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_decoder_graph_with_rocm_windowed(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    block: usize,
+    past_seq: usize,
+    host_embed: bool,
+    rocm_fused: bool,
+    rolling_window: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params, DecoderOutputs)> {
+    build_decoder_graph_with_rocm_flags(
         cfg,
         weights,
         batch,
@@ -627,6 +649,7 @@ pub fn build_decoder_graph_with_rocm_opts(
         host_embed,
         rocm_fused,
         rocm_fused,
+        rolling_window,
         packed,
     )
 }
@@ -641,6 +664,7 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
     host_embed: bool,
     rocm_conv: bool,
     rocm_swiglu: bool,
+    rolling_window: bool,
     packed: &mut Packed,
 ) -> Result<(Graph, Params, DecoderOutputs)> {
     reject_d2t(weights)?;
@@ -664,7 +688,25 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
 
     let cos = g.input("rope_cos", Shape::new(&[block, half], f));
     let sin = g.input("rope_sin", Shape::new(&[block, half], f));
-    let attn_mask = g.input("attn_mask", Shape::new(&[batch, total], f));
+    let attn_mask = g.input(
+        "attn_mask",
+        if rolling_window {
+            Shape::new(&[batch, 1, block, total], f)
+        } else {
+            Shape::new(&[batch, total], f)
+        },
+    );
+    let attn_bias = if rolling_window {
+        Some(g.add_node(
+            Op::Expand {
+                target_shape: vec![batch as i64, nh as i64, block as i64, total as i64],
+            },
+            vec![attn_mask],
+            Shape::new(&[batch, nh, block, total], f),
+        ))
+    } else {
+        None
+    };
     let past: Vec<(NodeId, NodeId)> = (0..cfg.num_hidden_layers)
         .map(|i| {
             let s = Shape::new(&[batch, past_seq, cfg.kv_proj_dim()], f);
@@ -820,7 +862,8 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
         block_kv.push(v);
 
         let attn_shape = Shape::new(&[batch, block, cfg.q_proj_dim()], f);
-        let attn = if rocm_conv
+        let attn = if !rolling_window
+            && rocm_conv
             && !rlx_ir::env::flag("RLX_DFLASH_NO_GQA_ATTN")
             && cfg.q_proj_dim() == nh * dh
         {
@@ -853,7 +896,11 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
             let v_all = g.concat_(vec![past[il].1, v], 1);
             let k_rep = repeat_kv(&mut g, k_all, batch, total, nkv, dh, group);
             let v_rep = repeat_kv(&mut g, v_all, batch, total, nkv, dh, group);
-            g.attention(q, k_rep, v_rep, attn_mask, nh, dh, attn_shape)
+            if let Some(bias) = attn_bias {
+                g.attention_bias(q, k_rep, v_rep, bias, nh, dh, attn_shape)
+            } else {
+                g.attention(q, k_rep, v_rep, attn_mask, nh, dh, attn_shape)
+            }
         };
 
         let (ow, os) = load_proj(
@@ -865,15 +912,8 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
         )?;
         let mut attn_out = emit_proj(&mut g, attn, ow, os, Shape::new(&[batch, block, h], f));
         if let Some((d, base, c)) = attn_delta {
-            attn_out = emit_dyn_conv_rocm_opts(
-                &mut g,
-                attn_out,
-                d,
-                base,
-                ConvSide::Post,
-                &c,
-                rocm_conv,
-            );
+            attn_out =
+                emit_dyn_conv_rocm_opts(&mut g, attn_out, d, base, ConvSide::Post, &c, rocm_conv);
         }
         let ffn_inp = g.add(res, attn_out);
 
@@ -903,15 +943,8 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
                     s,
                     Shape::new(&[batch, block, c.dynamic_dim(h)], f),
                 );
-                normed = emit_dyn_conv_rocm_opts(
-                    &mut g,
-                    normed,
-                    d,
-                    base,
-                    ConvSide::Pre,
-                    &c,
-                    rocm_conv,
-                );
+                normed =
+                    emit_dyn_conv_rocm_opts(&mut g, normed, d, base, ConvSide::Pre, &c, rocm_conv);
                 Some((d, base, c))
             }
         };
@@ -970,8 +1003,20 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
         } else {
             let (gw, gs) = load_proj(&mut g, &mut params, packed, weights, &gate_key)?;
             let (uw, us) = load_proj(&mut g, &mut params, packed, weights, &up_key)?;
-            let gate = emit_proj(&mut g, normed, gw, gs, Shape::new(&[batch, block, inter], f));
-            let up = emit_proj(&mut g, normed, uw, us, Shape::new(&[batch, block, inter], f));
+            let gate = emit_proj(
+                &mut g,
+                normed,
+                gw,
+                gs,
+                Shape::new(&[batch, block, inter], f),
+            );
+            let up = emit_proj(
+                &mut g,
+                normed,
+                uw,
+                us,
+                Shape::new(&[batch, block, inter], f),
+            );
             let s = g.silu(gate);
             g.mul(s, up)
         };
@@ -984,15 +1029,8 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
         )?;
         let mut ffn_out = emit_proj(&mut g, act, dw, ds, Shape::new(&[batch, block, h], f));
         if let Some((d, base, c)) = ffn_delta {
-            ffn_out = emit_dyn_conv_rocm_opts(
-                &mut g,
-                ffn_out,
-                d,
-                base,
-                ConvSide::Post,
-                &c,
-                rocm_conv,
-            );
+            ffn_out =
+                emit_dyn_conv_rocm_opts(&mut g, ffn_out, d, base, ConvSide::Post, &c, rocm_conv);
         }
         x = g.add(ffn_inp, ffn_out);
     }
@@ -1585,15 +1623,18 @@ pub(crate) mod tests {
             bytes: vec![0u8; full_bytes],
         };
         let mut packed = HashMap::new();
-        let (g, _, meta) = build_decoder_graph_with_rocm_opts(
-            &c, &mut w, 1, 4, 2, true, false, &mut packed,
-        )
-        .unwrap();
+        let (g, _, meta) =
+            build_decoder_graph_with_rocm_opts(&c, &mut w, 1, 4, 2, true, false, &mut packed)
+                .unwrap();
         assert!(meta.shared_params.is_empty());
         let (got_scheme, got_shape) = packed.get("output.weight").unwrap();
         assert_eq!(*got_scheme, scheme);
         assert_eq!(got_shape, &vec![65_536usize, H]);
-        let lm_node = g.nodes().iter().find(|n| matches!(n.op, rlx_ir::op::Op::DequantMatMul { .. })).unwrap();
+        let lm_node = g
+            .nodes()
+            .iter()
+            .find(|n| matches!(n.op, rlx_ir::op::Op::DequantMatMul { .. }))
+            .unwrap();
         assert_eq!(lm_node.shape, Shape::new(&[1, 4, 65_536], DType::F32));
     }
 
@@ -1633,7 +1674,7 @@ pub(crate) mod tests {
             let mut w_g = synth(&c);
             let mut p_g = HashMap::new();
             let (g_g, params_g, _meta_g) = build_decoder_graph_with_rocm_flags(
-                &c, &mut w_g, 1, block, past_seq, false, rc, rs, &mut p_g,
+                &c, &mut w_g, 1, block, past_seq, false, rc, rs, false, &mut p_g,
             )
             .unwrap();
             let mut s_g = Session::new(Device::Rocm).compile(g_g);
@@ -1674,7 +1715,10 @@ pub(crate) mod tests {
             inputs_cpu.iter().map(|(n, d)| (n.as_str(), *d)).collect();
         let outs_cpu = s_cpu.run(&refs_cpu);
         let diff_vec = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
         };
         let outs_u = run_rocm(false, false);
         let outs_c = run_rocm(true, false);
@@ -1685,7 +1729,10 @@ pub(crate) mod tests {
         let d_swiglu = diff_vec(&outs_cpu[meta_cpu.hidden], &outs_s[meta_cpu.hidden]);
         let d_both = diff_vec(&outs_cpu[meta_cpu.hidden], &outs_b[meta_cpu.hidden]);
         let kv0_c = diff_vec(&outs_cpu[meta_cpu.kv_base], &outs_c[meta_cpu.kv_base]);
-        let kv1_c = diff_vec(&outs_cpu[meta_cpu.kv_base + 2], &outs_c[meta_cpu.kv_base + 2]);
+        let kv1_c = diff_vec(
+            &outs_cpu[meta_cpu.kv_base + 2],
+            &outs_c[meta_cpu.kv_base + 2],
+        );
         eprintln!(
             "diffs: unfused={d_unfused:.6} conv_only={d_conv:.6} (kv0={kv0_c:.6} kv1={kv1_c:.6}) swiglu_only={d_swiglu:.6} both={d_both:.6}"
         );
