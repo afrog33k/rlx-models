@@ -41,11 +41,13 @@ use crate::decode::{
     build_qwen4exp_step_flow_with_rocm_fused,
 };
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
-use crate::ple::{GgufPleRows, PleRowSource, RamPleRows, ngram_embeddings, ple_embed_input};
+use crate::ple::{
+    GgufPleRows, PleRowSource, RamPleRows, ngram_embeddings_batch, ple_embed_input,
+};
 use crate::rope::{mrope_tables, text_section_pos};
 use crate::runner::{
-    RunnerOptions, discover_split_ple_shard, host_embeds_for, next_param_scope, path_str,
-    with_weight_source,
+    RunnerOptions, SharedPackedLoader, discover_split_ple_shard, host_embeds_for, next_param_scope,
+    path_str, with_weight_source,
 };
 
 /// Telemetry and acceptance statistics from [`Qwen4DflashRunner::generate_greedy`].
@@ -82,6 +84,7 @@ struct Qwen4DflashTarget {
     prefill: Option<(CompiledGraph, DecodeLayout, usize)>,
     ple: Option<Box<dyn PleRowSource + Send>>,
     ple_modules: Vec<usize>,
+    ple_hashes: Vec<PleHash>,
     embed_host: Option<Arc<Vec<f32>>>,
     consumed: usize,
     handles_bound: bool,
@@ -99,6 +102,17 @@ struct Qwen4DflashTarget {
 }
 
 impl Qwen4DflashTarget {
+    fn prefetch_ple(&mut self, toks: &[u32]) {
+        if self.ple_hashes.is_empty() || toks.is_empty() {
+            return;
+        }
+        if let Some(rows) = self.ple.as_mut() {
+            let history = self.session.ngram_history();
+            rows.set_ngram_context(&self.ple_hashes, history, self.cfg.ple_eos_token_id);
+            rows.prefetch_batch(toks);
+        }
+    }
+
     fn ple_inputs(&mut self, toks: &[u32]) -> Result<Vec<(String, Vec<f32>)>> {
         let mut ple_bufs = Vec::with_capacity(self.ple_modules.len());
         if !self.ple_modules.is_empty() {
@@ -106,11 +120,15 @@ impl Qwen4DflashTarget {
                 "qwen4exp: checkpoint has a PLE layer but no n-gram row source was opened",
             )?;
             let history = self.session.ngram_history().to_vec();
-            for &idx in &self.ple_modules {
-                let hash = PleHash::derive(&self.cfg, idx);
-                let emb = ngram_embeddings(&hash, toks, &history, self.cfg.ple_head_dim, |r| {
-                    rows.row(r)
-                })?;
+            for (pos, &idx) in self.ple_modules.iter().enumerate() {
+                let hash = &self.ple_hashes[pos];
+                let emb = ngram_embeddings_batch(
+                    hash,
+                    toks,
+                    &history,
+                    self.cfg.ple_head_dim,
+                    rows.as_mut(),
+                )?;
                 ple_bufs.push((ple_embed_input(idx), emb));
             }
         }
@@ -479,6 +497,9 @@ impl DflashTarget for Qwen4DflashTarget {
                 self.cap
             );
         }
+        if let Some(rows) = self.ple.as_mut() {
+            rows.reset_prefetch();
+        }
         let t0 = Instant::now();
         let mut all_taps = Vec::with_capacity(prompt.len() * self.tap_width);
         let mut last_logits = Vec::new();
@@ -750,103 +771,51 @@ impl Qwen4DflashRunner {
 
         let mut target_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
 
-        let embed_host = if opts.host_embed {
-            let mut owned_emb_loader;
-            let loader_ref = if opts.packed {
-                target_loader.as_mut()
+        let (embed_host, verify_compiled, verify_layout, prefill, burst_verify) = {
+            let mut shared_target = SharedPackedLoader::new(target_loader.as_mut());
+
+            let embed_host = if opts.host_embed {
+                let mut owned_emb_loader;
+                let loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
+                    &mut shared_target
+                } else {
+                    owned_emb_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+                    owned_emb_loader.as_mut()
+                };
+                let (emb, _) = with_weight_source(&cfg, loader_ref, opts.packed, |src| {
+                    src.take(EMBED_KEY, false)
+                })?;
+                Some(Arc::new(emb))
             } else {
-                owned_emb_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
-                owned_emb_loader.as_mut()
+                None
             };
-            let (emb, _) = with_weight_source(&cfg, loader_ref, opts.packed, |src| {
-                src.take(EMBED_KEY, false)
-            })?;
-            Some(Arc::new(emb))
-        } else {
-            None
-        };
 
-        let use_lazy_gdn = rocm_fused && !rlx_ir::env::flag("RLX_QWEN4_NO_LAZY_GDN");
-        let use_gpu_argmax = rocm_fused && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
-        let verify_opts = DecodeStepOpts {
-            host_embed: opts.host_embed,
-            resident_kv: true,
-            resident_conv: true,
-            verify_resident: true,
-            lazy_gdn_ring: use_lazy_gdn,
-            argmax_logits: use_gpu_argmax,
-            last_row_logits: false,
-            tap_layers: capture_layers.clone(),
-        };
-        let mut owned_verify_loader;
-        let verify_loader_ref = if opts.packed {
-            target_loader.as_mut()
-        } else {
-            owned_verify_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
-            owned_verify_loader.as_mut()
-        };
-        let (verify_built, verify_layout) =
-            with_weight_source(&cfg, verify_loader_ref, opts.packed, |src| {
-                build_qwen4exp_step_flow_with_rocm_fused(
-                    &cfg,
-                    src,
-                    cap,
-                    block_size,
-                    OutputKind::Logits,
-                    ScanState::Portable,
-                    verify_opts.clone(),
-                    fused,
-                    rocm_fused,
-                )
-            })?;
-        let verify_compiled =
-            rlx_runtime::with_param_sharing_scope(&scope, || compile_built(verify_built, opts.device))?;
-
-        let prefill = if opts.prefill_chunk > 1 {
-            let chunk = opts.prefill_chunk;
-            let pre_opts = DecodeStepOpts {
+            let use_lazy_gdn = rocm_fused && !rlx_ir::env::flag("RLX_QWEN4_NO_LAZY_GDN");
+            let use_gpu_argmax = rocm_fused && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
+            let verify_opts = DecodeStepOpts {
                 host_embed: opts.host_embed,
-                resident_kv: false,
-                resident_conv: false,
-                verify_resident: false,
-                lazy_gdn_ring: false,
-                argmax_logits: false,
-                last_row_logits: true,
+                resident_kv: true,
+                resident_conv: true,
+                verify_resident: true,
+                lazy_gdn_ring: use_lazy_gdn,
+                argmax_logits: use_gpu_argmax,
+                last_row_logits: false,
                 tap_layers: capture_layers.clone(),
             };
-            let mut pre_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
-            let (pre_built, pre_layout) =
-                with_weight_source(&cfg, pre_loader.as_mut(), opts.packed, |src| {
+            let mut owned_verify_loader;
+            let verify_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
+                &mut shared_target
+            } else {
+                owned_verify_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+                owned_verify_loader.as_mut()
+            };
+            let (verify_built, verify_layout) =
+                with_weight_source(&cfg, verify_loader_ref, opts.packed, |src| {
                     build_qwen4exp_step_flow_with_rocm_fused(
                         &cfg,
                         src,
                         cap,
-                        chunk,
-                        OutputKind::Logits,
-                        ScanState::Portable,
-                        pre_opts,
-                        fused,
-                        rocm_fused,
-                    )
-                })?;
-            let pre_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {
-                compile_built(pre_built, opts.device)
-            })?;
-            Some((pre_compiled, pre_layout, chunk))
-        } else {
-            None
-        };
-
-        let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
-        let burst_verify = if burst_block > block_size {
-            let mut burst_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
-            let (b_built, b_layout) =
-                with_weight_source(&cfg, burst_loader.as_mut(), opts.packed, |src| {
-                    build_qwen4exp_step_flow_with_rocm_fused(
-                        &cfg,
-                        src,
-                        cap,
-                        burst_block,
+                        block_size,
                         OutputKind::Logits,
                         ScanState::Portable,
                         verify_opts.clone(),
@@ -854,13 +823,85 @@ impl Qwen4DflashRunner {
                         rocm_fused,
                     )
                 })?;
-            let b_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {
-                compile_built(b_built, opts.device)
+            let verify_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {
+                compile_built(verify_built, opts.device)
             })?;
-            Some((b_compiled, b_layout, burst_block))
-        } else {
-            None
+
+            let prefill = if opts.prefill_chunk > 1 {
+                let chunk = opts.prefill_chunk;
+                let pre_opts = DecodeStepOpts {
+                    host_embed: opts.host_embed,
+                    resident_kv: false,
+                    resident_conv: false,
+                    verify_resident: false,
+                    lazy_gdn_ring: false,
+                    argmax_logits: false,
+                    last_row_logits: true,
+                    tap_layers: capture_layers.clone(),
+                };
+                let mut owned_pre_loader;
+                let pre_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
+                    &mut shared_target
+                } else {
+                    owned_pre_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+                    owned_pre_loader.as_mut()
+                };
+                let (pre_built, pre_layout) =
+                    with_weight_source(&cfg, pre_loader_ref, opts.packed, |src| {
+                        build_qwen4exp_step_flow_with_rocm_fused(
+                            &cfg,
+                            src,
+                            cap,
+                            chunk,
+                            OutputKind::Logits,
+                            ScanState::Portable,
+                            pre_opts,
+                            fused,
+                            rocm_fused,
+                        )
+                    })?;
+                let pre_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {
+                    compile_built(pre_built, opts.device)
+                })?;
+                Some((pre_compiled, pre_layout, chunk))
+            } else {
+                None
+            };
+
+            let burst_verify = if burst_block > block_size {
+                let mut owned_burst_loader;
+                let burst_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
+                    &mut shared_target
+                } else {
+                    owned_burst_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+                    owned_burst_loader.as_mut()
+                };
+                let (b_built, b_layout) =
+                    with_weight_source(&cfg, burst_loader_ref, opts.packed, |src| {
+                        build_qwen4exp_step_flow_with_rocm_fused(
+                            &cfg,
+                            src,
+                            cap,
+                            burst_block,
+                            OutputKind::Logits,
+                            ScanState::Portable,
+                            verify_opts.clone(),
+                            fused,
+                            rocm_fused,
+                        )
+                    })?;
+                let b_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {
+                    compile_built(b_built, opts.device)
+                })?;
+                Some((b_compiled, b_layout, burst_block))
+            } else {
+                None
+            };
+
+            (embed_host, verify_compiled, verify_layout, prefill, burst_verify)
         };
+
+        let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
         let mut hf_loader = HfDflashLoader::new(draft_loader, Some(target_loader));
         let mut drafter = rlx_runtime::with_param_sharing_scope(&scope, || {
             DflashDrafter::new(dflash_cfg, &mut hf_loader, drafter_opts)
@@ -871,6 +912,10 @@ impl Qwen4DflashRunner {
 
         let ple_modules: Vec<usize> = (0..cfg.num_hidden_layers)
             .filter_map(|l| cfg.ple_layer_index(l))
+            .collect();
+        let ple_hashes: Vec<PleHash> = ple_modules
+            .iter()
+            .map(|&idx| PleHash::derive(&cfg, idx))
             .collect();
         let mut ple: Option<Box<dyn PleRowSource + Send>> = None;
         if !ple_modules.is_empty() {
@@ -943,6 +988,7 @@ impl Qwen4DflashRunner {
                 prefill,
                 ple,
                 ple_modules,
+                ple_hashes,
                 embed_host,
                 consumed: 0,
                 handles_bound: false,
@@ -1040,6 +1086,9 @@ impl Qwen4DflashRunner {
             let room = self.target.cap - self.target.consumed;
             let remaining = n_new - out.len();
             let draft_limit = room.saturating_sub(1).min(remaining.saturating_sub(1));
+            if draft_limit > 0 {
+                self.target.prefetch_ple(&[anchor]);
+            }
             let t_d = Instant::now();
             let (mut draft, _) = if draft_limit > 0 {
                 self.drafter.propose(anchor)?
@@ -1049,6 +1098,12 @@ impl Qwen4DflashRunner {
             draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
             if draft.len() > draft_limit {
                 draft.truncate(draft_limit);
+            }
+            if !draft.is_empty() {
+                let mut vtoks = Vec::with_capacity(1 + draft.len());
+                vtoks.push(anchor);
+                vtoks.extend_from_slice(&draft);
+                self.target.prefetch_ple(&vtoks);
             }
 
             let step = self.target.step(anchor, &draft)?;

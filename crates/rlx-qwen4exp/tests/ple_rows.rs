@@ -298,3 +298,58 @@ fn the_published_tables_geometry_is_the_one_documented() {
     let gb = total as f64 / 1e9;
     assert!((28.0..29.0).contains(&gb), "table is {gb:.1} GB");
 }
+
+/// Async batched `GgufPleRows`: `prefetch_batch` (64-token dedup ring),
+/// `rows_batch`, `reset_prefetch`, and `Drop` match single-row reads bit-for-bit.
+#[test]
+fn async_batched_gguf_ple_rows_matches_single_row_and_dedups_prefetch() {
+    use rlx_qwen4exp::config::PleHash;
+    use rlx_qwen4exp::ple::ngram_embeddings_batch;
+    use rlx_qwen4exp::synth;
+
+    let cfg = synth::tiny_config(2048);
+    let hd = cfg.ple_head_dim;
+    let hash = PleHash::derive(&cfg, 0);
+    let rows = hash.padded_rows as usize;
+    let data = values(rows, hd);
+    let dir = tmpdir("async-batch");
+    let path = write_table(&dir, "table-async.gguf", &data, hd, GgmlType::IQ4NL);
+
+    let mut serial = GgufPleRows::open(&path, hd).expect("open serial");
+    let mut batched = GgufPleRows::open(&path, hd).expect("open batched");
+
+    let tokens: Vec<u32> = (1..=80).map(|i| (i % 70) as u32 + 5).collect();
+    let history = [3u32, 4u32];
+
+    // Prefetch >64 tokens with duplicates, then drain/reset, then prefetch verify slice.
+    batched.set_ngram_context(std::slice::from_ref(&hash), &history, cfg.ple_eos_token_id);
+    batched.prefetch_batch(&tokens);
+    batched.reset_prefetch();
+
+    batched.set_ngram_context(std::slice::from_ref(&hash), &history, cfg.ple_eos_token_id);
+    batched.prefetch_batch(&tokens[..8]);
+    batched.prefetch_batch(&tokens[..8]);
+
+    let mut expected = Vec::new();
+    let mut req_rows = Vec::new();
+    for r in rlx_qwen4exp::ple::ngram_rows_with_history(&hash, &tokens[..8], &history) {
+        req_rows.push(r);
+        expected.extend_from_slice(&serial.row(r).expect("serial row"));
+    }
+    let got = ngram_embeddings_batch(&hash, &tokens[..8], &history, hd, &mut batched)
+        .expect("batched embeddings");
+    assert_eq!(got, expected);
+    assert_eq!(batched.telemetry().rows_requested, serial.telemetry().rows_requested);
+    assert_eq!(batched.telemetry().bytes_transferred, serial.telemetry().bytes_transferred);
+    assert_eq!(batched.telemetry().packed_bytes_read, serial.telemetry().packed_bytes_read);
+    let _ = req_rows;
+
+    // Out-of-bounds row error still propagates cleanly through async batch.
+    let err = batched
+        .rows_batch(&[rows as u32])
+        .expect_err("out-of-range row must fail");
+    assert!(format!("{err:#}").contains("past the table"), "{err:#}");
+
+    drop(batched);
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -72,6 +72,7 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 use rlx_core::flow_util::compile_built;
+use rlx_core::weight_loader::WeightLoader;
 use rlx_flow::WeightSource;
 use rlx_runtime::{CompiledGraph, Device, LmRunner};
 
@@ -87,7 +88,7 @@ use crate::mtp::{
     build_qwen4exp_mtp_step_flow_with, verify_greedy_draft,
 };
 use crate::ple::{
-    GgufPleRows, PLE_TABLE_TENSOR, PleRowSource, PleTelemetry, RamPleRows, ngram_embeddings,
+    GgufPleRows, PLE_TABLE_TENSOR, PleRowSource, PleTelemetry, RamPleRows, ngram_embeddings_batch,
     ple_embed_input,
 };
 use crate::rope::{mrope_tables, text_section_pos};
@@ -324,6 +325,108 @@ pub(crate) fn next_param_scope(path: &Path) -> String {
     format!("qwen4exp:{}:{id}", path.display())
 }
 
+/// Non-destructive [`WeightLoader`] shim shared across `decode`/`verify`,
+/// `burst_verify`, and `prefill` graphs so split GGUF files are opened once.
+///
+/// Only small dense F32 tensors (`take`/`take_transposed`) are memoized;
+/// quantized linear/expert weights (`take_packed`) read via the backing
+/// loader's non-destructive `packed_meta` + `tensor_bytes_borrowed` /
+/// `read_tensor_bytes_into` without marking `taken` or caching tens of GiB.
+pub(crate) struct SharedPackedLoader<'a> {
+    inner: &'a mut dyn rlx_core::weight_loader::WeightLoader,
+    plain: std::collections::HashMap<String, (Vec<f32>, Vec<usize>)>,
+    transposed: std::collections::HashMap<String, (Vec<f32>, Vec<usize>)>,
+    non_packed: std::collections::HashSet<String>,
+}
+
+impl<'a> SharedPackedLoader<'a> {
+    pub(crate) fn new(inner: &'a mut dyn rlx_core::weight_loader::WeightLoader) -> Self {
+        Self {
+            inner,
+            plain: std::collections::HashMap::new(),
+            transposed: std::collections::HashMap::new(),
+            non_packed: std::collections::HashSet::new(),
+        }
+    }
+}
+
+impl rlx_core::weight_loader::WeightLoader for SharedPackedLoader<'_> {
+    fn format_id(&self) -> &'static str {
+        self.inner.format_id()
+    }
+    fn read_tensor_bytes_into(&self, key: &str, buf: &mut Vec<u8>) -> Result<bool> {
+        self.inner.read_tensor_bytes_into(key, buf)
+    }
+    fn release_mapped_pages(&self) {
+        self.inner.release_mapped_pages();
+    }
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+    fn remaining_keys(&self) -> Vec<String> {
+        self.inner.remaining_keys()
+    }
+    fn take(&mut self, key: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+        if let Some(hit) = self.plain.get(key) {
+            return Ok(hit.clone());
+        }
+        let got = self.inner.take(key)?;
+        self.plain.insert(key.to_string(), got.clone());
+        Ok(got)
+    }
+    fn take_transposed(&mut self, key: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+        if let Some(hit) = self.transposed.get(key) {
+            return Ok(hit.clone());
+        }
+        let got = self.inner.take_transposed(key)?;
+        self.transposed.insert(key.to_string(), got.clone());
+        Ok(got)
+    }
+    fn take_packed(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<rlx_core::weight_map::PackedWeightTensor>> {
+        if self.non_packed.contains(key)
+            || self.plain.contains_key(key)
+            || self.transposed.contains_key(key)
+        {
+            return Ok(None);
+        }
+        if let Some((scheme, shape)) = self.inner.packed_meta(key) {
+            if let Some(bytes) = self.inner.tensor_bytes_borrowed(key) {
+                return Ok(Some((bytes.to_vec(), scheme, shape)));
+            }
+            let mut buf = Vec::new();
+            if self.inner.read_tensor_bytes_into(key, &mut buf)? {
+                return Ok(Some((buf, scheme, shape)));
+            }
+        }
+        let res = self.inner.take_packed(key)?;
+        if res.is_none() {
+            self.non_packed.insert(key.to_string());
+        }
+        Ok(res)
+    }
+    fn tensor_bytes_borrowed(&self, key: &str) -> Option<&[u8]> {
+        self.inner.tensor_bytes_borrowed(key)
+    }
+    fn packed_meta(&self, key: &str) -> Option<(rlx_ir::quant::QuantScheme, Vec<usize>)> {
+        self.inner.packed_meta(key)
+    }
+    fn gguf_file(&self) -> Option<&rlx_gguf::GgufFile> {
+        self.inner.gguf_file()
+    }
+    fn stored_dtype(&self, key: &str) -> Option<rlx_ir::DType> {
+        self.inner.stored_dtype(key)
+    }
+    fn prewarm(&self, keys: &[&str]) {
+        self.inner.prewarm(keys);
+    }
+    fn arch_hint(&self) -> Option<&str> {
+        self.inner.arch_hint()
+    }
+}
+
 pub(crate) fn with_weight_source<T>(
     cfg: &Qwen4ExpConfig,
     loader: &mut dyn rlx_core::weight_loader::WeightLoader,
@@ -473,11 +576,13 @@ impl Qwen4ExpRunner {
             tap_layers: Vec::new(),
         };
 
+        let mut raw_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
+            .with_context(|| format!("qwen4exp: opening {path:?}"))?;
+        let mut shared_loader = SharedPackedLoader::new(raw_loader.as_mut());
+
         let mut me = {
-            let mut loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
-                .with_context(|| format!("qwen4exp: opening {path:?}"))?;
             let embed_host = if opts.host_embed {
-                let (emb, shape) = loader
+                let (emb, shape) = shared_loader
                     .take(EMBED_KEY)
                     .with_context(|| format!("qwen4exp: loading host {EMBED_KEY}"))?;
                 if shape != [cfg.vocab_size, cfg.hidden_size] {
@@ -493,7 +598,7 @@ impl Qwen4ExpRunner {
             };
             let built = Self::build(
                 &cfg,
-                loader.as_mut(),
+                &mut shared_loader,
                 opts.packed,
                 cap,
                 1,
@@ -510,10 +615,14 @@ impl Qwen4ExpRunner {
         };
 
         if opts.prefill_chunk > 1 {
-            // A fresh loader: building a graph consumes the weights out of its
-            // source, and these are two independent graphs.
-            let mut loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
-                .with_context(|| format!("qwen4exp: re-opening {path:?} for prefill"))?;
+            let mut owned_pre_loader;
+            let pre_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
+                &mut shared_loader
+            } else {
+                owned_pre_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
+                    .with_context(|| format!("qwen4exp: re-opening {path:?} for prefill"))?;
+                owned_pre_loader.as_mut()
+            };
             let chunk = opts.prefill_chunk;
             // Chunked prefill runs only a handful of chunks per prompt and its
             // compiled graph lives in a separate arena from decode; keeping it
@@ -521,7 +630,7 @@ impl Qwen4ExpRunner {
             // hand it off to an `InPlace` decode graph via `set_param`.
             let (model, layout) = Self::build(
                 &me.cfg,
-                loader.as_mut(),
+                pre_loader_ref,
                 opts.packed,
                 cap,
                 chunk,
@@ -578,11 +687,17 @@ impl Qwen4ExpRunner {
                 last_row_logits: false,
                 tap_layers: Vec::new(),
             };
-            let mut verify_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
-                .with_context(|| format!("qwen4exp: re-opening {path:?} for MTP verify"))?;
+            let mut owned_verify_loader;
+            let verify_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
+                &mut shared_loader
+            } else {
+                owned_verify_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
+                    .with_context(|| format!("qwen4exp: re-opening {path:?} for MTP verify"))?;
+                owned_verify_loader.as_mut()
+            };
             let (verify_model, verify_layout) = Self::build(
                 &me.cfg,
-                verify_loader.as_mut(),
+                verify_loader_ref,
                 opts.packed,
                 cap,
                 verify_chunk,
@@ -596,22 +711,34 @@ impl Qwen4ExpRunner {
                 compile_built(verify_model, opts.device)
             })?;
 
-            let mut head1_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
-                .with_context(|| format!("qwen4exp: re-opening {path:?} for head(1)"))?;
+            let mut owned_head1_loader;
+            let head1_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
+                &mut shared_loader
+            } else {
+                owned_head1_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
+                    .with_context(|| format!("qwen4exp: re-opening {path:?} for head(1)"))?;
+                owned_head1_loader.as_mut()
+            };
             let head1_model =
-                with_weight_source(&me.cfg, head1_loader.as_mut(), opts.packed, |src| {
+                with_weight_source(&me.cfg, head1_loader_ref, opts.packed, |src| {
                     build_qwen4exp_head_flow_with(&me.cfg, src, 1)
                 })?;
             let head_1 = rlx_runtime::with_param_sharing_scope(&me.scope, || {
                 compile_built(head1_model, opts.device)
             })?;
 
-            let mut headv_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
-                .with_context(|| {
-                    format!("qwen4exp: re-opening {path:?} for head({verify_chunk})")
-                })?;
+            let mut owned_headv_loader;
+            let headv_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
+                &mut shared_loader
+            } else {
+                owned_headv_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
+                    .with_context(|| {
+                        format!("qwen4exp: re-opening {path:?} for head({verify_chunk})")
+                    })?;
+                owned_headv_loader.as_mut()
+            };
             let headv_model =
-                with_weight_source(&me.cfg, headv_loader.as_mut(), opts.packed, |src| {
+                with_weight_source(&me.cfg, headv_loader_ref, opts.packed, |src| {
                     build_qwen4exp_head_flow_with(&me.cfg, src, verify_chunk)
                 })?;
             let head_verify = rlx_runtime::with_param_sharing_scope(&me.scope, || {
@@ -621,12 +748,18 @@ impl Qwen4ExpRunner {
             let mut mtp_loader = rlx_core::weight_loader::GgufLoader::from_file(path_str(mtp_path)?)
                 .with_context(|| format!("qwen4exp: opening MTP weights {mtp_path:?}"))?;
             mtp_loader.include_mtp(true);
-            let mut mtp_trunk_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
-                .with_context(|| format!("qwen4exp: re-opening {path:?} for MTP shared weights"))?;
+            let mut owned_mtp_trunk_loader;
+            let mtp_trunk_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
+                &mut shared_loader
+            } else {
+                owned_mtp_trunk_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
+                    .with_context(|| format!("qwen4exp: re-opening {path:?} for MTP shared weights"))?;
+                owned_mtp_trunk_loader.as_mut()
+            };
             let mtp_has_next_h = mtp_k > 1;
             let mtp_model =
                 with_weight_source(&mtp_cfg, &mut mtp_loader, opts.packed, |mtp_src| {
-                    with_weight_source(&me.cfg, mtp_trunk_loader.as_mut(), opts.packed, |trunk_src| {
+                    with_weight_source(&me.cfg, mtp_trunk_ref, opts.packed, |trunk_src| {
                         let mut merged = FallbackWeightSource {
                             primary: mtp_src,
                             fallback: trunk_src,
@@ -893,6 +1026,9 @@ impl Qwen4ExpRunner {
                     self.decode.compiled.set_param(scan_name, &zeros);
                 }
             }
+        }
+        if let Some(rows) = self.ple.as_mut() {
+            rows.reset_prefetch();
         }
         self.session = DecodeSession::new(&self.cfg, self.layout.clone(), self.cap);
         self.consumed = 0;
@@ -1452,9 +1588,13 @@ impl Qwen4ExpRunner {
             let history = self.session.ngram_history().to_vec();
             for &idx in &self.ple_modules {
                 let hash = PleHash::derive(&self.cfg, idx);
-                let emb = ngram_embeddings(&hash, &toks, &history, self.cfg.ple_head_dim, |r| {
-                    rows.row(r)
-                })?;
+                let emb = ngram_embeddings_batch(
+                    &hash,
+                    &toks,
+                    &history,
+                    self.cfg.ple_head_dim,
+                    rows.as_mut(),
+                )?;
                 self.ple_bytes_transferred += (emb.len() * std::mem::size_of::<f32>()) as u64;
                 ple_bufs.push((ple_embed_input(idx), emb));
             }
@@ -1644,4 +1784,128 @@ pub(crate) fn discover_split_ple_shard(first_shard: &Path, head_dim: usize) -> O
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SharedPackedLoader;
+    use anyhow::{Result, bail};
+    use rlx_core::weight_loader::WeightLoader;
+    use rlx_ir::quant::QuantScheme;
+    use std::collections::{HashMap, HashSet};
+
+    struct MockPackedLoader {
+        dense: HashMap<String, (Vec<f32>, Vec<usize>)>,
+        packed: HashMap<String, (Vec<u8>, QuantScheme, Vec<usize>)>,
+        taken: HashSet<String>,
+        use_streaming: bool,
+        take_packed_calls: usize,
+    }
+
+    impl WeightLoader for MockPackedLoader {
+        fn len(&self) -> usize {
+            self.dense.len() + self.packed.len()
+        }
+        fn remaining_keys(&self) -> Vec<String> {
+            self.dense
+                .keys()
+                .chain(self.packed.keys())
+                .filter(|k| !self.taken.contains(*k))
+                .cloned()
+                .collect()
+        }
+        fn take(&mut self, key: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+            if !self.taken.insert(key.to_string()) {
+                bail!("duplicate take on {key}");
+            }
+            self.dense
+                .get(key)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing {key}"))
+        }
+        fn take_transposed(&mut self, key: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+            if !self.taken.insert(key.to_string()) {
+                bail!("duplicate take_transposed on {key}");
+            }
+            let (v, s) = self
+                .dense
+                .get(key)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing {key}"))?;
+            Ok((v.into_iter().rev().collect(), vec![s[1], s[0]]))
+        }
+        fn packed_meta(&self, key: &str) -> Option<(QuantScheme, Vec<usize>)> {
+            self.packed.get(key).map(|(_, q, s)| (*q, s.clone()))
+        }
+        fn read_tensor_bytes_into(&self, key: &str, buf: &mut Vec<u8>) -> Result<bool> {
+            if !self.use_streaming {
+                return Ok(false);
+            }
+            if let Some((b, _, _)) = self.packed.get(key) {
+                buf.clear();
+                buf.extend_from_slice(b);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        fn tensor_bytes_borrowed(&self, key: &str) -> Option<&[u8]> {
+            self.packed.get(key).map(|(b, _, _)| b.as_slice())
+        }
+        fn take_packed(
+            &mut self,
+            key: &str,
+        ) -> Result<Option<rlx_core::weight_map::PackedWeightTensor>> {
+            if self.taken.contains(key) {
+                bail!("weight already taken: {key}");
+            }
+            self.take_packed_calls += 1;
+            if let Some(v) = self.packed.get(key) {
+                self.taken.insert(key.to_string());
+                return Ok(Some(v.clone()));
+            }
+            if self.dense.contains_key(key) {
+                return Ok(None);
+            }
+            bail!("missing {key}")
+        }
+    }
+
+    #[test]
+    fn shared_packed_loader_memoizes_dense_and_reads_packed_nondestructively() -> Result<()> {
+        let mut inner = MockPackedLoader {
+            dense: HashMap::from([
+                ("norm.weight".into(), (vec![1.0, 2.0, 3.0, 4.0], vec![2, 2])),
+                ("proj.weight".into(), (vec![5.0, 6.0, 7.0, 8.0], vec![2, 2])),
+            ]),
+            packed: HashMap::from([(
+                "blk.0.attn_q.weight".into(),
+                (vec![0xaa, 0xbb, 0xcc], QuantScheme::GgufQ4K, vec![64, 64]),
+            )]),
+            taken: HashSet::new(),
+            use_streaming: true,
+            take_packed_calls: 0,
+        };
+        {
+            let mut shared = SharedPackedLoader::new(&mut inner);
+            assert!(shared.take_packed("norm.weight")?.is_none());
+            let a = shared.take("norm.weight")?;
+            assert!(shared.take_packed("norm.weight")?.is_none());
+            let b = shared.take("norm.weight")?;
+            assert_eq!(a, b);
+            let t1 = shared.take_transposed("proj.weight")?;
+            assert!(shared.take_packed("proj.weight")?.is_none());
+            let t2 = shared.take_transposed("proj.weight")?;
+            assert_eq!(t1, t2);
+            let p1 = shared.take_packed("blk.0.attn_q.weight")?.expect("packed");
+            let p2 = shared.take_packed("blk.0.attn_q.weight")?.expect("packed");
+            assert_eq!(p1, p2);
+        }
+        assert_eq!(inner.take_packed_calls, 1);
+        assert!(inner.remaining_keys().contains(&"blk.0.attn_q.weight".to_string()));
+        inner.use_streaming = false;
+        let mut shared2 = SharedPackedLoader::new(&mut inner);
+        let p3 = shared2.take_packed("blk.0.attn_q.weight")?.expect("borrowed");
+        assert_eq!(p3.0, vec![0xaa, 0xbb, 0xcc]);
+        Ok(())
+    }
 }
