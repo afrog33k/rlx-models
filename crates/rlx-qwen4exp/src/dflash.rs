@@ -76,6 +76,9 @@ struct Qwen4DflashTarget {
     session: DecodeSession,
     verify: CompiledGraph,
     verify_layout: DecodeLayout,
+    burst_verify: Option<(CompiledGraph, DecodeLayout, usize)>,
+    active_verify_is_burst: bool,
+    resident_handle_names: Vec<String>,
     prefill: Option<(CompiledGraph, DecodeLayout, usize)>,
     ple: Option<Box<dyn PleRowSource + Send>>,
     ple_modules: Vec<usize>,
@@ -86,6 +89,9 @@ struct Qwen4DflashTarget {
     gdn_state_base: usize,
     gdn_unflushed: usize,
     gdn_ring_ctrl: [f32; 5],
+    verify_toks: Vec<u32>,
+    verify_ids: Vec<f32>,
+    verify_pos: Vec<[usize; 4]>,
     last_step: Option<(usize, Vec<u32>)>,
     prefill_ms: f64,
     verify_ms: f64,
@@ -122,6 +128,12 @@ impl Qwen4DflashTarget {
             {
                 bail!("qwen4exp(dflash): resident KV handle binding failed on layer {ai}");
             }
+            if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
+                && (!b_verify.bind_gpu_handle(&self.names.attn[ai][0], k_buf)
+                    || !b_verify.bind_gpu_handle(&self.names.attn[ai][1], v_buf))
+            {
+                bail!("qwen4exp(dflash): burst resident KV handle binding failed on layer {ai}");
+            }
         }
         for gi in 0..self.names.gdn.len() {
             if self.verify_layout.lazy_gdn_ring {
@@ -146,14 +158,38 @@ impl Qwen4DflashTarget {
                         "qwen4exp(dflash): resident lazy-ring GDN handle binding failed on linear layer {gi}"
                     );
                 }
-            } else if !self
-                .verify
-                .bind_gpu_handle(&self.names.gdn[gi][0], self.session.gdn_conv(gi))
-                || !self
+                if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
+                    && (!b_verify.bind_gpu_handle(&self.names.gdn[gi][0], &conv_ring)
+                        || !b_verify
+                            .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi))
+                        || !b_verify.bind_gpu_handle(&self.names.gdn_ring[gi], &gdn_ring))
+                {
+                    bail!(
+                        "qwen4exp(dflash): burst lazy-ring GDN handle binding failed on linear layer {gi}"
+                    );
+                }
+            } else {
+                if !self
                     .verify
-                    .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi))
-            {
-                bail!("qwen4exp(dflash): resident GDN handle binding failed on linear layer {gi}");
+                    .bind_gpu_handle(&self.names.gdn[gi][0], self.session.gdn_conv(gi))
+                    || !self
+                        .verify
+                        .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi))
+                {
+                    bail!(
+                        "qwen4exp(dflash): resident GDN handle binding failed on linear layer {gi}"
+                    );
+                }
+                if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
+                    && (!b_verify
+                        .bind_gpu_handle(&self.names.gdn[gi][0], self.session.gdn_conv(gi))
+                        || !b_verify
+                            .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi)))
+                {
+                    bail!(
+                        "qwen4exp(dflash): burst resident GDN handle binding failed on linear layer {gi}"
+                    );
+                }
             }
         }
         for pi in 0..self.names.ple.len() {
@@ -163,31 +199,90 @@ impl Qwen4DflashTarget {
             {
                 bail!("qwen4exp(dflash): resident PLE handle binding failed on PLE layer {pi}");
             }
+            if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
+                && !b_verify.bind_gpu_handle(&self.names.ple[pi], self.session.ple_conv(pi))
+            {
+                bail!(
+                    "qwen4exp(dflash): burst resident PLE handle binding failed on PLE layer {pi}"
+                );
+            }
         }
         self.handles_bound = true;
         Ok(())
     }
 
+    fn switch_verify_mode(&mut self, use_burst: bool) -> Result<()> {
+        if use_burst == self.active_verify_is_burst {
+            return Ok(());
+        }
+        let Some((b_verify, b_layout, b_chunk)) = self.burst_verify.as_mut() else {
+            return Ok(());
+        };
+        let names: Vec<&str> = self
+            .resident_handle_names
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (ok, new_layout, new_chunk) = if use_burst {
+            (
+                b_verify.copy_gpu_handles_from(&self.verify, &names),
+                b_layout.clone(),
+                *b_chunk,
+            )
+        } else {
+            (
+                self.verify.copy_gpu_handles_from(b_verify, &names),
+                self.verify_layout.clone(),
+                self.block_size,
+            )
+        };
+        if !ok {
+            bail!(
+                "qwen4exp(dflash): D2D resident handle sync failed on verify switch (use_burst={use_burst})"
+            );
+        }
+        self.session.set_chunk(new_layout, new_chunk)?;
+        self.active_verify_is_burst = use_burst;
+        Ok(())
+    }
+
     fn commit_resident(&mut self, start_pos: usize, committed: &[u32]) -> Result<()> {
         let commit = committed.len();
-        if commit == 0 || commit > self.block_size {
+        let max_commit = if self.active_verify_is_burst {
+            self.burst_verify
+                .as_ref()
+                .map(|(_, _, c)| *c)
+                .unwrap_or(self.block_size)
+        } else {
+            self.block_size
+        };
+        if commit == 0 || commit > max_commit {
             bail!(
-                "qwen4exp(dflash): invalid commit length {commit} (block_size={})",
-                self.block_size
+                "qwen4exp(dflash): invalid commit length {commit} (max_commit={max_commit})"
             );
         }
         let gdn_conv_dim = self.cfg.gdn_conv_dim();
         let ple_conv_dim = self.cfg.hc_dim();
         let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
 
-        if self.verify_layout.lazy_gdn_ring {
+        let (active_graph, active_layout) = if self.active_verify_is_burst {
+            let (bg, bl, _) = self
+                .burst_verify
+                .as_mut()
+                .context("qwen4exp(dflash): active burst verify missing")?;
+            (bg, bl as &DecodeLayout)
+        } else {
+            (&mut self.verify, &self.verify_layout)
+        };
+
+        if active_layout.lazy_gdn_ring {
             self.gdn_unflushed += commit;
             self.gdn_conv_write = (self.gdn_conv_write + commit) % GDN_CONV_RING_SLOTS;
         } else {
             for gi in 0..self.names.gdn.len() {
                 let conv_len = self.session.gdn_conv(gi).len();
-                let conv_out = self.verify_layout.gdn_conv_out_indices[gi];
-                if !self.verify.copy_output_to_handle(
+                let conv_out = active_layout.gdn_conv_out_indices[gi];
+                if !active_graph.copy_output_to_handle(
                     &self.names.gdn[gi][0],
                     conv_out,
                     commit * gdn_conv_dim,
@@ -198,9 +293,9 @@ impl Qwen4DflashTarget {
                 }
 
                 let scan_len = self.session.gdn_scan(gi).len();
-                let ckpt_out = self.verify_layout.gdn_scan_ckpt_out_indices[gi];
-                let ckpt_src = self.verify_layout.gdn_scan_out_elems + (commit - 1) * scan_len;
-                if !self.verify.copy_output_to_handle(
+                let ckpt_out = active_layout.gdn_scan_ckpt_out_indices[gi];
+                let ckpt_src = active_layout.gdn_scan_out_elems + (commit - 1) * scan_len;
+                if !active_graph.copy_output_to_handle(
                     &self.names.gdn[gi][1],
                     ckpt_out,
                     ckpt_src,
@@ -214,8 +309,8 @@ impl Qwen4DflashTarget {
 
         for pi in 0..self.names.ple.len() {
             let ple_len = self.session.ple_conv(pi).len();
-            let ple_out = self.verify_layout.ple_conv_out_indices[pi];
-            if !self.verify.copy_output_to_handle(
+            let ple_out = active_layout.ple_conv_out_indices[pi];
+            if !active_graph.copy_output_to_handle(
                 &self.names.ple[pi],
                 ple_out,
                 commit * ple_conv_dim,
@@ -227,16 +322,16 @@ impl Qwen4DflashTarget {
         }
 
         for ai in 0..self.names.attn.len() {
-            let (k_out, v_out) = self.verify_layout.kv_out_indices[ai];
+            let (k_out, v_out) = active_layout.kv_out_indices[ai];
             let dst_off = start_pos * kv_w;
             let span = commit * kv_w;
-            if !self.verify.copy_output_to_handle(
+            if !active_graph.copy_output_to_handle(
                 &self.names.attn[ai][0],
                 k_out,
                 0,
                 dst_off,
                 span,
-            ) || !self.verify.copy_output_to_handle(
+            ) || !active_graph.copy_output_to_handle(
                 &self.names.attn[ai][1],
                 v_out,
                 0,
@@ -252,12 +347,16 @@ impl Qwen4DflashTarget {
         Ok(())
     }
 
-    fn run_verify_chunk(&mut self, batch: &[u32]) -> Result<(Vec<f32>, Vec<f32>)> {
+    fn run_verify_chunk(&mut self, batch: &[u32]) -> Result<(Vec<f32>, Vec<f32>, bool)> {
         let real = batch.len();
-        if real == 0 || real > self.block_size {
+        let max_chunk = self
+            .burst_verify
+            .as_ref()
+            .map(|(_, _, c)| *c)
+            .unwrap_or(self.block_size);
+        if real == 0 || real > max_chunk {
             bail!(
-                "qwen4exp(dflash): verify batch len {real} out of range 1..={}",
-                self.block_size
+                "qwen4exp(dflash): verify batch len {real} out of range 1..={max_chunk}",
             );
         }
         let start_pos = self.session.position();
@@ -268,25 +367,35 @@ impl Qwen4DflashTarget {
             );
         }
         self.bind_resident_handles()?;
+        let use_burst = self.burst_verify.is_some() && real > self.block_size;
+        self.switch_verify_mode(use_burst)?;
 
-        let mut toks = vec![self.cfg.ple_eos_token_id; self.block_size];
-        toks[..real].copy_from_slice(batch);
-        let ids: Vec<f32> = toks.iter().map(|&t| t as f32).collect();
-        let positions: Vec<[usize; 4]> = (0..self.block_size)
-            .map(|i| text_section_pos(start_pos + i))
-            .collect();
-        let (cos, sin) = mrope_tables(&self.cfg, self.block_size, Some(&positions));
-        let ple_bufs = self.ple_inputs(&toks)?;
+        let active_chunk = if use_burst { max_chunk } else { self.block_size };
+        self.verify_toks[..active_chunk].fill(self.cfg.ple_eos_token_id);
+        self.verify_toks[..real].copy_from_slice(batch);
+        for (dst, &src) in self.verify_ids[..active_chunk]
+            .iter_mut()
+            .zip(self.verify_toks[..active_chunk].iter())
+        {
+            *dst = src as f32;
+        }
+        for (i, pos_slot) in self.verify_pos[..active_chunk].iter_mut().enumerate() {
+            *pos_slot = text_section_pos(start_pos + i);
+        }
+        let (cos, sin) =
+            mrope_tables(&self.cfg, active_chunk, Some(&self.verify_pos[..active_chunk]));
+        let toks_copy = self.verify_toks[..active_chunk].to_vec();
+        let ple_bufs = self.ple_inputs(&toks_copy)?;
         let host_embeds = host_embeds_for(
             self.embed_host.as_deref().map(Vec::as_slice),
             self.cfg.vocab_size,
             self.cfg.hidden_size,
-            &toks,
+            &toks_copy,
         );
         self.session.set_real_len(real)?;
 
         let mut inputs: Vec<(&str, &[f32])> = vec![
-            ("input_ids", ids.as_slice()),
+            ("input_ids", &self.verify_ids[..active_chunk]),
             (ROPE_COS_INPUT, cos.as_slice()),
             (ROPE_SIN_INPUT, sin.as_slice()),
         ];
@@ -300,11 +409,13 @@ impl Qwen4DflashTarget {
             self.session
                 .inputs_for_resident(&self.cfg, &self.names, false, false),
         );
-        let lazy_flush = if self.verify_layout.lazy_gdn_ring {
+        let lazy_gdn = self.verify_layout.lazy_gdn_ring;
+        let lazy_flush = if lazy_gdn {
             let replay_start = self.gdn_state_base;
             let replay_count = self.gdn_unflushed;
             let write_start = (self.gdn_state_base + self.gdn_unflushed) % GDN_SCAN_RING_SLOTS;
-            let flush = usize::from(self.gdn_unflushed >= GDN_SCAN_RING_SLOTS - self.block_size);
+            let flush_at = GDN_SCAN_RING_SLOTS.saturating_sub(max_chunk * 2).max(1);
+            let flush = usize::from(self.gdn_unflushed >= flush_at);
             self.gdn_ring_ctrl = [
                 replay_start as f32,
                 replay_count as f32,
@@ -322,13 +433,20 @@ impl Qwen4DflashTarget {
             None
         };
 
-        let taps_idx = self
-            .verify_layout
+        let (active_graph, active_layout) = if use_burst {
+            let (bg, bl, _) = self
+                .burst_verify
+                .as_mut()
+                .context("qwen4exp(dflash): active burst verify missing")?;
+            (bg, bl as &DecodeLayout)
+        } else {
+            (&mut self.verify, &self.verify_layout)
+        };
+        let argmax_logits = active_layout.argmax_logits;
+        let taps_idx = active_layout
             .taps_out_index
             .context("qwen4exp(dflash): verify graph missing taps output")?;
-        let mut outs = self
-            .verify
-            .run_read_outputs(&inputs, Some(&[0, taps_idx]));
+        let mut outs = active_graph.run_read_outputs(&inputs, Some(&[0, taps_idx]));
         if outs.len() != 2 {
             bail!(
                 "qwen4exp(dflash): expected 2 verify outputs, got {}",
@@ -341,7 +459,7 @@ impl Qwen4DflashTarget {
         }
         let taps = outs.pop().unwrap();
         let logits = outs.pop().unwrap();
-        Ok((logits, taps))
+        Ok((logits, taps, argmax_logits))
     }
 }
 
@@ -437,8 +555,8 @@ impl DflashTarget for Qwen4DflashTarget {
                 let real = (prompt.len() - at).min(self.block_size);
                 let batch = &prompt[at..at + real];
                 let start_pos = self.session.position();
-                let (logits_or_toks, taps) = self.run_verify_chunk(batch)?;
-                if self.verify_layout.argmax_logits {
+                let (logits_or_toks, taps, argmax_logits) = self.run_verify_chunk(batch)?;
+                if argmax_logits {
                     first_tok = logits_or_toks[real - 1] as u32;
                 } else {
                     let row_off = (real - 1) * self.cfg.vocab_size;
@@ -467,11 +585,11 @@ impl DflashTarget for Qwen4DflashTarget {
         batch.push(anchor);
         batch.extend_from_slice(draft);
         let start_pos = self.session.position();
-        let (logits_or_toks, taps) = self.run_verify_chunk(&batch)?;
+        let (logits_or_toks, taps, argmax_logits) = self.run_verify_chunk(&batch)?;
         let vocab = self.cfg.vocab_size;
         let mut dists = Vec::with_capacity(batch.len());
         for row in 0..batch.len() {
-            let tok = if self.verify_layout.argmax_logits {
+            let tok = if argmax_logits {
                 logits_or_toks[row] as u32
             } else {
                 argmax_u32(&logits_or_toks[row * vocab..(row + 1) * vocab])
@@ -566,13 +684,27 @@ impl Qwen4DflashRunner {
             .map(|&l| l + tap_shift)
             .collect();
         for &l in &capture_layers {
-            if l >= cfg.num_hidden_layers {
+            if l > cfg.num_hidden_layers {
                 bail!(
-                    "qwen4exp(dflash): capture layer {l} (tap_shift={tap_shift}) >= num_hidden_layers {}",
+                    "qwen4exp(dflash): capture layer {l} (tap_shift={tap_shift}) > num_hidden_layers {}",
                     cfg.num_hidden_layers
                 );
             }
         }
+        let tap_sources: Vec<(usize, usize, &'static str)> = dflash_cfg
+            .target_layers
+            .iter()
+            .zip(capture_layers.iter())
+            .map(|(&l, &tl)| {
+                let src = if tl == cfg.num_hidden_layers {
+                    "output_hc.mixed"
+                } else {
+                    "gates.mixed"
+                };
+                (l, tl, src)
+            })
+            .collect();
+        eprintln!("[rlx-qwen4exp(dflash)] tap_shift={tap_shift} tap_sources={tap_sources:?}");
 
         let cap = if opts.cap == 0 {
             cfg.indexer_budget
@@ -637,7 +769,7 @@ impl Qwen4DflashRunner {
                     block_size,
                     OutputKind::Logits,
                     ScanState::Portable,
-                    verify_opts,
+                    verify_opts.clone(),
                     fused,
                     rocm_fused,
                 )
@@ -681,7 +813,6 @@ impl Qwen4DflashRunner {
         };
 
         let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
-        let mut hf_loader = HfDflashLoader::new(draft_loader, Some(target_loader));
         let drafter_opts = DrafterOptions {
             device: opts.device,
             max_context: cap,
@@ -689,6 +820,37 @@ impl Qwen4DflashRunner {
             host_embed: opts.host_embed,
             ..Default::default()
         };
+        let burst_block = drafter_opts.max_block_size.max(block_size);
+        let burst_verify = if burst_block > block_size {
+            let mut burst_loader;
+            let burst_loader_ref = if opts.packed {
+                target_loader.as_mut()
+            } else {
+                burst_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+                burst_loader.as_mut()
+            };
+            let (b_built, b_layout) =
+                with_weight_source(&cfg, burst_loader_ref, opts.packed, |src| {
+                    build_qwen4exp_step_flow_with_rocm_fused(
+                        &cfg,
+                        src,
+                        cap,
+                        burst_block,
+                        OutputKind::Logits,
+                        ScanState::Portable,
+                        verify_opts.clone(),
+                        fused,
+                        rocm_fused,
+                    )
+                })?;
+            let b_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {
+                compile_built(b_built, opts.device)
+            })?;
+            Some((b_compiled, b_layout, burst_block))
+        } else {
+            None
+        };
+        let mut hf_loader = HfDflashLoader::new(draft_loader, Some(target_loader));
         let mut drafter = rlx_runtime::with_param_sharing_scope(&scope, || {
             DflashDrafter::new(dflash_cfg, &mut hf_loader, drafter_opts)
         })?;
@@ -732,8 +894,27 @@ impl Qwen4DflashRunner {
         let session = DecodeSession::with_chunk(&cfg, session_layout, cap, session_chunk);
         let names = DecodeNames::new(&cfg);
         let tap_width = verify_layout.tap_width;
+        let mut resident_handle_names = Vec::new();
+        for a in &names.attn {
+            resident_handle_names.push(a[0].clone());
+            resident_handle_names.push(a[1].clone());
+        }
+        for (gi, g) in names.gdn.iter().enumerate() {
+            resident_handle_names.push(g[0].clone());
+            resident_handle_names.push(g[1].clone());
+            if verify_layout.lazy_gdn_ring {
+                resident_handle_names.push(names.gdn_ring[gi].clone());
+            }
+        }
+        for p in &names.ple {
+            resident_handle_names.push(p.clone());
+        }
 
         let gdn_conv_write = cfg.ssm_conv_kernel - 1;
+        let max_verify_chunk = burst_verify
+            .as_ref()
+            .map(|(_, _, c)| *c)
+            .unwrap_or(block_size);
         Ok(Self {
             drafter,
             target: Qwen4DflashTarget {
@@ -745,6 +926,9 @@ impl Qwen4DflashRunner {
                 session,
                 verify: verify_compiled,
                 verify_layout,
+                burst_verify,
+                active_verify_is_burst: false,
+                resident_handle_names,
                 prefill,
                 ple,
                 ple_modules,
@@ -755,6 +939,9 @@ impl Qwen4DflashRunner {
                 gdn_state_base: 0,
                 gdn_unflushed: 0,
                 gdn_ring_ctrl: [0.0; 5],
+                verify_toks: vec![0; max_verify_chunk],
+                verify_ids: vec![0.0; max_verify_chunk],
+                verify_pos: vec![[0; 4]; max_verify_chunk],
                 last_step: None,
                 prefill_ms: 0.0,
                 verify_ms: 0.0,
@@ -807,6 +994,8 @@ impl Qwen4DflashRunner {
 
         let t_inj0 = Instant::now();
         self.drafter.inject(&pre.taps)?;
+        self.drafter.record_history(prompt_ids);
+        self.drafter.record_history(&[anchor]);
         let mut inject_ms = t_inj0.elapsed().as_secs_f64() * 1e3;
         let mut draft_ms = 0.0f64;
 
@@ -873,6 +1062,8 @@ impl Qwen4DflashRunner {
 
             let mut committed = draft[..accepted].to_vec();
             committed.push(bonus);
+            self.drafter.record_history(&committed);
+            self.drafter.notify_accepted(draft.len(), accepted);
             stats.record(draft.len(), accepted, committed.len());
             anchor = bonus;
 

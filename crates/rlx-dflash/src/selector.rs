@@ -42,6 +42,7 @@
 //! `n_vocab`.
 
 use rlx_ir::infer::GraphExt;
+use rlx_ir::op::CmpOp;
 use rlx_ir::{DType, Graph, NodeId, Op, Philox4x32, Shape};
 
 use crate::config::Dflash2Config;
@@ -123,6 +124,22 @@ pub fn emit_selector_lattice(
     sel_next: NodeId,
     cfg: &Dflash2Config,
 ) -> (NodeId, NodeId) {
+    emit_selector_lattice_with_remap(g, logits, hgate, anchor, sel_prev, sel_next, cfg, None)
+}
+
+/// Like [`emit_selector_lattice`], optionally remapping shortlist column ids
+/// `col >= common_end` by `+ctrl_delta` after gathering unary logits.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_selector_lattice_with_remap(
+    g: &mut Graph,
+    logits: NodeId,
+    hgate: NodeId,
+    anchor: NodeId,
+    sel_prev: NodeId,
+    sel_next: NodeId,
+    cfg: &Dflash2Config,
+    shortlist_remap: Option<(usize, usize)>,
+) -> (NodeId, NodeId) {
     let ls = g.shape(logits).clone();
     assert_eq!(
         ls.rank(),
@@ -141,8 +158,36 @@ pub fn emit_selector_lattice(
     // Top-k slate per position, and the drafter's own logit for each — the
     // unary term. `Op::TopK` yields f32-encoded indices, which both `Gather`
     // and `GatherElements` accept directly.
-    let cand = g.add_node(Op::TopK { k }, vec![logits], Shape::new(&[b, s, k], f));
-    let unary = g.gather_elements(logits, cand, 2); // [B, S, k]
+    let cand_col = g.add_node(Op::TopK { k }, vec![logits], Shape::new(&[b, s, k], f));
+    let unary = g.gather_elements(logits, cand_col, 2); // [B, S, k]
+    let cand = if let Some((common_end, ctrl_delta)) = shortlist_remap {
+        let c_shape = Shape::new(&[b, s, k], f);
+        let thr_s = g.constant(common_end as f64, f);
+        let thr = g.add_node(
+            Op::Expand {
+                target_shape: vec![b as i64, s as i64, k as i64],
+            },
+            vec![thr_s],
+            c_shape.clone(),
+        );
+        let is_ctrl = g.add_node(
+            Op::Compare(CmpOp::Ge),
+            vec![cand_col, thr],
+            Shape::new(&[b, s, k], DType::Bool),
+        );
+        let delta_s = g.constant(ctrl_delta as f64, f);
+        let delta = g.add_node(
+            Op::Expand {
+                target_shape: vec![b as i64, s as i64, k as i64],
+            },
+            vec![delta_s],
+            c_shape.clone(),
+        );
+        let shifted = g.add(cand_col, delta);
+        g.add_node(Op::Where, vec![is_ctrl, shifted, cand_col], c_shape)
+    } else {
+        cand_col
+    };
 
     let expand = |g: &mut Graph, x: NodeId, to: Vec<usize>| -> NodeId {
         let target: Vec<i64> = to.iter().map(|d| *d as i64).collect();
@@ -285,6 +330,322 @@ pub fn walk_lattice_with_min_conf(
         out.push(blk);
     }
     out
+}
+
+/// Calibrated piecewise verify latency curve `c(M)` normalized to `c(1) = 1.0`
+/// for batch sizes `M = 1..=16` (`M = w + 1` where `w` is drafted width), plus
+/// normalized drafter overhead `c_draft`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifyCostModel {
+    /// Latency multiplier for verify width `M = 1..=16` (`costs[m - 1]`).
+    pub costs: [f32; 16],
+    /// Normalized drafter forward overhead `c_draft`.
+    pub draft_overhead: f32,
+}
+
+impl Default for VerifyCostModel {
+    fn default() -> Self {
+        Self::r9700()
+    }
+}
+
+impl VerifyCostModel {
+    /// Piecewise linear verify latency curve from `(M, c)` anchor points.
+    pub fn from_anchors(anchors: &[(usize, f32)], draft_overhead: f32) -> Self {
+        let mut costs = [1.0f32; 16];
+        for (m, cost_slot) in costs.iter_mut().enumerate() {
+            let m1 = m + 1;
+            let mut val = anchors.last().map(|a| a.1).unwrap_or(1.0);
+            for w in anchors.windows(2) {
+                let (m_lo, c_lo) = w[0];
+                let (m_hi, c_hi) = w[1];
+                if m1 <= m_lo {
+                    val = c_lo;
+                    break;
+                }
+                if m1 <= m_hi && m_hi > m_lo {
+                    let frac = (m1 - m_lo) as f32 / (m_hi - m_lo) as f32;
+                    val = c_lo + frac * (c_hi - c_lo);
+                    break;
+                }
+            }
+            *cost_slot = val.max(0.01);
+        }
+        Self {
+            costs,
+            draft_overhead: draft_overhead.max(0.0),
+        }
+    }
+
+    /// Hardware-calibrated default for AMD Radeon AI PRO R9700 (`gfx1201`).
+    pub fn r9700() -> Self {
+        Self::from_anchors(
+            &[
+                (1, 1.00),
+                (2, 1.07),
+                (4, 1.19),
+                (8, 1.48),
+                (12, 1.98),
+                (16, 2.55),
+            ],
+            0.15,
+        )
+    }
+
+    /// Hardware-calibrated preset for AMD Strix Halo (`gfx1151`).
+    pub fn strix_halo() -> Self {
+        Self::from_anchors(
+            &[
+                (1, 1.00),
+                (2, 1.06),
+                (4, 1.15),
+                (8, 1.38),
+                (12, 1.72),
+                (16, 2.12),
+            ],
+            0.15,
+        )
+    }
+
+    /// Resolve verify cost curve from `RLX_DFLASH_VERIFY_COSTS` / `RLX_DFLASH_DRAFT_COST`.
+    pub fn from_env() -> Self {
+        let mut model = match std::env::var("RLX_DFLASH_VERIFY_COSTS") {
+            Ok(raw) => {
+                let s = raw.trim().to_ascii_lowercase();
+                if s == "strix_halo" || s == "strix" || s == "gfx1151" {
+                    Self::strix_halo()
+                } else if s == "r9700" || s == "gfx1201" {
+                    Self::r9700()
+                } else {
+                    let vals: Vec<f32> = raw
+                        .split(',')
+                        .filter_map(|p| p.trim().parse::<f32>().ok())
+                        .collect();
+                    if vals.len() == 16 {
+                        let mut costs = [1.0f32; 16];
+                        for (dst, src) in costs.iter_mut().zip(vals.iter()) {
+                            *dst = src.max(0.01);
+                        }
+                        Self {
+                            costs,
+                            draft_overhead: 0.15,
+                        }
+                    } else if vals.len() >= 2 {
+                        let step = 15.0 / (vals.len() - 1) as f32;
+                        let anchors: Vec<(usize, f32)> = vals
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, c)| ((1.0 + i as f32 * step).round() as usize, c))
+                            .collect();
+                        Self::from_anchors(&anchors, 0.15)
+                    } else {
+                        Self::r9700()
+                    }
+                }
+            }
+            Err(_) => {
+                let is_strix = std::env::var("RLX_ROCM_ARCH")
+                    .ok()
+                    .is_some_and(|a| a.starts_with("gfx115"));
+                if is_strix {
+                    Self::strix_halo()
+                } else {
+                    Self::r9700()
+                }
+            }
+        };
+        if let Ok(d) = std::env::var("RLX_DFLASH_DRAFT_COST")
+            && let Ok(v) = d.trim().parse::<f32>()
+            && v >= 0.0
+        {
+            model.draft_overhead = v;
+        }
+        model
+    }
+
+    /// Total normalized step cost for verifying `w` draft tokens (`M = w + 1`).
+    #[inline]
+    pub fn step_cost(&self, w: usize) -> f32 {
+        let m = (w + 1).clamp(1, 16);
+        self.costs[m - 1] + self.draft_overhead
+    }
+}
+
+/// Logistic Dinkelbach verify-width selector parameters (Ciru v6.0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DinkelbachConfig {
+    pub w_slope: f32,
+    pub b_0: f32,
+    pub b_decay: f32,
+    pub qsa_slope: f32,
+    pub n_min: usize,
+    pub max_w: usize,
+    pub use_gumbel_max: bool,
+}
+
+impl Default for DinkelbachConfig {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl DinkelbachConfig {
+    pub fn from_env() -> Self {
+        let parse_f32 = |k: &str, def: f32| -> f32 {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(def)
+        };
+        let n_min = std::env::var("RLX_DFLASH_N_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1);
+        let max_w = std::env::var("RLX_DFLASH_MAX_W")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(15)
+            .clamp(1, 15);
+        let use_gumbel_max = std::env::var("RLX_DFLASH_GUMBEL_MAX")
+            .ok()
+            .map(|v| !matches!(v.trim(), "0" | "false" | "off"))
+            .unwrap_or(true);
+        Self {
+            w_slope: parse_f32("RLX_DFLASH_DK_W_SLOPE", 0.68),
+            b_0: parse_f32("RLX_DFLASH_DK_B0", -0.10),
+            b_decay: parse_f32("RLX_DFLASH_DK_B_DECAY", -0.045),
+            qsa_slope: parse_f32("RLX_DFLASH_DK_QSA_SLOPE", 0.16),
+            n_min,
+            max_w,
+            use_gumbel_max,
+        }
+    }
+
+    /// Logistic acceptance probability for draft offset `j_0based` (`0..15`) from
+    /// the top-k candidate score row.
+    pub fn step_accept_prob(&self, row: &[f32], j_0based: usize) -> f32 {
+        let probs = softmax(row, 1.0);
+        let p_top1 = probs.iter().copied().fold(0.0f32, f32::max).clamp(1e-5, 1.0 - 1e-5);
+        let qsa: f32 = probs.iter().map(|&p| p * p).sum();
+        let logit_p = (p_top1 / (1.0 - p_top1)).ln();
+        let z = self.w_slope * logit_p
+            + self.b_0
+            + self.b_decay * (j_0based as f32)
+            + self.qsa_slope * qsa;
+        1.0 / (1.0 + (-z).exp())
+    }
+
+    /// Pick `w in n_min..=avail_w` maximizing `(1 + sum_{j=1..w} P_acc(j)) / (c(w) + c_draft)`.
+    pub fn optimal_width(&self, step_probs: &[f32], cost_model: &VerifyCostModel) -> usize {
+        let avail_w = step_probs.len().min(self.max_w);
+        if avail_w < self.n_min.max(1) {
+            return 0;
+        }
+        let min_w = self.n_min.max(1);
+        let mut best_w = min_w;
+        let mut best_ratio = f32::NEG_INFINITY;
+        let mut cum_prod = 1.0f32;
+        let mut expected_acc = 1.0f32;
+        for (idx, &p) in step_probs.iter().take(avail_w).enumerate() {
+            let w = idx + 1;
+            cum_prod *= p.clamp(0.0, 1.0);
+            expected_acc += cum_prod;
+            if w >= min_w {
+                let ratio = expected_acc / cost_model.step_cost(w);
+                if ratio > best_ratio {
+                    best_ratio = ratio;
+                    best_w = w;
+                }
+            }
+        }
+        // Only emit if drafting beats running AR M=1 (`expected_acc / step_cost(w) > 1.0 / 1.0`).
+        // Always keep at least `min_w` when `n_min > 0` so optimistic drafts still run.
+        if best_ratio < 1.0 && self.n_min == 0 {
+            0
+        } else {
+            best_w
+        }
+    }
+}
+
+/// Walk the 16-slot selector lattice using Logistic Dinkelbach verify-width
+/// selection and optional coupled `Philox4x32` Gumbel-Max sampling.
+pub fn walk_lattice_dinkelbach(
+    lattice: &SelectorLattice,
+    mode: SelectorSampling,
+    dk: &DinkelbachConfig,
+    cost_model: &VerifyCostModel,
+    rng: &mut Philox4x32,
+) -> Vec<DraftBlock> {
+    let (bs, block, k) = (lattice.batch, lattice.block, lattice.top_k);
+    assert_eq!(
+        lattice.cand_ids.len(),
+        bs * block * k,
+        "cand_ids must be [batch, block, top_k]"
+    );
+    assert_eq!(
+        lattice.scores.len(),
+        bs * (block - 1) * k * k,
+        "scores must be [batch, block - 1, top_k, top_k]"
+    );
+
+    let max_pos = block.min(dk.max_w + 1);
+    let mut out = Vec::with_capacity(bs);
+    let mut step_probs = Vec::with_capacity(max_pos.saturating_sub(1));
+    for bi in 0..bs {
+        let mut blk = DraftBlock::default();
+        let mut predecessor = 0usize;
+        step_probs.clear();
+
+        for pos in 1..max_pos {
+            let row =
+                &lattice.scores[((bi * (block - 1)) + (pos - 1)) * k * k + predecessor * k..][..k];
+            let ids = &lattice.cand_ids[(bi * block + pos) * k..][..k];
+            step_probs.push(dk.step_accept_prob(row, pos - 1));
+
+            match mode {
+                SelectorSampling::Greedy => {
+                    predecessor = argmax(row);
+                }
+                SelectorSampling::Temperature(t) => {
+                    let probs = softmax(row, t);
+                    predecessor = if dk.use_gumbel_max && t > 0.0 {
+                        gumbel_max_sample(row, t, rng)
+                    } else {
+                        sample(&probs, rng)
+                    };
+                    blk.dists.push(CandidateDist {
+                        ids: ids.to_vec(),
+                        probs,
+                    });
+                }
+            }
+            blk.tokens.push(ids[predecessor]);
+        }
+
+        let opt_w = dk.optimal_width(&step_probs, cost_model);
+        blk.tokens.truncate(opt_w);
+        if !blk.dists.is_empty() {
+            blk.dists.truncate(opt_w);
+        }
+        out.push(blk);
+    }
+    out
+}
+
+fn gumbel_max_sample(scores: &[f32], t: f32, rng: &mut Philox4x32) -> usize {
+    let mut best_i = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &s) in scores.iter().enumerate() {
+        let u = rng.next_f32().clamp(1e-7, 1.0 - 1e-7);
+        let g = -(-u.ln()).ln();
+        let v = s / t + g;
+        if v > best_val {
+            best_val = v;
+            best_i = i;
+        }
+    }
+    best_i
 }
 
 fn argmax(xs: &[f32]) -> usize {
@@ -547,5 +908,79 @@ mod tests {
         let got_keep =
             walk_lattice_with_min_conf(&lattice, SelectorSampling::Greedy, 1, 0.20, &mut rng);
         assert_eq!(got_keep[0].tokens, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn dinkelbach_narrows_width_when_confidence_decays_and_widens_when_sharp() {
+        // Sharp high-confidence 16-slot lattice -> keeps wide draft (up to 15).
+        let k = 4usize;
+        let block = 16usize;
+        let mut sharp_scores = vec![-10.0f32; (block - 1) * k * k];
+        for pos in 0..(block - 1) {
+            for a in 0..k {
+                sharp_scores[pos * k * k + a * k] = 12.0;
+            }
+        }
+        let mut cands = vec![0u32; block * k];
+        for p in 1..block {
+            for c in 0..k {
+                cands[p * k + c] = (p * 10 + c) as u32;
+            }
+        }
+        let sharp = SelectorLattice {
+            batch: 1,
+            block,
+            top_k: k,
+            cand_ids: cands.clone(),
+            scores: sharp_scores,
+        };
+        let dk = DinkelbachConfig {
+            n_min: 1,
+            max_w: 15,
+            ..DinkelbachConfig::default()
+        };
+        let r9700 = VerifyCostModel::r9700();
+        let mut rng = Philox4x32::new(42);
+        let got_sharp =
+            walk_lattice_dinkelbach(&sharp, SelectorSampling::Greedy, &dk, &r9700, &mut rng);
+        assert!(
+            got_sharp[0].tokens.len() >= 10,
+            "sharp lattice should draft wide, got {}",
+            got_sharp[0].tokens.len()
+        );
+
+        // First 3 tokens sharp, remaining 12 uniform (low confidence) -> truncates near 3..4.
+        let mut mixed_scores = vec![0.0f32; (block - 1) * k * k];
+        for pos in 0..3 {
+            for a in 0..k {
+                for b in 0..k {
+                    mixed_scores[pos * k * k + a * k + b] = if b == 0 { 12.0 } else { -10.0 };
+                }
+            }
+        }
+        let mixed = SelectorLattice {
+            batch: 1,
+            block,
+            top_k: k,
+            cand_ids: cands,
+            scores: mixed_scores,
+        };
+        let got_mixed =
+            walk_lattice_dinkelbach(&mixed, SelectorSampling::Greedy, &dk, &r9700, &mut rng);
+        assert!(
+            (2..=5).contains(&got_mixed[0].tokens.len()),
+            "mixed lattice should cut tail at 2..=5, got {}",
+            got_mixed[0].tokens.len()
+        );
+    }
+
+    #[test]
+    fn strix_halo_cost_curve_is_cheaper_than_r9700_at_m16() {
+        let r97 = VerifyCostModel::r9700();
+        let stx = VerifyCostModel::strix_halo();
+        assert!((r97.costs[0] - 1.0).abs() < 1e-6);
+        assert!((r97.costs[15] - 2.55).abs() < 1e-6);
+        assert!((stx.costs[15] - 2.12).abs() < 1e-6);
+        assert!(stx.step_cost(15) < r97.step_cost(15));
     }
 }

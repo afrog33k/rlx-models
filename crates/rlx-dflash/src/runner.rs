@@ -77,11 +77,14 @@ use rlx_runtime::spec_decode::{AcceptDecision, SparseDist, speculative_accept_sp
 use rlx_runtime::{CompiledGraph, Device, Session};
 
 use crate::builder::{
-    DecoderOutputs, build_decoder_graph_with_rocm_opts, build_encoder_graph,
+    DecoderOutputs, ShortlistPlan, build_decoder_graph_with_rocm_opts, build_encoder_graph,
     build_kv_inject_graph_with_rocm_opts, rope_tables,
 };
 use crate::config::{DflashConfig, hf_to_dflash_name};
-use crate::selector::{SelectorLattice, SelectorSampling, walk_lattice_with_min_conf};
+use crate::selector::{
+    DinkelbachConfig, SelectorLattice, SelectorSampling, VerifyCostModel, walk_lattice_dinkelbach,
+    walk_lattice_with_min_conf,
+};
 use crate::speculate::SpecStats;
 
 /// One verification pass from the target.
@@ -198,6 +201,14 @@ pub struct DrafterOptions {
     /// Feed pre-gathered `[batch, block, hidden]` noise embeddings from the host
     /// instead of uploading `token_embd.weight` onto the device.
     pub host_embed: bool,
+    /// Maximum verify/burst block size (`16` enables `B=8 -> B=16`, `K_max=15`).
+    pub max_block_size: usize,
+    /// Use Logistic Dinkelbach verify-width selector (Ciru v6.0).
+    pub use_dinkelbach: bool,
+    /// Calibrated hardware verify latency model for Dinkelbach width selection.
+    pub cost_model: VerifyCostModel,
+    /// Logistic Dinkelbach hyperparameters.
+    pub dinkelbach: DinkelbachConfig,
 }
 
 impl Default for DrafterOptions {
@@ -210,6 +221,20 @@ impl Default for DrafterOptions {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .unwrap_or(0.20);
+        let no_burst = std::env::var("RLX_DFLASH_NO_BURST")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+        let max_block_size = if no_burst {
+            0
+        } else {
+            std::env::var("RLX_DFLASH_MAX_BLOCK")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(16)
+        };
+        let use_dinkelbach = std::env::var("RLX_DFLASH_NO_DINKELBACH")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim(), "1" | "true" | "on"));
         Self {
             device: Device::Cpu,
             max_context: 4096,
@@ -219,6 +244,10 @@ impl Default for DrafterOptions {
             min_conf,
             seed: 0x5eed,
             host_embed: false,
+            max_block_size,
+            use_dinkelbach,
+            cost_model: VerifyCostModel::from_env(),
+            dinkelbach: DinkelbachConfig::from_env(),
         }
     }
 }
@@ -379,6 +408,7 @@ fn bind(
     params: HashMap<String, Vec<f32>>,
     packed: &HashMap<String, (rlx_ir::quant::QuantScheme, Vec<usize>)>,
     weights: &dyn WeightLoader,
+    shortlist: Option<ShortlistPlan>,
 ) -> Result<()> {
     for (name, data) in &params {
         compiled.set_param(name, data);
@@ -394,7 +424,22 @@ fn bind(
     for (name, (scheme, shape)) in packed {
         let want_elems: usize = shape.iter().product();
         let want_bytes = crate::builder::packed_byte_len(*scheme, want_elems);
+        let is_shortlist_lm = name == "output.weight" && shortlist.is_some();
         if stream && weights.read_tensor_bytes_into(name, &mut scratch)? {
+            if is_shortlist_lm && let Some(sl) = shortlist {
+                let h = shape.get(1).copied().unwrap_or(0);
+                if let Some(row_bytes) = crate::builder::packed_byte_len(*scheme, h)
+                    && scratch.len() >= sl.ctrl_end * row_bytes
+                {
+                    let mut spliced = Vec::with_capacity(sl.total_rows() * row_bytes);
+                    spliced.extend_from_slice(&scratch[..sl.common_end * row_bytes]);
+                    spliced.extend_from_slice(
+                        &scratch[sl.ctrl_start * row_bytes..sl.ctrl_end * row_bytes],
+                    );
+                    compiled.set_param_typed(name, &spliced, DType::U8);
+                    continue;
+                }
+            }
             let slice = want_bytes
                 .and_then(|n| scratch.get(..n))
                 .unwrap_or(&scratch);
@@ -404,12 +449,204 @@ fn bind(
         let bytes = weights
             .tensor_bytes_borrowed(name)
             .with_context(|| format!("dflash: packed bytes for {name}"))?;
+        if is_shortlist_lm && let Some(sl) = shortlist {
+            let h = shape.get(1).copied().unwrap_or(0);
+            if let Some(row_bytes) = crate::builder::packed_byte_len(*scheme, h)
+                && bytes.len() >= sl.ctrl_end * row_bytes
+            {
+                let mut spliced = Vec::with_capacity(sl.total_rows() * row_bytes);
+                spliced.extend_from_slice(&bytes[..sl.common_end * row_bytes]);
+                spliced.extend_from_slice(
+                    &bytes[sl.ctrl_start * row_bytes..sl.ctrl_end * row_bytes],
+                );
+                compiled.set_param_typed(name, &spliced, DType::U8);
+                continue;
+            }
+        }
         let slice = want_bytes
             .and_then(|n| bytes.get(..n))
             .unwrap_or(bytes);
         compiled.set_param_typed(name, slice, DType::U8);
     }
     Ok(())
+}
+
+/// Rolling `k=15` prompt + committed-output suffix matcher (Ciru v6.0).
+#[derive(Debug, Clone)]
+pub struct VerbatimLookup {
+    pub k_max: usize,
+    pub min_match: usize,
+    pub max_match: usize,
+    history: Vec<u32>,
+}
+
+impl VerbatimLookup {
+    pub fn new(k_max: usize) -> Self {
+        Self {
+            k_max,
+            min_match: 3,
+            max_match: 8,
+            history: Vec::with_capacity(4096),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.history.clear();
+    }
+
+    pub fn push(&mut self, toks: &[u32]) {
+        self.history.extend_from_slice(toks);
+    }
+
+    /// Match the longest recent suffix `[min_match..=max_match]` ending at `anchor`
+    /// earlier in `history` and return up to `k_max` continuation tokens.
+    pub fn match_tokens(&self, anchor: u32, max_k: usize) -> Option<Vec<u32>> {
+        let cap_k = max_k.min(self.k_max);
+        if cap_k == 0 || self.history.is_empty() {
+            return None;
+        }
+        // Handle both callers that pushed `anchor` already and callers that did not.
+        let (end, need_anchor) = if self.history.last() == Some(&anchor) {
+            (self.history.len(), false)
+        } else {
+            (self.history.len() + 1, true)
+        };
+        let top_len = self.max_match.min(end.saturating_sub(1));
+        if top_len < self.min_match {
+            return None;
+        }
+        let hlen = self.history.len();
+        for mlen in (self.min_match..=top_len).rev() {
+            // Search backwards for the most recent earlier end index `pos` (>= mlen - 1, <= hlen - 2).
+            let max_pos = if need_anchor {
+                hlen.saturating_sub(1)
+            } else {
+                hlen.saturating_sub(2)
+            };
+            if max_pos + 1 < mlen {
+                continue;
+            }
+            for pos in (mlen - 1..=max_pos).rev() {
+                if self.history[pos] != anchor {
+                    continue;
+                }
+                let matched = if need_anchor {
+                    let s_start = hlen - (mlen - 1);
+                    let c_start = pos + 1 - mlen;
+                    self.history[c_start..pos] == self.history[s_start..hlen]
+                } else {
+                    let s_start = hlen - mlen;
+                    let c_start = pos + 1 - mlen;
+                    self.history[c_start..=pos] == self.history[s_start..hlen]
+                };
+                if matched && pos + 1 < hlen {
+                    let take = cap_k.min(hlen - (pos + 1));
+                    return Some(self.history[pos + 1..pos + 1 + take].to_vec());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Burst-gating controller (`B=8 -> B=16`, `K_max=15`) driven by acceptance streaks.
+#[derive(Debug, Clone)]
+pub struct BurstState {
+    base_block: usize,
+    burst_block: usize,
+    in_burst: bool,
+    high_streak: usize,
+}
+
+impl BurstState {
+    pub fn new(base_block: usize, burst_block: usize) -> Self {
+        Self {
+            base_block,
+            burst_block: burst_block.max(base_block),
+            in_burst: false,
+            high_streak: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.in_burst = false;
+        self.high_streak = 0;
+    }
+
+    #[inline]
+    pub fn active_block(&self) -> usize {
+        if self.in_burst {
+            self.burst_block
+        } else {
+            self.base_block
+        }
+    }
+
+    #[inline]
+    pub fn is_burst(&self) -> bool {
+        self.in_burst
+    }
+
+    pub fn record(&mut self, draft_len: usize, accepted: usize) {
+        if self.burst_block <= self.base_block {
+            return;
+        }
+        if !self.in_burst {
+            if draft_len >= self.base_block.saturating_sub(1)
+                && accepted + 1 >= self.base_block
+            {
+                self.high_streak += 1;
+                if self.high_streak >= 2 {
+                    self.in_burst = true;
+                    self.high_streak = 0;
+                }
+            } else if accepted + 1 < self.base_block {
+                self.high_streak = 0;
+            }
+        } else if accepted < (self.base_block / 2).max(2) {
+            self.in_burst = false;
+            self.high_streak = 0;
+        }
+    }
+}
+
+/// Pre-allocated host scratch buffers sized once to `(max_context, max_block_size)`
+/// so proposing never reallocates or resizes during generation.
+struct ScratchBufs {
+    past_bufs: Vec<Vec<f32>>,
+    attn_mask: Vec<f32>,
+    tokens: Vec<f32>,
+    noise_embeds: Vec<f32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    positions: Vec<usize>,
+}
+
+impl ScratchBufs {
+    fn new(
+        n_layers: usize,
+        max_ctx: usize,
+        kv_dim: usize,
+        max_block: usize,
+        hidden: usize,
+        half_hd: usize,
+        resident_kv: bool,
+    ) -> Self {
+        let past_bufs = if resident_kv {
+            Vec::new()
+        } else {
+            vec![vec![0f32; max_ctx * kv_dim]; n_layers * 2]
+        };
+        Self {
+            past_bufs,
+            attn_mask: vec![0f32; max_ctx + max_block],
+            tokens: vec![0f32; max_block],
+            noise_embeds: vec![0f32; max_block * hidden],
+            cos: vec![0f32; max_block * half_hd],
+            sin: vec![0f32; max_block * half_hd],
+            positions: vec![0usize; max_block],
+        }
+    }
 }
 
 /// Smallest power-of-two bucket at or above `n`, floored at `min`.
@@ -429,8 +666,10 @@ pub struct DflashDrafter {
     chunk: usize,
     encoder: CompiledGraph,
     inject: CompiledGraph,
-    /// Decoder per cache bucket, ascending.
+    /// Decoder per cache bucket, ascending (`block = cfg.block_size`, e.g. 8).
     decoders: Vec<(usize, CompiledGraph, DecoderOutputs)>,
+    /// Optional burst decoders (`block = max_block_size`, e.g. 16), ascending.
+    burst_decoders: Vec<(usize, CompiledGraph, DecoderOutputs)>,
     /// `2 * n_layers` tensors, each `n_past * kv_proj_dim`.
     cache: Vec<Vec<f32>>,
     /// True when `past_k_i`/`past_v_i` and `dflash_fused` stay device-resident via GPU handles.
@@ -445,6 +684,13 @@ pub struct DflashDrafter {
     /// Host-resident DFlash2 selector codebooks `(sel_prev, sel_next)` when
     /// [`DrafterOptions::host_embed`] is enabled (`[vocab, selector_rank]` each).
     host_selector_codebooks: Option<(Vec<f32>, Vec<f32>)>,
+    /// Pre-allocated host scratch sized to `(max_context, max_block_size)`.
+    scratch: ScratchBufs,
+    /// Burst width controller (`B=8 -> B=16`).
+    burst_state: BurstState,
+    /// Rolling `k=15` prompt/history verbatim matcher.
+    verbatim: VerbatimLookup,
+    max_block: usize,
 }
 
 impl DflashDrafter {
@@ -480,18 +726,20 @@ impl DflashDrafter {
         let rocm_fused = matches!(device, Device::Rocm)
             && !rlx_ir::env::flag("RLX_DFLASH_ROCM_FUSED_DISABLE");
 
+        let max_block = opts.max_block_size.max(cfg.block_size);
         let mut packed = HashMap::new();
         let (g, p) = build_encoder_graph(&cfg, &mut w, 1, chunk, &mut packed)?;
         let mut encoder = Session::new(device).compile(g);
-        bind(&mut encoder, p, &packed, &w)?;
+        bind(&mut encoder, p, &packed, &w, None)?;
 
         let mut packed = HashMap::new();
         let (g, p) =
             build_kv_inject_graph_with_rocm_opts(&cfg, &mut w, 1, chunk, rocm_fused, &mut packed)?;
         let mut inject = Session::new(device).compile(g);
-        bind(&mut inject, p, &packed, &w)?;
+        bind(&mut inject, p, &packed, &w, None)?;
         // Bucket ladder: one decoder per power-of-two cache capacity.
         let mut decoders = Vec::new();
+        let mut burst_decoders = Vec::new();
         let mut missing_shared: Vec<String> = Vec::new();
         let mut cap = opts.min_bucket.max(1);
         loop {
@@ -507,11 +755,28 @@ impl DflashDrafter {
                 &mut packed,
             )?;
             let mut c = Session::new(device).compile(g);
-            bind(&mut c, p, &packed, &w)?;
+            bind(&mut c, p, &packed, &w, meta.shortlist)?;
             if decoders.is_empty() {
                 missing_shared = meta.shared_params.clone();
             }
             decoders.push((cap, c, meta));
+
+            if max_block > cfg.block_size {
+                let mut b_packed = HashMap::new();
+                let (bg, bp, bmeta) = build_decoder_graph_with_rocm_opts(
+                    &cfg,
+                    &mut w,
+                    1,
+                    max_block,
+                    cap,
+                    opts.host_embed,
+                    rocm_fused,
+                    &mut b_packed,
+                )?;
+                let mut bc = Session::new(device).compile(bg);
+                bind(&mut bc, bp, &b_packed, &w, bmeta.shortlist)?;
+                burst_decoders.push((cap, bc, bmeta));
+            }
             if cap >= opts.max_context {
                 break;
             }
@@ -525,6 +790,11 @@ impl DflashDrafter {
             && !rlx_ir::env::flag("RLX_DFLASH_NO_RESIDENT_KV")
             && inject.prepare_resident_gpu_handle("dflash_fused")
             && decoders.iter_mut().all(|(_, dec, _)| {
+                kv_handle_names
+                    .iter()
+                    .all(|n| dec.prepare_resident_gpu_handle(n))
+            })
+            && burst_decoders.iter_mut().all(|(_, dec, _)| {
                 kv_handle_names
                     .iter()
                     .all(|n| dec.prepare_resident_gpu_handle(n))
@@ -543,6 +813,17 @@ impl DflashDrafter {
         };
 
         let n_layers = cfg.num_hidden_layers;
+        let scratch = ScratchBufs::new(
+            n_layers,
+            cap,
+            cfg.kv_proj_dim(),
+            max_block,
+            cfg.hidden_size,
+            cfg.head_dim / 2,
+            resident_kv,
+        );
+        let burst_state = BurstState::new(cfg.block_size, max_block);
+        let verbatim = VerbatimLookup::new(max_block.saturating_sub(1).min(15));
         Ok(Self {
             rng: Philox4x32::new(opts.seed),
             cfg,
@@ -551,6 +832,7 @@ impl DflashDrafter {
             encoder,
             inject,
             decoders,
+            burst_decoders,
             cache: vec![Vec::new(); n_layers * 2],
             resident_kv,
             kv_handle_names,
@@ -558,6 +840,10 @@ impl DflashDrafter {
             missing_shared,
             host_embed: None,
             host_selector_codebooks,
+            scratch,
+            burst_state,
+            verbatim,
+            max_block,
         })
     }
 
@@ -600,8 +886,31 @@ impl DflashDrafter {
         for (_, dec, _) in &mut self.decoders {
             dec.set_param(name, data);
         }
+        for (_, dec, _) in &mut self.burst_decoders {
+            dec.set_param(name, data);
+        }
         self.missing_shared.retain(|n| n != name);
         Ok(())
+    }
+
+    pub fn max_block_size(&self) -> usize {
+        self.max_block
+    }
+
+    pub fn active_block_size(&self) -> usize {
+        self.burst_state.active_block()
+    }
+
+    pub fn is_burst_active(&self) -> bool {
+        self.burst_state.is_burst()
+    }
+
+    pub fn record_history(&mut self, tokens: &[u32]) {
+        self.verbatim.push(tokens);
+    }
+
+    pub fn notify_accepted(&mut self, draft_len: usize, accepted: usize) {
+        self.burst_state.record(draft_len, accepted);
     }
 
     /// Forget everything; the next `inject` starts a fresh sequence.
@@ -615,8 +924,15 @@ impl DflashDrafter {
                     let _ = dec.prepare_resident_gpu_handle(n);
                 }
             }
+            for (_, dec, _) in &mut self.burst_decoders {
+                for n in &self.kv_handle_names {
+                    let _ = dec.prepare_resident_gpu_handle(n);
+                }
+            }
         }
         self.n_past = 0;
+        self.burst_state.reset();
+        self.verbatim.clear();
     }
 
     /// Fuse `taps` and append the resulting K/V to the cache.
@@ -676,6 +992,13 @@ impl DflashDrafter {
                         bail!("dflash: D2D copy inject -> decoder KV cache failed");
                     }
                 }
+                for (cap, dec, _) in &mut self.burst_decoders {
+                    if cur_past + n <= *cap
+                        && !dec.copy_outputs_to_handles_from(&self.inject, &items)
+                    {
+                        bail!("dflash: D2D copy inject -> burst decoder KV cache failed");
+                    }
+                }
             } else {
                 let fused = self
                     .encoder
@@ -712,7 +1035,6 @@ impl DflashDrafter {
     /// behind each one. An empty result means the drafter declined (shorter
     /// than `n_min`) and the caller should decode normally this step.
     pub fn propose(&mut self, anchor: u32) -> Result<(Vec<u32>, Vec<SparseDist>)> {
-        let block = self.cfg.block_size;
         let mask_id = self
             .cfg
             .mask_token_id
@@ -725,37 +1047,74 @@ impl DflashDrafter {
                 self.missing_shared
             );
         }
+
+        // k=15 verbatim prompt/history lookup ahead of neural drafting (greedy parity).
+        let verbatim_disabled = std::env::var("RLX_DFLASH_NO_VERBATIM")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+        if !verbatim_disabled && matches!(self.opts.sampling, SelectorSampling::Greedy) {
+            let max_k = self.max_block.saturating_sub(1).min(15);
+            if let Some(v_draft) = self.verbatim.match_tokens(anchor, max_k)
+                && v_draft.len() >= self.opts.n_min
+            {
+                return Ok((v_draft, Vec::new()));
+            }
+        }
+
+        let use_burst = self.burst_state.is_burst() && !self.burst_decoders.is_empty();
+        let block = if use_burst {
+            self.max_block
+        } else {
+            self.cfg.block_size
+        };
         let cap = bucket_for(self.n_past, self.opts.min_bucket);
-        let idx = self
-            .decoders
+        let pool = if use_burst {
+            &mut self.burst_decoders
+        } else {
+            &mut self.decoders
+        };
+        let idx = pool
             .iter()
             .position(|(c, _, _)| *c == cap)
             .with_context(|| format!("dflash: no decoder compiled for cache bucket {cap}"))?;
         let kv_dim = self.cfg.kv_proj_dim();
 
-        // Pad the cache up to the bucket and mask the slack.
-        let past: Vec<Vec<f32>> = if self.resident_kv {
-            Vec::new()
-        } else {
-            let mut pvec = Vec::with_capacity(self.cache.len());
-            for c in &self.cache {
-                let mut p = vec![0f32; cap * kv_dim];
-                p[..c.len()].copy_from_slice(c);
-                pvec.push(p);
+        // Zero-resize scratch reuse across rounds.
+        if !self.resident_kv {
+            for (slot, c) in self.cache.iter().enumerate() {
+                let buf = &mut self.scratch.past_bufs[slot];
+                let need = cap * kv_dim;
+                buf[..c.len()].copy_from_slice(c);
+                buf[c.len()..need].fill(0.0);
             }
-            pvec
-        };
-        let mut attn = vec![0f32; cap + block];
+        }
+        let attn_len = cap + block;
+        let attn = &mut self.scratch.attn_mask[..attn_len];
         attn[..self.n_past].fill(1.0);
-        attn[cap..].fill(1.0);
+        attn[self.n_past..cap].fill(0.0);
+        attn[cap..attn_len].fill(1.0);
 
-        let mut tokens = vec![mask_id as f32; block];
+        let tokens = &mut self.scratch.tokens[..block];
+        tokens.fill(mask_id as f32);
         tokens[0] = anchor as f32;
         let anchor_in = [anchor as f32];
-        let positions: Vec<usize> = (self.n_past..self.n_past + block).collect();
-        let (cos, sin) = rope_tables(&positions, self.cfg.head_dim, self.cfg.rope_theta);
+        let half_hd = self.cfg.head_dim / 2;
+        for (i, slot) in self.scratch.positions[..block].iter_mut().enumerate() {
+            *slot = self.n_past + i;
+        }
+        let cos_len = block * half_hd;
+        for (row, &p) in self.scratch.positions[..block].iter().enumerate() {
+            for i in 0..half_hd {
+                let inv =
+                    1.0f64 / self.cfg.rope_theta.powf(2.0 * i as f64 / self.cfg.head_dim as f64);
+                let a = p as f64 * inv;
+                self.scratch.cos[row * half_hd + i] = a.cos() as f32;
+                self.scratch.sin[row * half_hd + i] = a.sin() as f32;
+            }
+        }
+        let cos = &self.scratch.cos[..cos_len];
+        let sin = &self.scratch.sin[..cos_len];
 
-        let mut noise_embeds: Vec<f32> = Vec::new();
         let mut inputs: Vec<(&str, &[f32])> = if self.opts.host_embed {
             let table = self.host_embed.as_ref().context(
                 "dflash: DrafterOptions::host_embed requires set_host_embed() before propose()",
@@ -769,36 +1128,38 @@ impl DflashDrafter {
                     table.len()
                 );
             }
-            noise_embeds.resize(block * h, 0.0);
-            noise_embeds[..h].copy_from_slice(&table[a_off..a_off + h]);
+            let ne = &mut self.scratch.noise_embeds[..block * h];
+            ne[..h].copy_from_slice(&table[a_off..a_off + h]);
             for pos in 1..block {
-                noise_embeds[pos * h..(pos + 1) * h].copy_from_slice(&table[m_off..m_off + h]);
+                ne[pos * h..(pos + 1) * h].copy_from_slice(&table[m_off..m_off + h]);
             }
             vec![
-                ("noise_embeds", noise_embeds.as_slice()),
-                ("rope_cos", cos.as_slice()),
-                ("rope_sin", sin.as_slice()),
-                ("attn_mask", attn.as_slice()),
+                ("noise_embeds", ne as &[f32]),
+                ("rope_cos", cos),
+                ("rope_sin", sin),
+                ("attn_mask", attn),
             ]
         } else {
             vec![
-                ("noise_tokens", tokens.as_slice()),
-                ("rope_cos", cos.as_slice()),
-                ("rope_sin", sin.as_slice()),
-                ("attn_mask", attn.as_slice()),
+                ("noise_tokens", tokens as &[f32]),
+                ("rope_cos", cos),
+                ("rope_sin", sin),
+                ("attn_mask", attn),
             ]
         };
-        let need_anchor_input = self.decoders[idx].2.selector.is_some();
+        let need_anchor_input = pool[idx].2.selector.is_some();
         if need_anchor_input {
             inputs.push(("anchor_ids", &anchor_in));
         }
         if !self.resident_kv {
+            let past_len = cap * kv_dim;
             for (i, n) in self.kv_handle_names.iter().enumerate() {
-                inputs.push((n.as_str(), past[i].as_slice()));
+                inputs.push((n.as_str(), &self.scratch.past_bufs[i][..past_len]));
             }
         }
 
-        let (_, decoder, meta) = &mut self.decoders[idx];
+        let (_, decoder, meta) = &mut pool[idx];
+        let shortlist = meta.shortlist;
         let lattice = match (meta.selector, meta.host_selector, meta.logits) {
             (Some((ci, si)), _, _) => {
                 let mut read_idx = [ci, si];
@@ -829,7 +1190,12 @@ impl DflashDrafter {
                     .context("dflash: host_selector requires host selector codebooks")?;
                 let k = d2.selector_top_k;
                 let rank = d2.selector_rank;
-                let cand_ids: Vec<u32> = out[pos_ci].iter().map(|v| *v as u32).collect();
+                let mut cand_ids: Vec<u32> = out[pos_ci].iter().map(|v| *v as u32).collect();
+                if let Some(sl) = shortlist {
+                    for id in &mut cand_ids {
+                        *id = sl.remap_id(*id);
+                    }
+                }
                 let unary = &out[pos_ui];
                 let hgate = &out[pos_hi];
                 let scores = score_host_lattice(
@@ -858,7 +1224,10 @@ impl DflashDrafter {
                             if *x > acc.1 { (i, *x) } else { acc }
                         })
                         .0;
-                    tokens.push(best as u32);
+                    let tok = shortlist
+                        .map(|sl| sl.remap_id(best as u32))
+                        .unwrap_or(best as u32);
+                    tokens.push(tok);
                 }
                 if tokens.len() < self.opts.n_min {
                     tokens.clear();
@@ -868,13 +1237,23 @@ impl DflashDrafter {
             _ => bail!("dflash: decoder produced neither logits nor a lattice"),
         };
 
-        let mut blocks = walk_lattice_with_min_conf(
-            &lattice,
-            self.opts.sampling,
-            self.opts.n_min,
-            self.opts.min_conf,
-            &mut self.rng,
-        );
+        let mut blocks = if self.opts.use_dinkelbach {
+            walk_lattice_dinkelbach(
+                &lattice,
+                self.opts.sampling,
+                &self.opts.dinkelbach,
+                &self.opts.cost_model,
+                &mut self.rng,
+            )
+        } else {
+            walk_lattice_with_min_conf(
+                &lattice,
+                self.opts.sampling,
+                self.opts.n_min,
+                self.opts.min_conf,
+                &mut self.rng,
+            )
+        };
         let b = blocks.remove(0);
         let dists = b
             .dists
@@ -992,6 +1371,8 @@ impl<T: DflashTarget> DflashLoop<T> {
             .context("dflash: prefill's final distribution is empty")?;
 
         self.drafter.inject(&step.taps)?;
+        self.drafter.record_history(prompt);
+        self.drafter.record_history(&[anchor]);
         Ok(anchor)
     }
 
@@ -1083,6 +1464,8 @@ impl<T: DflashTarget> DflashLoop<T> {
         if let Some(bonus) = decision.corrected {
             out.push(bonus);
         }
+        self.drafter.record_history(&out);
+        self.drafter.notify_accepted(draft.len(), accepted);
         self.stats.record(draft.len(), accepted, out.len());
         Ok(out)
     }
@@ -1579,5 +1962,25 @@ mod tests {
         let (toks_host, _) = d_host.propose(7).unwrap();
         assert_eq!(toks_host, toks_dev);
         assert!(!toks_host.is_empty());
+    }
+
+    #[test]
+    fn verbatim_k15_and_burst_gating_work_deterministically() {
+        let mut v = VerbatimLookup::new(15);
+        v.push(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+        v.push(&[10, 20, 30]);
+        let hit = v.match_tokens(30, 15).expect("suffix [10,20,30] matches");
+        assert_eq!(hit, vec![40, 50, 60, 70, 80, 90, 100, 10, 20, 30]);
+
+        let mut b = BurstState::new(8, 16);
+        assert_eq!(b.active_block(), 8);
+        b.record(7, 7);
+        assert!(!b.is_burst());
+        b.record(7, 7);
+        assert!(b.is_burst());
+        assert_eq!(b.active_block(), 16);
+        b.record(15, 2);
+        assert!(!b.is_burst());
+        assert_eq!(b.active_block(), 8);
     }
 }

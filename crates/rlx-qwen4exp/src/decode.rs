@@ -129,7 +129,7 @@ pub const GDN_RING_CTRL_INPUT: &str = "state.gdn.ring_ctrl";
 /// Number of slots in the lazy GDN conv ring (`>= max_verify_chunk + conv_hist`).
 pub const GDN_CONV_RING_SLOTS: usize = 32;
 /// Number of slots in the lazy GDN update-word ring (`>= max_unflushed + max_verify_chunk`).
-pub const GDN_SCAN_RING_SLOTS: usize = 24;
+pub const GDN_SCAN_RING_SLOTS: usize = 48;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecodeStepOpts {
@@ -518,9 +518,11 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
         bail!("qwen4exp: lazy_gdn_ring requires verify_resident and rocm_fused_ops");
     }
     for &tl in &tap_layers {
-        if tl >= cfg.num_hidden_layers {
+        if tl > cfg.num_hidden_layers
+            || (tl == cfg.num_hidden_layers && matches!(output, OutputKind::HcResidual))
+        {
             bail!(
-                "qwen4exp: tap_layer {tl} out of range for {} layers",
+                "qwen4exp: tap_layer {tl} out of range for {} layers (output={output:?})",
                 cfg.num_hidden_layers
             );
         }
@@ -662,6 +664,7 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
 
     // One plugin builds the whole stack: the per-layer state outputs have to be
     // collected in one place to be packed into a single graph output.
+    let num_hidden_layers = cfg.num_hidden_layers;
     let kinds: Vec<LayerKind> = (0..cfg.num_hidden_layers)
         .map(|i| cfg.layer_kind(i))
         .collect();
@@ -877,11 +880,21 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
             }
             OutputKind::Hidden => {
                 let gates = emit_hc_mix_with(emit, "output_hc", x, hc, false, fused_gpu_ops)?;
+                for (ti, &tl) in tap_layers.iter().enumerate() {
+                    if tl == num_hidden_layers {
+                        captured_taps[ti] = Some(gates.mixed);
+                    }
+                }
                 let mut gb = HirMut::new(emit.hir());
                 gb.reshape_(gates.mixed, vec![1, (chunk * hidden) as i64])
             }
             OutputKind::Logits => {
                 let gates = emit_hc_mix_with(emit, "output_hc", x, hc, false, fused_gpu_ops)?;
+                for (ti, &tl) in tap_layers.iter().enumerate() {
+                    if tl == num_hidden_layers {
+                        captured_taps[ti] = Some(gates.mixed);
+                    }
+                }
                 let x2d = {
                     let mut gb = HirMut::new(emit.hir());
                     gb.reshape_(gates.mixed, vec![chunk as i64, hidden as i64])

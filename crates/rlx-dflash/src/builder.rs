@@ -50,7 +50,7 @@ use rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
 use crate::config::{Dflash2Config, DflashConfig};
 use crate::conv::{ConvSide, emit_dyn_conv_rocm_opts, emit_per_head_rms_rope, emit_swiglu_split};
-use crate::selector::emit_selector_lattice;
+use crate::selector::emit_selector_lattice_with_remap;
 
 type Packed = HashMap<String, (rlx_ir::quant::QuantScheme, Vec<usize>)>;
 type Params = HashMap<String, Vec<f32>>;
@@ -260,21 +260,115 @@ pub(crate) fn packed_byte_len(scheme: rlx_ir::quant::QuantScheme, elems: usize) 
         .then(|| (elems / bs) * bb)
 }
 
-/// Effective vocabulary width for the drafter's LM head. Truncates packed
-/// `output.weight` rows to `[0..limit]` (when `!d2t` is already verified) to
-/// cut draft LM-head bandwidth ~3.8x without changing target verification.
-/// Set `RLX_DFLASH_VOCAB_LIMIT=0` to keep the full vocabulary.
-fn dflash_vocab_limit(vocab_size: usize) -> usize {
+/// Two-slice LM-head shortlist plan (`98304` common tokens + `[248032..248096)`
+/// control tokens = `98368` rows) for Qwen4 checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortlistPlan {
+    pub common_end: usize,
+    pub ctrl_start: usize,
+    pub ctrl_end: usize,
+    pub mask_tokens: [usize; 2],
+}
+
+impl ShortlistPlan {
+    /// Qwen4-35B-A3B Ciru v6.0 98K shortlist layout (`98304` + `[248032..248096)`).
+    pub const fn qwen4() -> Self {
+        Self {
+            common_end: 98_304,
+            ctrl_start: 248_032,
+            ctrl_end: 248_096,
+            mask_tokens: [248_058, 248_077],
+        }
+    }
+
+    #[inline]
+    pub const fn total_rows(&self) -> usize {
+        self.common_end + (self.ctrl_end - self.ctrl_start)
+    }
+
+    #[inline]
+    pub const fn ctrl_delta(&self) -> usize {
+        self.ctrl_start - self.common_end
+    }
+
+    #[inline]
+    pub const fn remap_id(&self, col: u32) -> u32 {
+        if (col as usize) >= self.common_end {
+            col + self.ctrl_delta() as u32
+        } else {
+            col
+        }
+    }
+
+    /// Map a target vocab token id into shortlist column space if covered.
+    #[inline]
+    pub const fn col_of_token(&self, tok: usize) -> Option<usize> {
+        if tok < self.common_end {
+            Some(tok)
+        } else if tok >= self.ctrl_start && tok < self.ctrl_end {
+            Some(self.common_end + (tok - self.ctrl_start))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VocabHeadPlan {
+    Prefix(usize),
+    Shortlist(ShortlistPlan),
+}
+
+/// Effective vocabulary plan for the drafter's LM head.
+/// - `RLX_DFLASH_VOCAB_LIMIT=0`: keep the full vocabulary.
+/// - `RLX_DFLASH_VOCAB_LIMIT=shortlist|98k|98368`: 98K shortlist (when `vocab >= 248096`).
+/// - `RLX_DFLASH_VOCAB_LIMIT=<N>` (`N >= 256`): prefix truncate to `((N/256)*256).min(vocab)`.
+/// - Default (unset): 98K shortlist when `vocab >= 248096`, else `65536.min(vocab)`.
+fn dflash_vocab_plan(vocab_size: usize) -> Option<VocabHeadPlan> {
+    let sl = ShortlistPlan::qwen4();
     match std::env::var("RLX_DFLASH_VOCAB_LIMIT") {
-        Ok(v) if v.trim() == "0" => vocab_size,
-        Ok(v) => v
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .filter(|&n| n >= 256)
-            .map(|n| ((n / 256) * 256).min(vocab_size))
-            .unwrap_or_else(|| 65_536usize.min(vocab_size)),
-        Err(_) => 65_536usize.min(vocab_size),
+        Ok(v) => {
+            let t = v.trim();
+            if t == "0" {
+                None
+            } else if t.eq_ignore_ascii_case("shortlist")
+                || t.eq_ignore_ascii_case("98k")
+                || t == "98368"
+            {
+                if vocab_size >= sl.ctrl_end {
+                    Some(VocabHeadPlan::Shortlist(sl))
+                } else {
+                    Some(VocabHeadPlan::Prefix(65_536usize.min(vocab_size)))
+                }
+            } else if let Some(n) = t.parse::<usize>().ok().filter(|&n| n >= 256) {
+                let lim = ((n / 256) * 256).min(vocab_size);
+                (lim < vocab_size).then_some(VocabHeadPlan::Prefix(lim))
+            } else if vocab_size >= sl.ctrl_end {
+                Some(VocabHeadPlan::Shortlist(sl))
+            } else if vocab_size > 65_536 {
+                Some(VocabHeadPlan::Prefix(65_536))
+            } else {
+                None
+            }
+        }
+        Err(_) => {
+            if vocab_size >= sl.ctrl_end {
+                Some(VocabHeadPlan::Shortlist(sl))
+            } else if vocab_size > 65_536 {
+                Some(VocabHeadPlan::Prefix(65_536))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn dflash_vocab_limit(vocab_size: usize) -> usize {
+    match dflash_vocab_plan(vocab_size) {
+        Some(VocabHeadPlan::Prefix(n)) => n,
+        Some(VocabHeadPlan::Shortlist(s)) => s.total_rows(),
+        None => vocab_size,
     }
 }
 
@@ -459,6 +553,9 @@ pub struct DecoderOutputs {
     /// Every released DFlash/DFlash2 checkpoint hits this — they are
     /// Eagle-style heads with no embedding and no LM head of their own.
     pub shared_params: Vec<String>,
+    /// Active 98K two-slice shortlist layout when `output.weight` was packed as
+    /// `[0..common_end) ++ [ctrl_start..ctrl_end)`.
+    pub shortlist: Option<ShortlistPlan>,
 }
 
 /// The noise-block decoder.
@@ -722,13 +819,42 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
         block_kv.push(k);
         block_kv.push(v);
 
-        let k_all = g.concat_(vec![past[il].0, k], 1);
-        let v_all = g.concat_(vec![past[il].1, v], 1);
-        let k_rep = repeat_kv(&mut g, k_all, batch, total, nkv, dh, group);
-        let v_rep = repeat_kv(&mut g, v_all, batch, total, nkv, dh, group);
-
         let attn_shape = Shape::new(&[batch, block, cfg.q_proj_dim()], f);
-        let attn = g.attention(q, k_rep, v_rep, attn_mask, nh, dh, attn_shape);
+        let attn = if rocm_conv
+            && !rlx_ir::env::flag("RLX_DFLASH_NO_GQA_ATTN")
+            && cfg.q_proj_dim() == nh * dh
+        {
+            let split_k: i32 = if total >= 1024 {
+                8
+            } else if total >= 256 {
+                4
+            } else {
+                1
+            };
+            let mut attrs = Vec::with_capacity(28);
+            attrs.extend_from_slice(&(batch as i32).to_le_bytes());
+            attrs.extend_from_slice(&(block as i32).to_le_bytes());
+            attrs.extend_from_slice(&(past_seq as i32).to_le_bytes());
+            attrs.extend_from_slice(&(nh as i32).to_le_bytes());
+            attrs.extend_from_slice(&(nkv as i32).to_le_bytes());
+            attrs.extend_from_slice(&(dh as i32).to_le_bytes());
+            attrs.extend_from_slice(&split_k.to_le_bytes());
+            g.add_node(
+                Op::Custom {
+                    name: "dflash.gqa_attn".into(),
+                    num_inputs: 6,
+                    attrs,
+                },
+                vec![q, past[il].0, past[il].1, k, v, attn_mask],
+                attn_shape,
+            )
+        } else {
+            let k_all = g.concat_(vec![past[il].0, k], 1);
+            let v_all = g.concat_(vec![past[il].1, v], 1);
+            let k_rep = repeat_kv(&mut g, k_all, batch, total, nkv, dh, group);
+            let v_rep = repeat_kv(&mut g, v_all, batch, total, nkv, dh, group);
+            g.attention(q, k_rep, v_rep, attn_mask, nh, dh, attn_shape)
+        };
 
         let (ow, os) = load_proj(
             &mut g,
@@ -875,24 +1001,30 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
     let hidden = g.rms_norm(x, on, zero_h, eps);
 
     // LM head: shared with the target when the drafter omits its own.
-    // When packed and no `d2t` remapping is active, truncate rows to `v_lm`
-    // (`RLX_DFLASH_VOCAB_LIMIT`, default 65536) to cut draft LM-head bandwidth.
-    let v_lm = dflash_vocab_limit(v_sz);
-    let (lm_w, lm_s, v_logits) = if v_lm < v_sz
+    // When packed and no `d2t` remapping is active, truncate or shortlist
+    // (`RLX_DFLASH_VOCAB_LIMIT`) to cut draft LM-head bandwidth.
+    let plan = dflash_vocab_plan(v_sz);
+    let (v_lm, shortlist_plan) = match plan {
+        Some(VocabHeadPlan::Shortlist(sl)) => (sl.total_rows(), Some(sl)),
+        Some(VocabHeadPlan::Prefix(n)) => (n, None),
+        None => (v_sz, None),
+    };
+    let (lm_w, lm_s, v_logits, active_shortlist) = if v_lm < v_sz
         && let Some((scheme, shape)) = weights.packed_meta("output.weight")
         && shape.len() == 2
         && shape[0] == v_sz
         && shape[1] == h
         && let Some(cut_bytes) = packed_byte_len(scheme, v_lm * h)
+        && let Some(full_want) = packed_byte_len(scheme, v_sz * h)
     {
         let full_bytes = weights
             .tensor_bytes_borrowed("output.weight")
             .map(|b| b.len())
             .unwrap_or(0);
-        if full_bytes >= cut_bytes {
+        if full_bytes >= full_want || (shortlist_plan.is_none() && full_bytes >= cut_bytes) {
             let id = g.param("output.weight", Shape::new(&[cut_bytes], DType::U8));
             packed.insert("output.weight".to_string(), (scheme, vec![v_lm, h]));
-            (id, Some(scheme), v_lm)
+            (id, Some(scheme), v_lm, shortlist_plan)
         } else {
             let (w, s) = load_shared_proj(
                 &mut g,
@@ -903,7 +1035,7 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
                 Shape::new(&[h, v_sz], f),
                 &mut shared_params,
             );
-            (w, s, v_sz)
+            (w, s, v_sz, None)
         }
     } else {
         let (w, s) = load_shared_proj(
@@ -915,7 +1047,7 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
             Shape::new(&[h, v_sz], f),
             &mut shared_params,
         );
-        (w, s, v_sz)
+        (w, s, v_sz, None)
     };
     let mut logits = emit_proj(
         &mut g,
@@ -935,6 +1067,24 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
         let t = g.tanh(t);
         logits = g.mul(t, c);
     }
+    if let Some(sl) = active_shortlist {
+        let mut mask_vals = vec![0.0f32; v_logits];
+        for tok in sl.mask_tokens {
+            if let Some(col) = sl.col_of_token(tok) {
+                mask_vals[col] = -1.0e9;
+            }
+        }
+        let mask_p = g.param("dflash.shortlist_mask", Shape::new(&[1, 1, v_logits], f));
+        params.insert("dflash.shortlist_mask".to_string(), mask_vals);
+        let mask_exp = g.add_node(
+            Op::Expand {
+                target_shape: vec![batch as i64, block as i64, v_logits as i64],
+            },
+            vec![mask_p],
+            Shape::new(&[batch, block, v_logits], f),
+        );
+        logits = g.add(logits, mask_exp);
+    }
 
     // Output list. DFlash2 keeps the logits on-device and ships the lattice.
     let mut outs: Vec<NodeId> = Vec::new();
@@ -945,6 +1095,7 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
         host_selector: None,
         kv_base: 0,
         shared_params,
+        shortlist: active_shortlist,
     };
     match d2 {
         Some(c) if host_embed => {
@@ -977,6 +1128,7 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
             outs.push(hidden);
         }
         Some(c) => {
+            let remap = active_shortlist.map(|sl| (sl.common_end, sl.ctrl_delta()));
             let (cand, scores) = emit_selector_weights(
                 &mut g,
                 &mut params,
@@ -986,6 +1138,7 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
                 logits,
                 hidden,
                 &c,
+                remap,
             )?;
             outs.push(cand);
             outs.push(scores);
@@ -1022,6 +1175,7 @@ fn emit_selector_weights(
     logits: NodeId,
     hidden: NodeId,
     d2: &Dflash2Config,
+    shortlist_remap: Option<(usize, usize)>,
 ) -> Result<(NodeId, NodeId)> {
     let f = DType::F32;
     let ls = g.shape(logits).clone();
@@ -1043,7 +1197,16 @@ fn emit_selector_weights(
         Shape::new(&[batch, block, d2.selector_rank], f),
     );
     let _ = cfg;
-    Ok(emit_selector_lattice(g, logits, hgate, anchor, a, b, d2))
+    Ok(emit_selector_lattice_with_remap(
+        g,
+        logits,
+        hgate,
+        anchor,
+        a,
+        b,
+        d2,
+        shortlist_remap,
+    ))
 }
 
 #[cfg(test)]
@@ -1527,5 +1690,33 @@ pub(crate) mod tests {
             "diffs: unfused={d_unfused:.6} conv_only={d_conv:.6} (kv0={kv0_c:.6} kv1={kv1_c:.6}) swiglu_only={d_swiglu:.6} both={d_both:.6}"
         );
         assert!(d_unfused < 1e-4 && d_conv < 1e-4 && d_swiglu < 1e-4 && d_both < 1e-4);
+    }
+
+    #[test]
+    fn shortlist_98k_plan_and_custom_gqa_attn_emit_cleanly() {
+        let sl = ShortlistPlan::qwen4();
+        assert_eq!(sl.total_rows(), 98_368);
+        assert_eq!(sl.remap_id(98_303), 98_303);
+        assert_eq!(sl.remap_id(98_304), 248_032);
+        assert_eq!(sl.col_of_token(248_058), Some(98_330));
+        assert_eq!(sl.col_of_token(248_077), Some(98_349));
+        assert_eq!(sl.remap_id(98_330), 248_058);
+
+        let c = cfg(Some(Dflash2Config {
+            conv_kernel_size: 2,
+            conv_group_size: 2,
+            selector_rank: 3,
+            selector_top_k: 2,
+        }));
+        let mut w = synth(&c);
+        let mut p = HashMap::new();
+        let (g, _, _) =
+            build_decoder_graph_with_rocm_opts(&c, &mut w, 1, 4, 8, false, true, &mut p).unwrap();
+        let custom_gqa = g
+            .nodes()
+            .iter()
+            .filter(|n| matches!(&n.op, Op::Custom { name, .. } if name == "dflash.gqa_attn"))
+            .count();
+        assert_eq!(custom_gqa, c.num_hidden_layers);
     }
 }
