@@ -723,7 +723,7 @@ impl DflashDrafter {
         let device = opts.device;
         let chunk = cfg.block_size + 1;
 
-        let rocm_fused = matches!(device, Device::Rocm)
+        let rocm_fused = matches!(device, Device::Rocm | Device::Cuda)
             && !rlx_ir::env::flag("RLX_DFLASH_ROCM_FUSED_DISABLE");
 
         let max_block = opts.max_block_size.max(cfg.block_size);
@@ -786,7 +786,7 @@ impl DflashDrafter {
         let kv_handle_names: Vec<String> = (0..cfg.num_hidden_layers)
             .flat_map(|i| [format!("past_k_{i}"), format!("past_v_{i}")])
             .collect();
-        let resident_kv = matches!(device, Device::Rocm)
+        let resident_kv = matches!(device, Device::Rocm | Device::Cuda)
             && !rlx_ir::env::flag("RLX_DFLASH_NO_RESIDENT_KV")
             && inject.prepare_resident_gpu_handle("dflash_fused")
             && decoders.iter_mut().all(|(_, dec, _)| {

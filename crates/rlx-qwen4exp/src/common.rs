@@ -60,11 +60,14 @@ pub fn qwen4_fused_ops_for(device: rlx_runtime::Device) -> bool {
     ) && qwen4_fused_ops_env_enabled()
 }
 
-/// True when `device` supports the Wave 2B ROCm-only fused kernels
+/// True when `device` supports the Wave 2B / Wave 4D-5/6/7A CUDA+ROCm fused kernels
 /// (carried conv1d, GDN prep/gated-norm, per-head RMS+RoPE) and
 /// `RLX_QWEN4_FUSED_OPS` is not disabled.
 pub fn qwen4_rocm_fused_ops_for(device: rlx_runtime::Device) -> bool {
-    matches!(device, rlx_runtime::Device::Rocm) && qwen4_fused_ops_env_enabled()
+    matches!(
+        device,
+        rlx_runtime::Device::Cuda | rlx_runtime::Device::Rocm
+    ) && qwen4_fused_ops_env_enabled()
 }
 
 #[derive(Clone, Copy)]
