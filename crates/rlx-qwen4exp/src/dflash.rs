@@ -839,15 +839,9 @@ impl Qwen4DflashRunner {
 
         let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
         let burst_verify = if burst_block > block_size {
-            let mut burst_loader;
-            let burst_loader_ref = if opts.packed {
-                target_loader.as_mut()
-            } else {
-                burst_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
-                burst_loader.as_mut()
-            };
+            let mut burst_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
             let (b_built, b_layout) =
-                with_weight_source(&cfg, burst_loader_ref, opts.packed, |src| {
+                with_weight_source(&cfg, burst_loader.as_mut(), opts.packed, |src| {
                     build_qwen4exp_step_flow_with_rocm_fused(
                         &cfg,
                         src,
