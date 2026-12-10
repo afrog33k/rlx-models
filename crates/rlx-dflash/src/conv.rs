@@ -50,11 +50,13 @@ use crate::config::Dflash2Config;
 
 pub const OP_DFLASH_DYN_CONV: &str = "rlx.dflash_dyn_conv";
 pub const OP_DFLASH_SWIGLU_SPLIT: &str = "rlx.dflash_swiglu_split";
+pub const OP_PER_HEAD_RMS_ROPE: &str = "rlx.qwen4_per_head_rms_rope";
 
 #[derive(Clone, Copy)]
 enum DflashCustomOpKind {
     DynConv,
     SwiGluSplit,
+    PerHeadRmsRope,
 }
 
 struct DflashCustomOpIr {
@@ -81,7 +83,7 @@ impl OpExtension for DflashCustomOpIr {
 
     fn infer_shape(&self, inputs: &[&Shape], attrs: &[u8]) -> Shape {
         match self.kind {
-            DflashCustomOpKind::DynConv => inputs[0].clone(),
+            DflashCustomOpKind::DynConv | DflashCustomOpKind::PerHeadRmsRope => inputs[0].clone(),
             DflashCustomOpKind::SwiGluSplit => {
                 let mut dims: Vec<usize> = inputs[0]
                     .dims()
@@ -109,6 +111,9 @@ impl OpExtension for DflashCustomOpIr {
             DflashCustomOpKind::SwiGluSplit if attrs.len() != 8 => {
                 errs.push(format!("expected 8 attr bytes, got {}", attrs.len()));
             }
+            DflashCustomOpKind::PerHeadRmsRope if attrs.len() != 24 => {
+                errs.push(format!("expected 24 attr bytes, got {}", attrs.len()));
+            }
             _ => {}
         }
         errs
@@ -126,6 +131,7 @@ pub fn ensure_dflash_rocm_ops_registered() {
         for (name, n_inputs, kind) in [
             (OP_DFLASH_DYN_CONV, 3, DflashCustomOpKind::DynConv),
             (OP_DFLASH_SWIGLU_SPLIT, 1, DflashCustomOpKind::SwiGluSplit),
+            (OP_PER_HEAD_RMS_ROPE, 4, DflashCustomOpKind::PerHeadRmsRope),
         ] {
             register_op(Arc::new(DflashCustomOpIr {
                 name,
@@ -159,6 +165,40 @@ pub fn emit_swiglu_split(g: &mut Graph, gu: NodeId, rows: usize, inter: usize) -
             attrs,
         },
         vec![gu],
+        out_shape,
+    )
+}
+
+/// Fused per-head RMSNorm + NeoX RoPE for `[1, seq, heads * head_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_per_head_rms_rope(
+    g: &mut Graph,
+    x: NodeId,
+    gamma: NodeId,
+    cos: NodeId,
+    sin: NodeId,
+    seq: usize,
+    heads: usize,
+    head_dim: usize,
+    eps: f32,
+) -> NodeId {
+    ensure_dflash_rocm_ops_registered();
+    let out_shape = g.shape(x).clone();
+    let rot_half = head_dim / 2;
+    let mut attrs = Vec::with_capacity(24);
+    attrs.extend_from_slice(&(seq as u32).to_le_bytes());
+    attrs.extend_from_slice(&(heads as u32).to_le_bytes());
+    attrs.extend_from_slice(&(head_dim as u32).to_le_bytes());
+    attrs.extend_from_slice(&(rot_half as u32).to_le_bytes());
+    attrs.extend_from_slice(&(head_dim as u32).to_le_bytes());
+    attrs.extend_from_slice(&eps.to_le_bytes());
+    g.add_node(
+        Op::Custom {
+            name: OP_PER_HEAD_RMS_ROPE.to_string(),
+            num_inputs: 4,
+            attrs,
+        },
+        vec![x, gamma, cos, sin],
         out_shape,
     )
 }

@@ -175,6 +175,10 @@ pub struct RunnerOptions {
     /// Draft horizon `K` per speculative round when [`Self::mtp`] is set
     /// (default `1`).
     pub mtp_k: usize,
+    /// Return a single GPU-computed argmax token id from the `chunk == 1`
+    /// decode graph instead of copying the full vocab logits vector back to
+    /// host, enabling the Paiton `r2.2` 4-bit LM-head screen + exact Q6_K verify.
+    pub argmax_decode: bool,
 }
 
 impl RunnerOptions {
@@ -192,6 +196,7 @@ impl RunnerOptions {
             host_embed: false,
             mtp: None,
             mtp_k: 1,
+            argmax_decode: false,
         }
     }
 
@@ -251,6 +256,12 @@ impl RunnerOptions {
     /// traffic. One such runner serves one sequence.
     pub fn single_sequence(mut self) -> Self {
         self.scan = Some(scan_state_for(self.device));
+        self
+    }
+
+    /// Enable on-device argmax output for `chunk == 1` greedy decoding.
+    pub fn argmax_decode(mut self, yes: bool) -> Self {
+        self.argmax_decode = yes;
         self
     }
 }
@@ -434,6 +445,11 @@ impl Qwen4ExpRunner {
             OutputKind::Logits
         };
 
+        let rocm_fused_ops = crate::common::qwen4_rocm_fused_ops_for(opts.device);
+        let use_gpu_argmax = opts.argmax_decode
+            && opts.mtp.is_none()
+            && rocm_fused_ops
+            && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
         let resident_kv = scan == ScanState::InPlace
             && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
         let dec_opts = DecodeStepOpts {
@@ -442,7 +458,7 @@ impl Qwen4ExpRunner {
             resident_conv: resident_kv,
             verify_resident: false,
             lazy_gdn_ring: false,
-            argmax_logits: false,
+            argmax_logits: use_gpu_argmax,
             last_row_logits: false,
             tap_layers: Vec::new(),
         };
@@ -958,6 +974,8 @@ impl Qwen4ExpRunner {
                 .is_some_and(|l| l.last_row_logits);
         let row_width = if self.mtp.is_some() {
             self.cfg.hc_dim()
+        } else if which == StepGraph::Decode && self.layout.argmax_logits {
+            1
         } else {
             self.cfg.vocab_size
         };
@@ -975,6 +993,32 @@ impl Qwen4ExpRunner {
             at += real;
         }
         Ok(last)
+    }
+
+    /// Whether the `chunk == 1` decode graph outputs a single argmax token id.
+    pub fn argmax_decode_enabled(&self) -> bool {
+        self.layout.argmax_logits
+    }
+
+    /// Prefill `ids` and return the greedy next token id.
+    pub fn prefill_argmax(&mut self, ids: &[u32]) -> Result<u32> {
+        let chunk = self.prefill.as_ref().map(|g| g.chunk).unwrap_or(1);
+        if chunk == 1 && self.layout.argmax_logits && self.mtp.is_none() {
+            let out = self.prefill_chunks(ids, 1)?;
+            return Ok(out.first().copied().unwrap_or(0.0) as u32);
+        }
+        let logits = self.prefill_logits(ids)?;
+        Ok(argmax(&logits))
+    }
+
+    /// Feed one token and return the greedy next token id.
+    pub fn decode_argmax(&mut self, token: u32) -> Result<u32> {
+        if self.layout.argmax_logits && self.mtp.is_none() {
+            let out = self.step_on(StepGraph::Decode, &[token])?;
+            return Ok(out.first().copied().unwrap_or(0.0) as u32);
+        }
+        let logits = self.decode_logits(token)?;
+        Ok(argmax(&logits))
     }
 
     /// Feed one token and return the next-position logits.
@@ -1100,6 +1144,18 @@ impl Qwen4ExpRunner {
         n_new: usize,
         mut on_token: F,
     ) -> Result<Vec<u32>> {
+        if self.mtp.is_none() && self.layout.argmax_logits {
+            let mut next = self.prefill_argmax(prompt_ids)?;
+            let mut out = Vec::with_capacity(n_new);
+            for i in 0..n_new {
+                out.push(next);
+                if !on_token(next) || self.consumed >= self.cap || i + 1 >= n_new {
+                    break;
+                }
+                next = self.decode_argmax(next)?;
+            }
+            return Ok(out);
+        }
         let mut logits = self.prefill_logits(prompt_ids)?;
         let mut out = Vec::with_capacity(n_new);
         if self.mtp.is_none() {

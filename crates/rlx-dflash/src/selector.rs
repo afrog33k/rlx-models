@@ -218,6 +218,20 @@ pub fn walk_lattice(
     n_min: usize,
     rng: &mut Philox4x32,
 ) -> Vec<DraftBlock> {
+    walk_lattice_with_min_conf(lattice, mode, n_min, 0.0, rng)
+}
+
+/// [`walk_lattice`] with an optional greedy confidence early-stop (`min_conf`).
+/// When `mode == SelectorSampling::Greedy` and `min_conf > 0.0`, once `blk.tokens`
+/// has at least one token, stop extending if the softmax probability over the
+/// top-k slate at the chosen predecessor falls below `min_conf`.
+pub fn walk_lattice_with_min_conf(
+    lattice: &SelectorLattice,
+    mode: SelectorSampling,
+    n_min: usize,
+    min_conf: f32,
+    rng: &mut Philox4x32,
+) -> Vec<DraftBlock> {
     let (bs, block, k) = (lattice.batch, lattice.block, lattice.top_k);
     assert_eq!(
         lattice.cand_ids.len(),
@@ -242,7 +256,16 @@ pub fn walk_lattice(
 
             match mode {
                 SelectorSampling::Greedy => {
-                    predecessor = argmax(row);
+                    let best = argmax(row);
+                    if min_conf > 0.0 && !blk.tokens.is_empty() {
+                        let max_v = row[best];
+                        let denom: f32 = row.iter().map(|&v| (v - max_v).exp()).sum();
+                        let conf = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                        if conf < min_conf {
+                            break;
+                        }
+                    }
+                    predecessor = best;
                 }
                 SelectorSampling::Temperature(t) => {
                     let probs = softmax(row, t);
@@ -501,5 +524,28 @@ mod tests {
         let mut rng = Philox4x32::new(1);
         let got = walk_lattice(&lattice, SelectorSampling::Greedy, 5, &mut rng);
         assert!(got[0].tokens.is_empty());
+    }
+
+    #[test]
+    fn greedy_min_conf_stops_low_confidence_suffix_after_pos1() {
+        let lattice = SelectorLattice {
+            batch: 1,
+            block: 4,
+            top_k: 4,
+            cand_ids: vec![
+                0, 0, 0, 0, // anchor
+                10, 11, 12, 13, // pos 1 (always kept even if flat)
+                20, 21, 22, 23, // pos 2 (uniform -> conf 0.25)
+                30, 31, 32, 33, // pos 3
+            ],
+            scores: vec![0.0; 3 * 4 * 4],
+        };
+        let mut rng = Philox4x32::new(1);
+        // conf at pos 2 is 0.25 >= 0.20, so let's make threshold 0.30 to stop before pos 2.
+        let got = walk_lattice_with_min_conf(&lattice, SelectorSampling::Greedy, 1, 0.30, &mut rng);
+        assert_eq!(got[0].tokens, vec![10]);
+        let got_keep =
+            walk_lattice_with_min_conf(&lattice, SelectorSampling::Greedy, 1, 0.20, &mut rng);
+        assert_eq!(got_keep[0].tokens, vec![10, 20, 30]);
     }
 }

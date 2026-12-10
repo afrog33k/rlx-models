@@ -49,7 +49,7 @@ use rlx_ir::infer::GraphExt;
 use rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
 use crate::config::{Dflash2Config, DflashConfig};
-use crate::conv::{ConvSide, emit_dyn_conv_rocm_opts, emit_swiglu_split};
+use crate::conv::{ConvSide, emit_dyn_conv_rocm_opts, emit_per_head_rms_rope, emit_swiglu_split};
 use crate::selector::emit_selector_lattice;
 
 type Packed = HashMap<String, (rlx_ir::quant::QuantScheme, Vec<usize>)>;
@@ -352,6 +352,18 @@ pub fn build_kv_inject_graph(
     seq: usize,
     packed: &mut Packed,
 ) -> Result<(Graph, Params)> {
+    build_kv_inject_graph_with_rocm_opts(cfg, weights, batch, seq, false, packed)
+}
+
+/// [`build_kv_inject_graph`] with optional native ROCm custom-op fusion.
+pub fn build_kv_inject_graph_with_rocm_opts(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    seq: usize,
+    rocm_fused: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params)> {
     let mut g = Graph::new("dflash_kv_inject");
     let mut params: Params = HashMap::new();
     let f = DType::F32;
@@ -363,6 +375,11 @@ pub fn build_kv_inject_graph(
     let fused = g.input("dflash_fused", Shape::new(&[batch, seq, h], f));
     let cos = g.input("rope_cos", Shape::new(&[seq, half], f));
     let sin = g.input("rope_sin", Shape::new(&[seq, half], f));
+    let fuse_qk = rocm_fused
+        && batch == 1
+        && cfg.rope_style == rlx_ir::RopeStyle::NeoX
+        && dh <= 256
+        && dh.is_multiple_of(2);
 
     let mut outs = Vec::with_capacity(cfg.num_hidden_layers * 2);
     for il in 0..cfg.num_hidden_layers {
@@ -392,8 +409,12 @@ pub fn build_kv_inject_graph(
             weights,
             &format!("{p}.attn_k_norm.weight"),
         )?;
-        let k = per_head_rms(&mut g, k, kn, zero_dh, batch, seq, nkv, dh, eps);
-        let k = g.rope_styled(k, cos, sin, dh, cfg.rope_style);
+        let k = if fuse_qk {
+            emit_per_head_rms_rope(&mut g, k, kn, cos, sin, seq, nkv, dh, eps)
+        } else {
+            let k = per_head_rms(&mut g, k, kn, zero_dh, batch, seq, nkv, dh, eps);
+            g.rope_styled(k, cos, sin, dh, cfg.rope_style)
+        };
 
         outs.push(k);
         outs.push(v);
@@ -678,13 +699,24 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
             weights,
             &format!("{p}.attn_k_norm.weight"),
         )?;
-        let q = per_head_rms(&mut g, q, qn, zero_dh, batch, block, nh, dh, eps);
-        let k = per_head_rms(&mut g, k, kn, zero_dh, batch, block, nkv, dh, eps);
-
-        // Pairing flavor comes from the checkpoint format (see
-        // `DflashConfig::rope_style`), not from the architecture.
-        let q = g.rope_styled(q, cos, sin, dh, cfg.rope_style);
-        let k = g.rope_styled(k, cos, sin, dh, cfg.rope_style);
+        let (q, k) = if rocm_conv
+            && batch == 1
+            && cfg.rope_style == rlx_ir::RopeStyle::NeoX
+            && dh <= 256
+            && dh.is_multiple_of(2)
+        {
+            (
+                emit_per_head_rms_rope(&mut g, q, qn, cos, sin, block, nh, dh, eps),
+                emit_per_head_rms_rope(&mut g, k, kn, cos, sin, block, nkv, dh, eps),
+            )
+        } else {
+            let q = per_head_rms(&mut g, q, qn, zero_dh, batch, block, nh, dh, eps);
+            let k = per_head_rms(&mut g, k, kn, zero_dh, batch, block, nkv, dh, eps);
+            (
+                g.rope_styled(q, cos, sin, dh, cfg.rope_style),
+                g.rope_styled(k, cos, sin, dh, cfg.rope_style),
+            )
+        };
 
         // Hand the runner this block's K/V before they are GQA-expanded.
         block_kv.push(k);

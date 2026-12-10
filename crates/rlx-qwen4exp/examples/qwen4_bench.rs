@@ -258,6 +258,7 @@ fn main() -> Result<()> {
     let mut single_sequence = false;
     let mut pp_sweep = false;
     let mut pp_only: Option<usize> = None;
+    let mut fast_prefill = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -295,6 +296,8 @@ fn main() -> Result<()> {
             }
             "--host-embed" => host_embed = true,
             "--ple-ram" => ple_ram = true,
+            "--low-ram" => ple_ram = false,
+            "--fast-prefill" => fast_prefill = true,
             "--single-sequence" => single_sequence = true,
             "--pp-sweep" => pp_sweep = true,
             "--pp-only" => {
@@ -309,7 +312,11 @@ fn main() -> Result<()> {
         }
     }
 
-    let gguf = gguf.context("usage: qwen4_bench --gguf <shard1.gguf> [--device cuda|cpu] [--ple-table <shard2.gguf>] [--mtp <mtp.gguf>] [--mtp-k N] [--host-embed] [--ple-ram] [--single-sequence] [--pp-sweep] [--prefill-only-chunk N]")?;
+    if fast_prefill {
+        rlx_ir::env::set("RLX_ROCM_FAST_PREFILL", "1");
+    }
+
+    let gguf = gguf.context("usage: qwen4_bench --gguf <shard1.gguf> [--device cuda|cpu] [--ple-table <shard2.gguf>] [--mtp <mtp.gguf>] [--mtp-k N] [--host-embed] [--ple-ram] [--low-ram] [--fast-prefill] [--single-sequence] [--pp-sweep] [--prefill-only-chunk N]")?;
 
     if let Some(pchunk) = prefill_only_chunk {
         return run_prefill_only_chunk(
@@ -336,6 +343,8 @@ fn main() -> Result<()> {
     }
     if let Some(ref p) = mtp {
         opts = opts.mtp(p).mtp_k(mtp_k);
+    } else if dflash.is_none() && !pp_sweep && pp_only.is_none() {
+        opts = opts.argmax_decode(true);
     }
 
     if let Some(ref dflash_dir) = dflash {
@@ -442,10 +451,17 @@ fn main() -> Result<()> {
     let prompt_ids: Vec<u32> = vec![9707, 11];
 
     let t_pre = Instant::now();
-    let logits = runner.prefill_logits(&prompt_ids)?;
-    let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
-    let first = rlx_runtime::search::argmax_u32(&logits);
-    let top5 = top_k_logits(&logits, 5);
+    let (first, top5, pre_ms) = if runner.argmax_decode_enabled() {
+        let tok = runner.prefill_argmax(&prompt_ids)?;
+        let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+        (tok, Vec::new(), pre_ms)
+    } else {
+        let logits = runner.prefill_logits(&prompt_ids)?;
+        let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+        let first = rlx_runtime::search::argmax_u32(&logits);
+        let top5 = top_k_logits(&logits, 5);
+        (first, top5, pre_ms)
+    };
     eprintln!(
         "[qwen4] prompt_len={} prefill_ms={pre_ms:.2} first_token={first} first_top5={top5:?} ple_bytes_transferred={}",
         prompt_ids.len(),
@@ -471,10 +487,14 @@ fn main() -> Result<()> {
                 break;
             }
             let ts = Instant::now();
-            let step_logits = runner.decode_logits(cur)?;
+            cur = if runner.argmax_decode_enabled() {
+                runner.decode_argmax(cur)?
+            } else {
+                let step_logits = runner.decode_logits(cur)?;
+                rlx_runtime::search::argmax_u32(&step_logits)
+            };
             step_ms.push(ts.elapsed().as_secs_f64() * 1e3);
             round_tokens.push(1usize);
-            cur = rlx_runtime::search::argmax_u32(&step_logits);
         }
     } else if n_new > 0 {
         let mut cur = first;

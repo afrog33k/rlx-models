@@ -78,10 +78,10 @@ use rlx_runtime::{CompiledGraph, Device, Session};
 
 use crate::builder::{
     DecoderOutputs, build_decoder_graph_with_rocm_opts, build_encoder_graph,
-    build_kv_inject_graph, rope_tables,
+    build_kv_inject_graph_with_rocm_opts, rope_tables,
 };
 use crate::config::{DflashConfig, hf_to_dflash_name};
-use crate::selector::{SelectorLattice, SelectorSampling, walk_lattice};
+use crate::selector::{SelectorLattice, SelectorSampling, walk_lattice_with_min_conf};
 use crate::speculate::SpecStats;
 
 /// One verification pass from the target.
@@ -192,6 +192,8 @@ pub struct DrafterOptions {
     pub sampling: SelectorSampling,
     /// Drop a draft shorter than this rather than spend a target forward on it.
     pub n_min: usize,
+    /// Greedy confidence early-stop threshold (`0.0` disables early-stop).
+    pub min_conf: f32,
     pub seed: u64,
     /// Feed pre-gathered `[batch, block, hidden]` noise embeddings from the host
     /// instead of uploading `token_embd.weight` onto the device.
@@ -200,12 +202,21 @@ pub struct DrafterOptions {
 
 impl Default for DrafterOptions {
     fn default() -> Self {
+        let n_min = std::env::var("RLX_DFLASH_N_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1);
+        let min_conf = std::env::var("RLX_DFLASH_MIN_CONF")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.20);
         Self {
             device: Device::Cpu,
             max_context: 4096,
             min_bucket: 128,
             sampling: SelectorSampling::Greedy,
-            n_min: 1,
+            n_min,
+            min_conf,
             seed: 0x5eed,
             host_embed: false,
         }
@@ -466,18 +477,19 @@ impl DflashDrafter {
         let device = opts.device;
         let chunk = cfg.block_size + 1;
 
+        let rocm_fused = matches!(device, Device::Rocm)
+            && !rlx_ir::env::flag("RLX_DFLASH_ROCM_FUSED_DISABLE");
+
         let mut packed = HashMap::new();
         let (g, p) = build_encoder_graph(&cfg, &mut w, 1, chunk, &mut packed)?;
         let mut encoder = Session::new(device).compile(g);
         bind(&mut encoder, p, &packed, &w)?;
 
         let mut packed = HashMap::new();
-        let (g, p) = build_kv_inject_graph(&cfg, &mut w, 1, chunk, &mut packed)?;
+        let (g, p) =
+            build_kv_inject_graph_with_rocm_opts(&cfg, &mut w, 1, chunk, rocm_fused, &mut packed)?;
         let mut inject = Session::new(device).compile(g);
         bind(&mut inject, p, &packed, &w)?;
-
-        let rocm_fused = matches!(device, Device::Rocm)
-            && !rlx_ir::env::flag("RLX_DFLASH_ROCM_FUSED_DISABLE");
         // Bucket ladder: one decoder per power-of-two cache capacity.
         let mut decoders = Vec::new();
         let mut missing_shared: Vec<String> = Vec::new();
@@ -856,8 +868,13 @@ impl DflashDrafter {
             _ => bail!("dflash: decoder produced neither logits nor a lattice"),
         };
 
-        let mut blocks =
-            walk_lattice(&lattice, self.opts.sampling, self.opts.n_min, &mut self.rng);
+        let mut blocks = walk_lattice_with_min_conf(
+            &lattice,
+            self.opts.sampling,
+            self.opts.n_min,
+            self.opts.min_conf,
+            &mut self.rng,
+        );
         let b = blocks.remove(0);
         let dists = b
             .dists
