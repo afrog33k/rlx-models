@@ -630,6 +630,9 @@ struct ScratchBufs {
     attn_mask: Vec<f32>,
     tokens: Vec<f32>,
     noise_embeds: Vec<f32>,
+    /// Pre-gathered `(max_block - 1)` copies of the `[MASK]` embedding row (`mask_x_`).
+    mask_x: Vec<f32>,
+    mask_x_ready: bool,
     cos: Vec<f32>,
     sin: Vec<f32>,
     positions: Vec<usize>,
@@ -646,18 +649,22 @@ impl ScratchBufs {
         half_hd: usize,
         resident_kv: bool,
         rolling_window: bool,
+        mask_token_id: Option<u32>,
     ) -> Self {
         let past_bufs = if resident_kv {
             Vec::new()
         } else {
             vec![vec![0f32; cache_cap * kv_dim]; n_layers * 2]
         };
-        let mask_rows = if rolling_window { max_block } else { 1 };
+        let attn_mask_rows = if rolling_window { max_block } else { 1 };
+        let mask_embed_rows = max_block.saturating_sub(1);
         Self {
             past_bufs,
-            attn_mask: vec![0f32; mask_rows * (cache_cap + max_block)],
-            tokens: vec![0f32; max_block],
+            attn_mask: vec![0f32; attn_mask_rows * (cache_cap + max_block)],
+            tokens: vec![mask_token_id.unwrap_or(0) as f32; max_block],
             noise_embeds: vec![0f32; max_block * hidden],
+            mask_x: vec![0f32; mask_embed_rows * hidden],
+            mask_x_ready: false,
             cos: vec![0f32; max_block * half_hd],
             sin: vec![0f32; max_block * half_hd],
             positions: vec![0usize; max_block],
@@ -852,6 +859,7 @@ impl DflashDrafter {
             cfg.head_dim / 2,
             resident_kv,
             rolling_window,
+            cfg.mask_token_id,
         );
         let burst_state = BurstState::new(cfg.block_size, max_block);
         let verbatim = VerbatimLookup::new(max_block.saturating_sub(1).min(15));
@@ -881,6 +889,21 @@ impl DflashDrafter {
     }
 
     pub fn set_host_embed(&mut self, table: std::sync::Arc<Vec<f32>>) {
+        let h = self.cfg.hidden_size;
+        self.scratch.mask_x_ready = false;
+        if let Some(mask_id) = self.cfg.mask_token_id {
+            let m_off = (mask_id as usize) * h;
+            if m_off + h <= table.len() {
+                let mask_row = &table[m_off..m_off + h];
+                for pos in 0..self.max_block.saturating_sub(1) {
+                    let dst = pos * h;
+                    self.scratch.mask_x[dst..dst + h].copy_from_slice(mask_row);
+                    self.scratch.noise_embeds[(pos + 1) * h..(pos + 2) * h]
+                        .copy_from_slice(mask_row);
+                }
+                self.scratch.mask_x_ready = true;
+            }
+        }
         self.host_embed = Some(table);
     }
 
@@ -1312,9 +1335,6 @@ impl DflashDrafter {
             &*mask
         };
 
-        let tokens = &mut self.scratch.tokens[..block];
-        tokens.fill(mask_id as f32);
-        tokens[0] = anchor as f32;
         let anchor_in = [anchor as f32];
         let half_hd = self.cfg.head_dim / 2;
         for (i, slot) in self.scratch.positions[..block].iter_mut().enumerate() {
@@ -1342,8 +1362,7 @@ impl DflashDrafter {
             )?;
             let h = self.cfg.hidden_size;
             let a_off = (anchor as usize) * h;
-            let m_off = (mask_id as usize) * h;
-            if a_off + h > table.len() || m_off + h > table.len() {
+            if a_off + h > table.len() || !self.scratch.mask_x_ready {
                 bail!(
                     "dflash: host_embed table too short ({}) for token anchor={anchor} mask={mask_id} (h={h})",
                     table.len()
@@ -1351,9 +1370,7 @@ impl DflashDrafter {
             }
             let ne = &mut self.scratch.noise_embeds[..block * h];
             ne[..h].copy_from_slice(&table[a_off..a_off + h]);
-            for pos in 1..block {
-                ne[pos * h..(pos + 1) * h].copy_from_slice(&table[m_off..m_off + h]);
-            }
+            debug_assert_eq!(&ne[h..block * h], &self.scratch.mask_x[..(block - 1) * h]);
             vec![
                 ("noise_embeds", ne as &[f32]),
                 ("rope_cos", cos),
@@ -1361,6 +1378,8 @@ impl DflashDrafter {
                 ("attn_mask", attn),
             ]
         } else {
+            let tokens = &mut self.scratch.tokens[..block];
+            tokens[0] = anchor as f32;
             vec![
                 ("noise_tokens", tokens as &[f32]),
                 ("rope_cos", cos),
@@ -2187,6 +2206,17 @@ mod tests {
         let (toks_host, _) = d_host.propose(7).unwrap();
         assert_eq!(toks_host, toks_dev);
         assert!(!toks_host.is_empty());
+
+        // Subsequent rounds with a new anchor and burst width keep cached [MASK] rows exact.
+        d_dev.notify_accepted(3, 3);
+        d_host.notify_accepted(3, 3);
+        d_dev.notify_accepted(3, 3);
+        d_host.notify_accepted(3, 3);
+        assert!(d_dev.is_burst_active());
+        assert!(d_host.is_burst_active());
+        let (burst_dev, _) = d_dev.propose(9).unwrap();
+        let (burst_host, _) = d_host.propose(9).unwrap();
+        assert_eq!(burst_host, burst_dev);
     }
 
     #[test]
