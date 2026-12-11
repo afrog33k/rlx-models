@@ -502,10 +502,10 @@ impl AsyncPlePool {
             let handle = std::thread::Builder::new()
                 .name(format!("ple-io-{wi}"))
                 .spawn(move || {
-                    #[cfg(unix)]
-                    use std::os::unix::fs::FileExt;
                     #[cfg(not(unix))]
                     use std::io::{Read, Seek, SeekFrom};
+                    #[cfg(unix)]
+                    use std::os::unix::fs::FileExt;
                     while let Ok(job) = rx.recv() {
                         let mut buf = vec![0u8; job.len];
                         #[cfg(unix)]
@@ -516,9 +516,9 @@ impl AsyncPlePool {
                             f.seek(SeekFrom::Start(job.offset))
                                 .and_then(|_| f.read_exact(&mut buf))
                         };
-                        let res = io_res
-                            .map(|()| buf)
-                            .map_err(|e| format!("qwen4exp: reading n-gram row {}: {e}", job.row_index));
+                        let res = io_res.map(|()| buf).map_err(|e| {
+                            format!("qwen4exp: reading n-gram row {}: {e}", job.row_index)
+                        });
                         job.slot.complete(res);
                     }
                 })
@@ -692,11 +692,8 @@ impl GgufPleRows {
                 };
                 if self.record_dedup((eff_p2, eff_p1, tok)) {
                     for h_idx in 0..self.hashes.len() {
-                        let rows = ngram_rows_with_history(
-                            &self.hashes[h_idx],
-                            &[tok],
-                            &[eff_p2, eff_p1],
-                        );
+                        let rows =
+                            ngram_rows_with_history(&self.hashes[h_idx], &[tok], &[eff_p2, eff_p1]);
                         for r in rows {
                             if let Ok(span) = self.reader.row_span(r) {
                                 self.queue_span_miss(span);
@@ -1103,8 +1100,7 @@ pub fn emit_ple_with_state(
     conv_state: Option<HirNodeId>,
     chunk: ChunkInputs,
 ) -> Result<(HirNodeId, Option<HirNodeId>)> {
-    let (out, state) =
-        emit_ple_with_state_padded(emit, prefix, hidden, emb, d, conv_state, chunk)?;
+    let (out, state) = emit_ple_with_state_padded(emit, prefix, hidden, emb, d, conv_state, chunk)?;
     Ok((out, state.map(|s| s.next)))
 }
 
@@ -1119,16 +1115,7 @@ pub fn emit_ple_with_state_padded(
     chunk: ChunkInputs,
 ) -> Result<(HirNodeId, Option<PleStateOut>)> {
     emit_ple_with_state_opts(
-        emit,
-        prefix,
-        hidden,
-        emb,
-        d,
-        conv_state,
-        chunk,
-        true,
-        true,
-        false,
+        emit, prefix, hidden, emb, d, conv_state, chunk, true, true, false,
     )
 }
 

@@ -212,7 +212,10 @@ pub fn emit_moe_with(
         let u = prepared.up(&mut gb, h_flat, eidx_flat, total, d.expert_ffn);
         let hx = emit_swiglu2(&mut gb, g, u, fused_gpu_ops);
         let down_flat = prepared.down(&mut gb, hx, eidx_flat, total, d.hidden);
-        let down_3d = gb.reshape_(down_flat, vec![rows as i64, d.top_k as i64, d.hidden as i64]);
+        let down_3d = gb.reshape_(
+            down_flat,
+            vec![rows as i64, d.top_k as i64, d.hidden as i64],
+        );
         if fused_gpu_ops {
             RoutedOut::Down3d(down_3d)
         } else {

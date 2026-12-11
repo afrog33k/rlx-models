@@ -328,7 +328,9 @@ fn moe_block_cuda_fused_matches_portable_hir() {
 #[test]
 fn full_tiny_model_text_and_decode_cuda_fused_match_portable() {
     if !rlx_runtime::is_available(Device::Cuda) {
-        eprintln!("skipping full_tiny_model_text_and_decode_cuda_fused_match_portable: CUDA unavailable");
+        eprintln!(
+            "skipping full_tiny_model_text_and_decode_cuda_fused_match_portable: CUDA unavailable"
+        );
         return;
     }
 
@@ -409,9 +411,7 @@ fn full_tiny_model_text_and_decode_cuda_fused_match_portable() {
 #[test]
 fn full_tiny_model_decode_rocm_wave2b_matches_portable() {
     if !rlx_runtime::is_available(Device::Rocm) {
-        eprintln!(
-            "skipping full_tiny_model_decode_rocm_wave2b_matches_portable: ROCm unavailable"
-        );
+        eprintln!("skipping full_tiny_model_decode_rocm_wave2b_matches_portable: ROCm unavailable");
         return;
     }
 
@@ -487,9 +487,13 @@ fn full_tiny_model_decode_rocm_wave2b_matches_portable() {
         let mut compiled = compile_built(built, Device::Rocm).unwrap();
         let batch = [3u32, 11, 7, 0];
         let hash = PleHash::derive(&cfg, 0);
-        let emb = ngram_embeddings(&hash, &batch, session.ngram_history(), cfg.ple_head_dim, |r| {
-            tbl.row(r)
-        })
+        let emb = ngram_embeddings(
+            &hash,
+            &batch,
+            session.ngram_history(),
+            cfg.ple_head_dim,
+            |r| tbl.row(r),
+        )
         .unwrap();
         let pos: Vec<[usize; 4]> = (0..chunk).map(text_section_pos).collect();
         let (cos, sin) = mrope_tables(&cfg, chunk, Some(&pos));
@@ -512,22 +516,30 @@ fn full_tiny_model_decode_rocm_wave2b_matches_portable() {
 
     let ref_pre = run_chunk(false, false);
     let rocm_pre = run_chunk(true, false);
-    assert_rel_close(&rocm_pre[0], &ref_pre[0], 1e-4, "rocm wave2b padded chunk=4");
+    assert_rel_close(
+        &rocm_pre[0],
+        &ref_pre[0],
+        1e-4,
+        "rocm wave2b padded chunk=4",
+    );
 
     let ref_ver = run_chunk(false, true);
     let rocm_ver = run_chunk(true, true);
     assert_eq!(rocm_ver.len(), ref_ver.len(), "verify output count");
     for (idx, (a, b)) in rocm_ver.iter().zip(&ref_ver).enumerate() {
-        assert_rel_close(a, b, 1e-4, &format!("rocm wave2b verify_resident out[{idx}]"));
+        assert_rel_close(
+            a,
+            b,
+            1e-4,
+            &format!("rocm wave2b verify_resident out[{idx}]"),
+        );
     }
 }
 
 #[test]
 fn full_tiny_model_decode_cuda_wave2b_matches_portable() {
     if !rlx_runtime::is_available(Device::Cuda) {
-        eprintln!(
-            "skipping full_tiny_model_decode_cuda_wave2b_matches_portable: CUDA unavailable"
-        );
+        eprintln!("skipping full_tiny_model_decode_cuda_wave2b_matches_portable: CUDA unavailable");
         return;
     }
 
@@ -603,9 +615,13 @@ fn full_tiny_model_decode_cuda_wave2b_matches_portable() {
         let mut compiled = compile_built(built, Device::Cuda).unwrap();
         let batch = [3u32, 11, 7, 0];
         let hash = PleHash::derive(&cfg, 0);
-        let emb = ngram_embeddings(&hash, &batch, session.ngram_history(), cfg.ple_head_dim, |r| {
-            tbl.row(r)
-        })
+        let emb = ngram_embeddings(
+            &hash,
+            &batch,
+            session.ngram_history(),
+            cfg.ple_head_dim,
+            |r| tbl.row(r),
+        )
         .unwrap();
         let pos: Vec<[usize; 4]> = (0..chunk).map(text_section_pos).collect();
         let (cos, sin) = mrope_tables(&cfg, chunk, Some(&pos));
@@ -628,12 +644,22 @@ fn full_tiny_model_decode_cuda_wave2b_matches_portable() {
 
     let ref_pre = run_chunk(false, false);
     let cuda_pre = run_chunk(true, false);
-    assert_rel_close(&cuda_pre[0], &ref_pre[0], 2e-4, "cuda wave2b padded chunk=4");
+    assert_rel_close(
+        &cuda_pre[0],
+        &ref_pre[0],
+        2e-4,
+        "cuda wave2b padded chunk=4",
+    );
 
     let ref_ver = run_chunk(false, true);
     let cuda_ver = run_chunk(true, true);
     assert_eq!(cuda_ver.len(), ref_ver.len(), "verify output count");
     for (idx, (a, b)) in cuda_ver.iter().zip(&ref_ver).enumerate() {
-        assert_rel_close(a, b, 2e-4, &format!("cuda wave2b verify_resident out[{idx}]"));
+        assert_rel_close(
+            a,
+            b,
+            2e-4,
+            &format!("cuda wave2b verify_resident out[{idx}]"),
+        );
     }
 }

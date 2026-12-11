@@ -335,7 +335,8 @@ pub fn emit_gdn_with_state_lazy_opts(
     let use_rocm_prep = rocm_fused_ops && state.is_some();
     let use_rocm_gated_norm = rocm_fused_ops;
 
-    let (q_rep, k_rep, v4, gate_g, beta, next_conv, padded_conv) = if use_rocm_conv && use_rocm_prep {
+    let (q_rep, k_rep, v4, gate_g, beta, next_conv, padded_conv) = if use_rocm_conv && use_rocm_prep
+    {
         ensure_qwen4_fused_ops_registered();
         let st = state.expect("checked is_some");
         let qkv3 = {
