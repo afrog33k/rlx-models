@@ -18,7 +18,7 @@ mod load;
 
 use anyhow::{Context, Result, bail};
 use load::{EngineSpec, enabled_engine_kinds, load_engine};
-use rlx_serve::{ModelBackend, RegistryBackend, build_router_backend, serve_http};
+use rlx_serve::{ModelBackend, RegistryBackend, ServeConfig, build_router_with_config, serve_http};
 use std::sync::Arc;
 
 fn print_help() {
@@ -46,6 +46,9 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --host-embed        Keep token_embd.weight in host RAM (qwen4exp).
   --single-sequence   Keep GatedDeltaNet scan state in-place on CPU/Metal/wgpu;
                       forbids reset() after the first request (qwen4exp).
+  --internal-session-routes
+                      Enable opt-in P/D session transfer routes
+                      (/v1/internal/session/export, /v1/internal/session/import).
 
 Shared flags may appear anywhere.
 
@@ -55,10 +58,11 @@ Prefer this binary over per-crate `--serve` / the Qwen3-only `rlx-serve` bin.
     );
 }
 
-fn parse_args(args: &[String]) -> Result<(String, u16, usize, Vec<EngineSpec>)> {
+fn parse_args(args: &[String]) -> Result<(String, u16, usize, bool, Vec<EngineSpec>)> {
     let mut host = "127.0.0.1".to_string();
     let mut port = 8080u16;
     let mut max_tokens = 256usize;
+    let mut internal_session_routes = false;
     let mut engines: Vec<EngineSpec> = Vec::new();
     let mut cur: Option<EngineSpec> = None;
 
@@ -220,10 +224,7 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, Vec<EngineSpec>)> 
             }
             "--ple-table" => {
                 i += 1;
-                let path = args
-                    .get(i)
-                    .cloned()
-                    .context("--ple-table requires PATH")?;
+                let path = args.get(i).cloned().context("--ple-table requires PATH")?;
                 let spec = cur
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("--ple-table must follow --engine KIND"))?;
@@ -242,9 +243,9 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, Vec<EngineSpec>)> 
                 spec.host_embed = true;
             }
             "--single-sequence" => {
-                let spec = cur
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("--single-sequence must follow --engine KIND"))?;
+                let spec = cur.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("--single-sequence must follow --engine KIND")
+                })?;
                 spec.single_sequence = true;
             }
             "--prefill-chunk" => {
@@ -262,6 +263,9 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, Vec<EngineSpec>)> 
                     .ok_or_else(|| anyhow::anyhow!("--prefill-chunk must follow --engine KIND"))?;
                 spec.prefill_chunk = Some(n);
             }
+            "--internal-session-routes" => {
+                internal_session_routes = true;
+            }
             other => bail!("unknown arg {other} (see --help)"),
         }
         i += 1;
@@ -271,7 +275,7 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, Vec<EngineSpec>)> 
     if engines.is_empty() {
         bail!("pass at least one `--engine KIND --weights PATH` (see --help)");
     }
-    Ok((host, port, max_tokens, engines))
+    Ok((host, port, max_tokens, internal_session_routes, engines))
 }
 
 fn main() -> Result<()> {
@@ -289,7 +293,7 @@ async fn async_main() -> Result<()> {
         print_help();
         std::process::exit(2);
     }
-    let (host, port, max_tokens, specs) = parse_args(&args)?;
+    let (host, port, max_tokens, internal_session_routes, specs) = parse_args(&args)?;
 
     let mut registry = RegistryBackend::new();
     for spec in &specs {
@@ -307,6 +311,9 @@ async fn async_main() -> Result<()> {
             .join(", ")
     );
 
-    let app = build_router_backend(Arc::new(registry), max_tokens);
+    let app = build_router_with_config(
+        Arc::new(registry),
+        ServeConfig::new(max_tokens).with_internal_session_routes(internal_session_routes),
+    );
     serve_http(app, &host, port).await
 }

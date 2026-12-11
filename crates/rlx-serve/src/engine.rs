@@ -385,6 +385,23 @@ pub trait Engine: Send + Sync {
     fn decode_token(&self, id: u32) -> String;
     /// Run one request to completion, pushing items to `emit`. Blocking.
     fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool);
+    /// Export the active or parked session snapshot in raw `RLXQ4SN1` binary format.
+    fn export_session_wire(&self) -> Result<Vec<u8>> {
+        anyhow::bail!("session export is unsupported by this engine")
+    }
+    /// Import a raw `RLXQ4SN1` binary session snapshot into this engine's runner.
+    fn import_session_wire(&self, _wire: &[u8]) -> Result<SessionImportInfo> {
+        anyhow::bail!("session import is unsupported by this engine")
+    }
+}
+
+/// Summary returned by [`Engine::import_session_wire`] and `/v1/internal/session/import`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SessionImportInfo {
+    pub model: String,
+    pub tokens: usize,
+    pub past_len: usize,
+    pub wire_bytes: usize,
 }
 
 /// Telemetry for [`SingleEngine`] session parking, redundant-capture skip,
@@ -1016,6 +1033,43 @@ impl Engine for SingleEngine {
             }
         }
     }
+
+    fn export_session_wire(&self) -> Result<Vec<u8>> {
+        let runner = self.runner.lock().expect("runner mutex poisoned");
+        if let Some(snap) = self.export_using_pool(runner.as_ref()) {
+            let wire = snap.to_wire_bytes();
+            self.pool.recycle_snapshot(snap);
+            return Ok(wire);
+        }
+        drop(runner);
+        let park = self.park.lock().expect("park mutex poisoned");
+        if let Some(ref snap) = park.untiered_park {
+            return Ok(snap.to_wire_bytes());
+        }
+        anyhow::bail!("no active or parked session snapshot available to export")
+    }
+
+    fn import_session_wire(&self, wire: &[u8]) -> Result<SessionImportInfo> {
+        let snap = SessionSnapshot::from_wire_bytes(wire)?;
+        let tokens_len = snap.tokens.len();
+        let past_len = snap.kv.past_len;
+        let mut runner = self.runner.lock().expect("runner mutex poisoned");
+        if !runner.restore_session(&snap) {
+            anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
+        }
+        drop(runner);
+        {
+            let mut park = self.park.lock().expect("park mutex poisoned");
+            park.live_tokens = snap.tokens.clone();
+            park.untiered_park = Some(snap);
+        }
+        Ok(SessionImportInfo {
+            model: self.model_id.clone(),
+            tokens: tokens_len,
+            past_len,
+            wire_bytes: wire.len(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1645,5 +1699,41 @@ mod tests {
         assert!(!a1.is_empty() && !b1.is_empty());
         // Pool remains bounded (no unbounded buffer growth).
         assert!(engine.park_buffer_pool_len() <= 6);
+    }
+
+    #[test]
+    fn single_engine_wire_export_import_roundtrip() {
+        let src = SingleEngine::new(
+            Box::new(StatefulMockRunner::new(64, 2048)),
+            test_tokenizer(),
+            None,
+            vec![],
+            "qwen4".into(),
+        );
+        let dst = SingleEngine::new(
+            Box::new(StatefulMockRunner::new(64, 2048)),
+            test_tokenizer(),
+            None,
+            vec![],
+            "qwen4".into(),
+        );
+
+        let prefix = vec![10, 20, 30];
+        let out_src = run_engine_req(&src, prefix.clone(), 2);
+        let wire = src.export_session_wire().expect("export wire");
+        assert_eq!(&wire[..8], b"RLXQ4SN1");
+
+        let info = dst.import_session_wire(&wire).expect("import wire");
+        assert_eq!(info.model, "qwen4");
+        assert_eq!(info.tokens, 5);
+        assert_eq!(info.past_len, 5);
+        assert_eq!(info.wire_bytes, wire.len());
+
+        let mut cont = prefix;
+        cont.extend_from_slice(&out_src);
+        cont.push(40);
+        let cont_src = run_engine_req(&src, cont.clone(), 2);
+        let cont_dst = run_engine_req(&dst, cont, 2);
+        assert_eq!(cont_dst, cont_src);
     }
 }

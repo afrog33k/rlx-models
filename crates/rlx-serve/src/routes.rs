@@ -10,11 +10,19 @@ use crate::openai::*;
 use crate::sampling_map::to_sample_opts;
 use crate::{ApiError, AppState, gen_id, now_unix};
 use axum::Json;
-use axum::extract::State;
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use std::convert::Infallible;
 use tokio_stream::wrappers::ReceiverStream;
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SessionModelQuery {
+    #[serde(default)]
+    pub model: Option<String>,
+}
 
 pub async fn health() -> &'static str {
     "ok"
@@ -371,4 +379,43 @@ pub async fn completions(
         }],
         usage,
     }))
+}
+
+pub async fn session_export(
+    State(st): State<AppState>,
+    Query(q): Query<SessionModelQuery>,
+) -> Result<Response, ApiError> {
+    let model = q.model.unwrap_or_default();
+    let engine = st
+        .backend
+        .resolve(&model)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown model: {model}")))?;
+    let wire = tokio::task::spawn_blocking(move || engine.export_session_wire())
+        .await
+        .map_err(|e| ApiError::internal(format!("join: {e}")))?
+        .map_err(|e| ApiError::bad_request(format!("session export: {e}")))?;
+
+    let mut resp = (StatusCode::OK, wire).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    Ok(resp)
+}
+
+pub async fn session_import(
+    State(st): State<AppState>,
+    Query(q): Query<SessionModelQuery>,
+    body: Bytes,
+) -> Result<Json<crate::engine::SessionImportInfo>, ApiError> {
+    let model = q.model.unwrap_or_default();
+    let engine = st
+        .backend
+        .resolve(&model)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown model: {model}")))?;
+    let info = tokio::task::spawn_blocking(move || engine.import_session_wire(&body))
+        .await
+        .map_err(|e| ApiError::internal(format!("join: {e}")))?
+        .map_err(|e| ApiError::bad_request(format!("session import: {e}")))?;
+    Ok(Json(info))
 }

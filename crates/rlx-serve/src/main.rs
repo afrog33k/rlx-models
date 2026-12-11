@@ -17,9 +17,11 @@ use anyhow::{Context, Result};
 use rlx_qwen3::Qwen3Runner;
 use rlx_runtime::Device;
 use rlx_runtime::quantized_kv::KvQuant;
-use rlx_serve::build_router;
 use rlx_serve::engine::SingleEngine;
-use rlx_serve::{BatchedEngine, Engine, FusedBatchRunner, RunnerBatchRunner};
+use rlx_serve::{
+    BatchedEngine, Engine, FusedBatchRunner, RunnerBatchRunner, ServeConfig, SingleBackend,
+    build_router_with_config,
+};
 use rlx_text::{auto_chat_template, load_tokenizer};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -41,6 +43,7 @@ async fn main() -> Result<()> {
     let mut max_batch: usize = 8;
     let mut batch_tokens: usize = 2048;
     let mut kv_bits: u32 = 0; // 0=off, 16=f16, 8=q8_0, 5=q5_0, 4=q4_0
+    let mut internal_session_routes = false;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -99,6 +102,7 @@ async fn main() -> Result<()> {
                 i += 1;
                 batch_tokens = args[i].parse().context("--batch-tokens")?;
             }
+            "--internal-session-routes" => internal_session_routes = true,
             other => anyhow::bail!("unknown arg {other}"),
         }
         i += 1;
@@ -176,7 +180,10 @@ async fn main() -> Result<()> {
         }
         Arc::new(engine)
     };
-    let app = build_router(engine, max_tokens);
+    let app = build_router_with_config(
+        Arc::new(SingleBackend::new(engine)),
+        ServeConfig::new(max_tokens).with_internal_session_routes(internal_session_routes),
+    );
 
     eprintln!(
         "[rlx-serve] Qwen3-only binary — prefer `rlx-openai --engine qwen3 …` \
