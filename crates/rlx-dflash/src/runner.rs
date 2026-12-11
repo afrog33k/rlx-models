@@ -82,7 +82,8 @@ use crate::builder::{
 };
 use crate::config::{DflashConfig, hf_to_dflash_name};
 use crate::selector::{
-    DinkelbachConfig, SelectorLattice, SelectorSampling, VerifyCostModel, walk_lattice_dinkelbach,
+    DinkelbachConfig, RatePruneConfig, SelectorLattice, SelectorSampling, VerifyCostModel,
+    verify_bucket_for_width, walk_lattice_dinkelbach_at_pos, walk_lattice_rate_prune,
     walk_lattice_with_min_conf,
 };
 use crate::speculate::SpecStats;
@@ -205,10 +206,14 @@ pub struct DrafterOptions {
     pub max_block_size: usize,
     /// Use Logistic Dinkelbach verify-width selector (Ciru v6.0).
     pub use_dinkelbach: bool,
-    /// Calibrated hardware verify latency model for Dinkelbach width selection.
+    /// Use TensorFold `ratePruneTree` adaptive verify-width pruning (`M in {1,2,4,8}`).
+    pub use_rate_prune: bool,
+    /// Calibrated hardware verify latency model for Dinkelbach / ratePrune width selection.
     pub cost_model: VerifyCostModel,
     /// Logistic Dinkelbach hyperparameters.
     pub dinkelbach: DinkelbachConfig,
+    /// TensorFold `ratePruneTree` hyperparameters.
+    pub rate_prune: RatePruneConfig,
 }
 
 impl Default for DrafterOptions {
@@ -235,6 +240,7 @@ impl Default for DrafterOptions {
         let use_dinkelbach = std::env::var("RLX_DFLASH_NO_DINKELBACH")
             .ok()
             .is_none_or(|v| !matches!(v.trim(), "1" | "true" | "on"));
+        let use_rate_prune = rlx_ir::env::flag("RLX_DFLASH_RATE_PRUNE");
         Self {
             device: Device::Cpu,
             max_context: 4096,
@@ -246,8 +252,10 @@ impl Default for DrafterOptions {
             host_embed: false,
             max_block_size,
             use_dinkelbach,
+            use_rate_prune,
             cost_model: VerifyCostModel::from_env(),
             dinkelbach: DinkelbachConfig::from_env(),
+            rate_prune: RatePruneConfig::from_env(),
         }
     }
 }
@@ -969,6 +977,17 @@ impl DflashDrafter {
         self.burst_state.record(draft_len, accepted);
     }
 
+    /// Power-of-two verify bucket `M in {1, 2, 4, 8}` (or up to `16` during
+    /// `B=8->16` burst) for a proposed draft of `draft_len` tokens.
+    pub fn recommended_verify_bucket(&self, draft_len: usize) -> usize {
+        let max_m = if self.burst_state.is_burst() {
+            self.max_block
+        } else {
+            self.cfg.block_size
+        };
+        verify_bucket_for_width(1 + draft_len, max_m)
+    }
+
     /// Advance the logical cache cursor by `n` already-evicted prompt positions
     /// (when the target only returned the trailing `sliding_window` taps).
     pub fn skip_past(&mut self, n: usize) {
@@ -1477,12 +1496,25 @@ impl DflashDrafter {
             _ => bail!("dflash: decoder produced neither logits nor a lattice"),
         };
 
-        let mut blocks = if self.opts.use_dinkelbach {
-            walk_lattice_dinkelbach(
+        let max_m = block.min(16);
+        let mut blocks = if self.opts.use_rate_prune {
+            walk_lattice_rate_prune(
+                &lattice,
+                self.opts.sampling,
+                &self.opts.rate_prune,
+                &self.opts.cost_model,
+                self.n_past,
+                max_m,
+                &mut self.rng,
+            )
+            .blocks
+        } else if self.opts.use_dinkelbach {
+            walk_lattice_dinkelbach_at_pos(
                 &lattice,
                 self.opts.sampling,
                 &self.opts.dinkelbach,
                 &self.opts.cost_model,
+                self.n_past,
                 &mut self.rng,
             )
         } else {
@@ -2281,6 +2313,47 @@ mod tests {
         assert_eq!(drafter.n_past(), 3);
         let (got_toks, _) = drafter.propose(7).unwrap();
         assert_eq!(got_toks, want_toks);
+    }
+
+    #[test]
+    fn rate_prune_and_burst_gating_run_end_to_end() {
+        let d2 = crate::config::Dflash2Config {
+            conv_kernel_size: 2,
+            conv_group_size: 2,
+            selector_rank: 4,
+            selector_top_k: 4,
+        };
+        let cfg = crate::builder::tests::cfg(Some(d2));
+        let tap_dim = cfg.fused_input_dim();
+        let mut w = crate::builder::tests::synth(&cfg);
+        let mut drafter = DflashDrafter::new(
+            cfg,
+            &mut w,
+            DrafterOptions {
+                max_context: 64,
+                min_bucket: 32,
+                max_block_size: 16,
+                use_rate_prune: true,
+                cost_model: VerifyCostModel::strix_halo(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let taps = vec![0.05f32; 3 * tap_dim];
+        drafter.inject(&taps).unwrap();
+
+        let (toks_b8, _) = drafter.propose(7).unwrap();
+        let bucket_b8 = drafter.recommended_verify_bucket(toks_b8.len());
+        assert!(matches!(bucket_b8, 1 | 2 | 4 | 8));
+
+        // Two full-accept B=8 rounds engage B=16 burst mode.
+        drafter.notify_accepted(7, 7);
+        drafter.notify_accepted(7, 7);
+        assert!(drafter.is_burst_active());
+        assert_eq!(drafter.active_block_size(), 16);
+        let (toks_b16, _) = drafter.propose(7).unwrap();
+        let bucket_b16 = drafter.recommended_verify_bucket(toks_b16.len());
+        assert!(matches!(bucket_b16, 1 | 2 | 4 | 8 | 16));
     }
 
     #[test]

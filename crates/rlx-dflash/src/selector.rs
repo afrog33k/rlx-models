@@ -334,13 +334,17 @@ pub fn walk_lattice_with_min_conf(
 
 /// Calibrated piecewise verify latency curve `c(M)` normalized to `c(1) = 1.0`
 /// for batch sizes `M = 1..=16` (`M = w + 1` where `w` is drafted width), plus
-/// normalized drafter overhead `c_draft`.
+/// normalized drafter overhead `c_draft` and optional QSA context-length slope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifyCostModel {
     /// Latency multiplier for verify width `M = 1..=16` (`costs[m - 1]`).
     pub costs: [f32; 16],
     /// Normalized drafter forward overhead `c_draft`.
     pub draft_overhead: f32,
+    /// Baseline `M=1` verify latency in milliseconds (used to normalize `qsa_slope_ms`).
+    pub c0_base_ms: f32,
+    /// Additional verify latency in ms per 1K context tokens (`pos_k`, clamped at 16K).
+    pub qsa_slope_ms: f32,
 }
 
 impl Default for VerifyCostModel {
@@ -374,6 +378,8 @@ impl VerifyCostModel {
         Self {
             costs,
             draft_overhead: draft_overhead.max(0.0),
+            c0_base_ms: 22.52,
+            qsa_slope_ms: 0.0,
         }
     }
 
@@ -392,19 +398,43 @@ impl VerifyCostModel {
         )
     }
 
-    /// Hardware-calibrated preset for AMD Strix Halo (`gfx1151`).
+    /// Hardware-calibrated preset for AMD Strix Halo (`gfx1151`), using
+    /// Ciru-CROWN's piecewise verify model (`dflash_selector.loom`):
+    /// - `M=1` (`w=0`): `c0_base = 22.52` ms
+    /// - `M=2..=4` (`w=1..=3`): `22.52 + 1.96 * w` ms
+    /// - `M=5..=8` (`w=4..=7`): `24.82 + 1.68 * w` ms
+    /// - `M=9..=16` (`w=8..=15`): `31.31 + 1.11 * w` ms
+    /// - QSA context penalty: `qsa_slope = 0.21` ms per 1K tokens (clamped at 16K).
     pub fn strix_halo() -> Self {
-        Self::from_anchors(
-            &[
-                (1, 1.00),
-                (2, 1.06),
-                (4, 1.15),
-                (8, 1.38),
-                (12, 1.72),
-                (16, 2.12),
-            ],
-            0.15,
-        )
+        const C0_BASE: f32 = 22.52;
+        const I_LE4: f32 = 22.52;
+        const S_LE4: f32 = 1.96;
+        const I_LE8: f32 = 24.82;
+        const S_LE8: f32 = 1.68;
+        const I_M16: f32 = 31.31;
+        const S_M16: f32 = 1.11;
+        const QSA_SLOPE: f32 = 0.21;
+
+        let mut costs = [1.0f32; 16];
+        for (m_idx, slot) in costs.iter_mut().enumerate() {
+            let w = m_idx as f32;
+            let ms = if m_idx == 0 {
+                C0_BASE
+            } else if m_idx <= 3 {
+                I_LE4 + S_LE4 * w
+            } else if m_idx <= 7 {
+                I_LE8 + S_LE8 * w
+            } else {
+                I_M16 + S_M16 * w
+            };
+            *slot = ms / C0_BASE;
+        }
+        Self {
+            costs,
+            draft_overhead: 0.15,
+            c0_base_ms: C0_BASE,
+            qsa_slope_ms: QSA_SLOPE,
+        }
     }
 
     /// Resolve verify cost curve from `RLX_DFLASH_VERIFY_COSTS` / `RLX_DFLASH_DRAFT_COST`.
@@ -429,6 +459,8 @@ impl VerifyCostModel {
                         Self {
                             costs,
                             draft_overhead: 0.15,
+                            c0_base_ms: 22.52,
+                            qsa_slope_ms: 0.0,
                         }
                     } else if vals.len() >= 2 {
                         let step = 15.0 / (vals.len() - 1) as f32;
@@ -460,14 +492,35 @@ impl VerifyCostModel {
         {
             model.draft_overhead = v;
         }
+        if let Ok(q) = std::env::var("RLX_DFLASH_QSA_COST_SLOPE")
+            && let Ok(v) = q.trim().parse::<f32>()
+            && v >= 0.0
+        {
+            model.qsa_slope_ms = v;
+        }
         model
     }
 
-    /// Total normalized step cost for verifying `w` draft tokens (`M = w + 1`).
+    /// Total normalized step cost for verifying `w` draft tokens (`M = w + 1`)
+    /// at zero context offset.
     #[inline]
     pub fn step_cost(&self, w: usize) -> f32 {
+        self.step_cost_at_pos(w, 0)
+    }
+
+    /// Total normalized step cost for verifying `w` draft tokens (`M = w + 1`)
+    /// at committed context length `past_seq` (adds Ciru-CROWN's `pos_k * qsa_slope_ms`
+    /// clamped at `16,384` tokens).
+    #[inline]
+    pub fn step_cost_at_pos(&self, w: usize, past_seq: usize) -> f32 {
         let m = (w + 1).clamp(1, 16);
-        self.costs[m - 1] + self.draft_overhead
+        let pos_k = (past_seq.min(16_384) as f32) * (1.0 / 1024.0);
+        let qsa_norm = if self.c0_base_ms > 0.0 {
+            (pos_k * self.qsa_slope_ms) / self.c0_base_ms
+        } else {
+            0.0
+        };
+        self.costs[m - 1] + qsa_norm + self.draft_overhead
     }
 }
 
@@ -537,6 +590,16 @@ impl DinkelbachConfig {
 
     /// Pick `w in n_min..=avail_w` maximizing `(1 + sum_{j=1..w} P_acc(j)) / (c(w) + c_draft)`.
     pub fn optimal_width(&self, step_probs: &[f32], cost_model: &VerifyCostModel) -> usize {
+        self.optimal_width_at_pos(step_probs, cost_model, 0)
+    }
+
+    /// [`Self::optimal_width`] incorporating `past_seq` into `VerifyCostModel::step_cost_at_pos`.
+    pub fn optimal_width_at_pos(
+        &self,
+        step_probs: &[f32],
+        cost_model: &VerifyCostModel,
+        past_seq: usize,
+    ) -> usize {
         let avail_w = step_probs.len().min(self.max_w);
         if avail_w < self.n_min.max(1) {
             return 0;
@@ -551,7 +614,7 @@ impl DinkelbachConfig {
             cum_prod *= p.clamp(0.0, 1.0);
             expected_acc += cum_prod;
             if w >= min_w {
-                let ratio = expected_acc / cost_model.step_cost(w);
+                let ratio = expected_acc / cost_model.step_cost_at_pos(w, past_seq);
                 if ratio > best_ratio {
                     best_ratio = ratio;
                     best_w = w;
@@ -568,6 +631,197 @@ impl DinkelbachConfig {
     }
 }
 
+/// TensorFold `ratePruneTree`-style adaptive verify width configuration.
+///
+/// Sweeps candidate prefix lengths `k in min_k..=avail_w` using temperature-calibrated
+/// conditional probabilities (`tau = 1.5`) and per-step decay (`gamma = 0.95`), then
+/// maps `M = k + 1` to pre-captured verify buckets (`M in {1, 2, 4, 8}`, or up to
+/// `16` during `B=8->16` burst mode).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RatePruneConfig {
+    pub gamma: f32,
+    pub tau: f32,
+    pub min_k: usize,
+    pub mtp_add_ms: f32,
+}
+
+impl Default for RatePruneConfig {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl RatePruneConfig {
+    pub fn from_env() -> Self {
+        let parse_f32 = |k: &str, def: f32| -> f32 {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(def)
+        };
+        let min_k = std::env::var("RLX_DFLASH_RATE_MIN_K")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        Self {
+            gamma: parse_f32("RLX_DFLASH_RATE_GAMMA", 0.95).clamp(0.0, 1.0),
+            tau: parse_f32("RLX_DFLASH_RATE_TAU", 1.5).max(1e-3),
+            min_k,
+            mtp_add_ms: parse_f32("RLX_DFLASH_RATE_MTP_MS", 0.0).max(0.0),
+        }
+    }
+
+    /// Optimal drafted token count `k` (`M = k + 1`) maximizing
+    /// `(1 + sum_{i=0..k-1} q[i]) / cost(k + 1)` with `q[0] = p[0]` and
+    /// `q[i] = q[i-1] * p[i] * gamma`.
+    pub fn optimal_k(
+        &self,
+        cond_probs: &[f32],
+        cost_model: &VerifyCostModel,
+        past_seq: usize,
+    ) -> usize {
+        let n = cond_probs.len().min(15);
+        let min_k = self.min_k.min(n);
+        let mtp_norm = if cost_model.c0_base_ms > 0.0 {
+            self.mtp_add_ms / cost_model.c0_base_ms
+        } else {
+            0.0
+        };
+        let mut best_k = min_k;
+        let mut best_rate = if min_k == 0 {
+            1.0 / (cost_model.step_cost_at_pos(0, past_seq) + mtp_norm)
+        } else {
+            f32::NEG_INFINITY
+        };
+        let mut q_prev = 1.0f32;
+        let mut expected = 1.0f32;
+        for (i, &p) in cond_probs.iter().take(n).enumerate() {
+            let p_c = p.clamp(0.0, 1.0);
+            let q_i = if i == 0 {
+                p_c
+            } else {
+                q_prev * p_c * self.gamma
+            };
+            q_prev = q_i;
+            expected += q_i;
+            let k = i + 1;
+            if k >= min_k {
+                let cost = cost_model.step_cost_at_pos(k, past_seq) + mtp_norm;
+                let rate = expected / cost;
+                if rate > best_rate {
+                    best_rate = rate;
+                    best_k = k;
+                }
+            }
+        }
+        best_k
+    }
+}
+
+/// Snap an unaligned verify row count `m_raw` (`1 + draft_len`) up to the
+/// smallest fixed verify bucket in `{1, 2, 4, 8}` (or `{1, 2, 4, 8, 16}` when
+/// `max_m > 8`).
+#[inline]
+pub fn verify_bucket_for_width(m_raw: usize, max_m: usize) -> usize {
+    let cap = max_m.clamp(1, 16);
+    let b = match m_raw {
+        0 | 1 => 1,
+        2 => 2,
+        3 | 4 => 4,
+        5..=8 => 8,
+        _ => 16,
+    };
+    b.min(match cap {
+        0 | 1 => 1,
+        2 => 2,
+        3 | 4 => 4,
+        5..=8 => 8,
+        _ => 16,
+    })
+}
+
+/// Result of walking a lattice with [`walk_lattice_rate_prune`].
+#[derive(Debug, Clone, Default)]
+pub struct RatePruneDecision {
+    pub blocks: Vec<DraftBlock>,
+    pub verify_buckets: Vec<usize>,
+}
+
+/// Walk the selector lattice and prune each block with [`RatePruneConfig`],
+/// returning both the truncated [`DraftBlock`]s and the selected power-of-two
+/// verify bucket `M in {1, 2, 4, 8}` (or `{1, 2, 4, 8, 16}` under burst).
+pub fn walk_lattice_rate_prune(
+    lattice: &SelectorLattice,
+    mode: SelectorSampling,
+    cfg: &RatePruneConfig,
+    cost_model: &VerifyCostModel,
+    past_seq: usize,
+    max_verify_m: usize,
+    rng: &mut Philox4x32,
+) -> RatePruneDecision {
+    let (bs, block, k) = (lattice.batch, lattice.block, lattice.top_k);
+    assert_eq!(
+        lattice.cand_ids.len(),
+        bs * block * k,
+        "cand_ids must be [batch, block, top_k]"
+    );
+    assert_eq!(
+        lattice.scores.len(),
+        bs * (block - 1) * k * k,
+        "scores must be [batch, block - 1, top_k, top_k]"
+    );
+    let max_pos = block.min(max_verify_m.clamp(1, 16));
+    let mut blocks = Vec::with_capacity(bs);
+    let mut verify_buckets = Vec::with_capacity(bs);
+    let mut cond_probs = Vec::with_capacity(max_pos.saturating_sub(1));
+
+    for bi in 0..bs {
+        let mut blk = DraftBlock::default();
+        let mut predecessor = 0usize;
+        cond_probs.clear();
+
+        for pos in 1..max_pos {
+            let row =
+                &lattice.scores[((bi * (block - 1)) + (pos - 1)) * k * k + predecessor * k..][..k];
+            let ids = &lattice.cand_ids[(bi * block + pos) * k..][..k];
+            let cal_probs = softmax(row, cfg.tau);
+
+            let picked = match mode {
+                SelectorSampling::Greedy => argmax(row),
+                SelectorSampling::Temperature(t) => {
+                    let probs = softmax(row, t);
+                    let choice = if t > 0.0 {
+                        gumbel_max_sample(row, t, rng)
+                    } else {
+                        argmax(row)
+                    };
+                    blk.dists.push(CandidateDist {
+                        ids: ids.to_vec(),
+                        probs,
+                    });
+                    choice
+                }
+            };
+            predecessor = picked;
+            cond_probs.push(cal_probs[picked]);
+            blk.tokens.push(ids[picked]);
+        }
+
+        let best_k = cfg.optimal_k(&cond_probs, cost_model, past_seq);
+        blk.tokens.truncate(best_k);
+        if !blk.dists.is_empty() {
+            blk.dists.truncate(best_k);
+        }
+        verify_buckets.push(verify_bucket_for_width(best_k + 1, max_verify_m));
+        blocks.push(blk);
+    }
+
+    RatePruneDecision {
+        blocks,
+        verify_buckets,
+    }
+}
+
 /// Walk the 16-slot selector lattice using Logistic Dinkelbach verify-width
 /// selection and optional coupled `Philox4x32` Gumbel-Max sampling.
 pub fn walk_lattice_dinkelbach(
@@ -575,6 +829,18 @@ pub fn walk_lattice_dinkelbach(
     mode: SelectorSampling,
     dk: &DinkelbachConfig,
     cost_model: &VerifyCostModel,
+    rng: &mut Philox4x32,
+) -> Vec<DraftBlock> {
+    walk_lattice_dinkelbach_at_pos(lattice, mode, dk, cost_model, 0, rng)
+}
+
+/// [`walk_lattice_dinkelbach`] incorporating `past_seq` into `VerifyCostModel::step_cost_at_pos`.
+pub fn walk_lattice_dinkelbach_at_pos(
+    lattice: &SelectorLattice,
+    mode: SelectorSampling,
+    dk: &DinkelbachConfig,
+    cost_model: &VerifyCostModel,
+    past_seq: usize,
     rng: &mut Philox4x32,
 ) -> Vec<DraftBlock> {
     let (bs, block, k) = (lattice.batch, lattice.block, lattice.top_k);
@@ -623,7 +889,7 @@ pub fn walk_lattice_dinkelbach(
             blk.tokens.push(ids[predecessor]);
         }
 
-        let opt_w = dk.optimal_width(&step_probs, cost_model);
+        let opt_w = dk.optimal_width_at_pos(&step_probs, cost_model, past_seq);
         blk.tokens.truncate(opt_w);
         if !blk.dists.is_empty() {
             blk.dists.truncate(opt_w);
@@ -980,7 +1246,73 @@ mod tests {
         let stx = VerifyCostModel::strix_halo();
         assert!((r97.costs[0] - 1.0).abs() < 1e-6);
         assert!((r97.costs[15] - 2.55).abs() < 1e-6);
-        assert!((stx.costs[15] - 2.12).abs() < 1e-6);
+        let expected_m4 = (22.52 + 1.96 * 3.0) / 22.52;
+        let expected_m8 = (24.82 + 1.68 * 7.0) / 22.52;
+        let expected_m16 = (31.31 + 1.11 * 15.0) / 22.52;
+        assert!((stx.costs[3] - expected_m4).abs() < 1e-5);
+        assert!((stx.costs[7] - expected_m8).abs() < 1e-5);
+        assert!((stx.costs[15] - expected_m16).abs() < 1e-5);
         assert!(stx.step_cost(15) < r97.step_cost(15));
+        assert!(stx.step_cost_at_pos(7, 8192) > stx.step_cost_at_pos(7, 0));
+    }
+
+    #[test]
+    fn rate_prune_adapts_verify_buckets_for_high_and_low_confidence() {
+        let block = 8usize;
+        let k = 4usize;
+        let cands: Vec<u32> = (0..block * k).map(|i| (i + 10) as u32).collect();
+        let mut sharp_scores = vec![-12.0f32; (block - 1) * k * k];
+        let mut flat_scores = vec![0.0f32; (block - 1) * k * k];
+        for pos in 0..(block - 1) {
+            for a in 0..k {
+                sharp_scores[pos * k * k + a * k] = 12.0;
+                flat_scores[pos * k * k + a * k] = 0.05;
+            }
+        }
+        let sharp = SelectorLattice {
+            batch: 1,
+            block,
+            top_k: k,
+            cand_ids: cands.clone(),
+            scores: sharp_scores,
+        };
+        let flat = SelectorLattice {
+            batch: 1,
+            block,
+            top_k: k,
+            cand_ids: cands,
+            scores: flat_scores,
+        };
+        let cfg = RatePruneConfig::default();
+        let stx = VerifyCostModel::strix_halo();
+        let mut rng = Philox4x32::new(7);
+
+        let high = walk_lattice_rate_prune(
+            &sharp,
+            SelectorSampling::Greedy,
+            &cfg,
+            &stx,
+            1024,
+            8,
+            &mut rng,
+        );
+        assert_eq!(high.verify_buckets[0], 8);
+        assert_eq!(high.blocks[0].tokens.len(), 7);
+
+        let low = walk_lattice_rate_prune(
+            &flat,
+            SelectorSampling::Greedy,
+            &cfg,
+            &stx,
+            1024,
+            8,
+            &mut rng,
+        );
+        assert!(
+            matches!(low.verify_buckets[0], 1 | 2 | 4),
+            "low-confidence prose should prune to M<=4, got {}",
+            low.verify_buckets[0]
+        );
+        assert!(low.blocks[0].tokens.len() <= 3);
     }
 }

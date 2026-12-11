@@ -104,4 +104,7 @@ pub use runner::{
     CallbackTarget, DflashDrafter, DflashLoop, DflashTarget, DrafterOptions, HfDflashLoader,
     ReplayLoader, TargetStep,
 };
-pub use selector::{SelectorLattice, emit_selector_lattice, walk_lattice};
+pub use selector::{
+    RatePruneConfig, RatePruneDecision, SelectorLattice, VerifyCostModel, emit_selector_lattice,
+    verify_bucket_for_width, walk_lattice, walk_lattice_rate_prune,
+};
