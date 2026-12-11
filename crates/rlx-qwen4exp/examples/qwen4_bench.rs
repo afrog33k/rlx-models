@@ -109,6 +109,7 @@ fn run_prefill_only_chunk(
             argmax_logits: false,
             last_row_logits: true,
             tap_layers: Vec::new(),
+            ..Default::default()
         },
     )?;
     let mut compiled = rlx_core::flow_util::compile_built(built, device)?;
@@ -259,6 +260,9 @@ fn main() -> Result<()> {
     let mut pp_sweep = false;
     let mut pp_only: Option<usize> = None;
     let mut fast_prefill = false;
+    let mut qsa_long_ctx = false;
+    let mut kv_int8 = false;
+    let mut prompt_tokens: Option<usize> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -267,10 +271,7 @@ fn main() -> Result<()> {
             "--mtp" => mtp = Some(args.next().context("--mtp requires a path")?),
             "--dflash" => dflash = Some(args.next().context("--dflash requires a path")?),
             "--mtp-k" => {
-                mtp_k = args
-                    .next()
-                    .context("--mtp-k requires a number")?
-                    .parse()?;
+                mtp_k = args.next().context("--mtp-k requires a number")?.parse()?;
                 if mtp_k == 0 {
                     bail!("--mtp-k must be >= 1");
                 }
@@ -298,6 +299,15 @@ fn main() -> Result<()> {
             "--ple-ram" => ple_ram = true,
             "--low-ram" => ple_ram = false,
             "--fast-prefill" => fast_prefill = true,
+            "--qsa-long-ctx" => qsa_long_ctx = true,
+            "--kv-int8" => kv_int8 = true,
+            "--prompt-tokens" => {
+                prompt_tokens = Some(
+                    args.next()
+                        .context("--prompt-tokens requires a number")?
+                        .parse()?,
+                )
+            }
             "--single-sequence" => single_sequence = true,
             "--pp-sweep" => pp_sweep = true,
             "--pp-only" => {
@@ -333,7 +343,9 @@ fn main() -> Result<()> {
     let mut opts = RunnerOptions::new(device)
         .prefill_chunk(chunk)
         .host_embed(host_embed)
-        .ple_ram_resident(ple_ram);
+        .ple_ram_resident(ple_ram)
+        .qsa_long_ctx(qsa_long_ctx)
+        .kv_int8(kv_int8);
     opts.cap = cap;
     if single_sequence {
         opts.scan = Some(ScanState::InPlace);
@@ -347,18 +359,36 @@ fn main() -> Result<()> {
         opts = opts.argmax_decode(true);
     }
 
+    let expand_prompt = |base: Vec<u32>, target: Option<usize>| -> Vec<u32> {
+        let Some(n) = target else {
+            return base;
+        };
+        if base.len() >= n || base.is_empty() {
+            return base;
+        }
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let rem = n - out.len();
+            out.extend_from_slice(&base[..rem.min(base.len())]);
+        }
+        out
+    };
+
     if let Some(ref dflash_dir) = dflash {
         #[cfg(feature = "tokenizer")]
         let prompt_ids = {
             let tok = rlx_qwen4exp::Qwen4Tokenizer::open(&gguf);
-            tok.encode_chat(
-                &[rlx_qwen4exp::ChatTurn::user(&prompt)],
-                rlx_qwen4exp::ReasoningEffort::Off,
-                true,
-            )?
+            expand_prompt(
+                tok.encode_chat(
+                    &[rlx_qwen4exp::ChatTurn::user(&prompt)],
+                    rlx_qwen4exp::ReasoningEffort::Off,
+                    true,
+                )?,
+                prompt_tokens,
+            )
         };
         #[cfg(not(feature = "tokenizer"))]
-        let prompt_ids: Vec<u32> = vec![9707, 11];
+        let prompt_ids: Vec<u32> = expand_prompt(vec![9707, 11], prompt_tokens);
 
         let t_open = Instant::now();
         let mut df = rlx_qwen4exp::dflash::Qwen4DflashRunner::open(&gguf, dflash_dir, opts)?;
@@ -397,7 +427,15 @@ fn main() -> Result<()> {
             stats.inject_ms,
             stats.warm_tok_s,
         );
-        println!("prompt_ids={prompt_ids:?}");
+        if prompt_ids.len() <= 64 {
+            println!("prompt_ids={prompt_ids:?}");
+        } else {
+            println!(
+                "prompt_len={} prompt_head={:?}",
+                prompt_ids.len(),
+                &prompt_ids[..16]
+            );
+        }
         println!("generated_ids={generated:?}");
         println!("generated_text={decoded:?}");
         println!(
@@ -411,14 +449,17 @@ fn main() -> Result<()> {
     let mut runner = Qwen4ExpRunner::open(&gguf, opts)?;
     let open_s = t_open.elapsed().as_secs_f64();
     eprintln!(
-        "[qwen4] opened in {open_s:.2}s: layers={} hidden={} experts={} top_k={} cap={} state_bytes={} mtp_k={}",
+        "[qwen4] opened in {open_s:.2}s: layers={} hidden={} experts={} top_k={} cap={} state_bytes={} kv_cache_bytes={} mtp_k={} qsa_long_ctx={} kv_int8={}",
         runner.config().num_hidden_layers,
         runner.config().hidden_size,
         runner.config().num_experts,
         runner.config().num_experts_per_tok,
         runner.capacity(),
         runner.state_bytes(),
-        runner.mtp_k()
+        runner.kv_cache_bytes(),
+        runner.mtp_k(),
+        qsa_long_ctx,
+        kv_int8
     );
 
     if let Some(pp) = pp_only {
@@ -441,14 +482,17 @@ fn main() -> Result<()> {
     #[cfg(feature = "tokenizer")]
     let prompt_ids = {
         let tok = rlx_qwen4exp::Qwen4Tokenizer::open(&gguf);
-        tok.encode_chat(
-            &[rlx_qwen4exp::ChatTurn::user(&prompt)],
-            rlx_qwen4exp::ReasoningEffort::Off,
-            true,
-        )?
+        expand_prompt(
+            tok.encode_chat(
+                &[rlx_qwen4exp::ChatTurn::user(&prompt)],
+                rlx_qwen4exp::ReasoningEffort::Off,
+                true,
+            )?,
+            prompt_tokens,
+        )
     };
     #[cfg(not(feature = "tokenizer"))]
-    let prompt_ids: Vec<u32> = vec![9707, 11];
+    let prompt_ids: Vec<u32> = expand_prompt(vec![9707, 11], prompt_tokens);
 
     let t_pre = Instant::now();
     let (first, top5, pre_ms) = if runner.argmax_decode_enabled() {
@@ -462,8 +506,13 @@ fn main() -> Result<()> {
         let top5 = top_k_logits(&logits, 5);
         (first, top5, pre_ms)
     };
+    let pre_tok_s = if pre_ms > 0.0 {
+        prompt_ids.len() as f64 / (pre_ms / 1e3)
+    } else {
+        0.0
+    };
     eprintln!(
-        "[qwen4] prompt_len={} prefill_ms={pre_ms:.2} first_token={first} first_top5={top5:?} ple_bytes_transferred={}",
+        "[qwen4] prompt_len={} prefill_ms={pre_ms:.2} prefill_tok_s={pre_tok_s:.2} first_token={first} first_top5={top5:?} ple_bytes_transferred={}",
         prompt_ids.len(),
         runner.ple_bytes_transferred()
     );
@@ -566,7 +615,15 @@ fn main() -> Result<()> {
     let decoded = format!("{generated:?}");
 
     let tel = runner.ple_telemetry();
-    println!("prompt_ids={prompt_ids:?}");
+    if prompt_ids.len() <= 64 {
+        println!("prompt_ids={prompt_ids:?}");
+    } else {
+        println!(
+            "prompt_len={} prompt_head={:?}",
+            prompt_ids.len(),
+            &prompt_ids[..16]
+        );
+    }
     println!("generated_ids={generated:?}");
     println!("generated_text={decoded:?}");
     println!(

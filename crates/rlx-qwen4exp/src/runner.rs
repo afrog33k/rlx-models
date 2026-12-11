@@ -77,10 +77,11 @@ use rlx_flow::WeightSource;
 use rlx_runtime::lm::{SessionExtraState, SessionSnapshot};
 use rlx_runtime::{CompiledGraph, Device, LmRunner};
 
+use crate::attention::KvQuantMode;
 use crate::config::{PleHash, Qwen4ExpConfig};
 use crate::decode::{
     DecodeNames, DecodeSession, DecodeStepOpts, LAST_ROW_INPUT, ScanState,
-    build_qwen4exp_step_flow_with_rocm_fused,
+    build_qwen4exp_step_flow_with_rocm_fused, commit_qsa_kv_gpu_step,
 };
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
 use crate::merged::SplitMergedSource;
@@ -182,6 +183,11 @@ pub struct RunnerOptions {
     /// decode graph instead of copying the full vocab logits vector back to
     /// host, enabling the Paiton `r2.2` 4-bit LM-head screen + exact Q6_K verify.
     pub argmax_decode: bool,
+    /// Enable the position-ordered QSA indexer key cache so `cap` can exceed
+    /// `indexer_budget`.
+    pub qsa_long_ctx: bool,
+    /// KV cache storage precision (`F32` or `Int8`).
+    pub kv_quant: KvQuantMode,
 }
 
 impl RunnerOptions {
@@ -200,7 +206,31 @@ impl RunnerOptions {
             mtp: None,
             mtp_k: 1,
             argmax_decode: false,
+            qsa_long_ctx: false,
+            kv_quant: KvQuantMode::F32,
         }
+    }
+
+    /// Enable position-ordered QSA long-context caching (`cap > indexer_budget`).
+    pub fn qsa_long_ctx(mut self, yes: bool) -> Self {
+        self.qsa_long_ctx = yes;
+        self
+    }
+
+    /// Set the KV cache storage precision.
+    pub fn kv_quant(mut self, mode: KvQuantMode) -> Self {
+        self.kv_quant = mode;
+        self
+    }
+
+    /// Enable symmetric `int8` KV cache storage.
+    pub fn kv_int8(mut self, yes: bool) -> Self {
+        self.kv_quant = if yes {
+            KvQuantMode::Int8
+        } else {
+            KvQuantMode::F32
+        };
+        self
     }
 
     /// Read the n-gram table from `path` rather than from the model file.
@@ -316,6 +346,7 @@ pub struct Qwen4ExpRunner {
     layout: crate::decode::DecodeLayout,
     prefill_layout: Option<crate::decode::DecodeLayout>,
     kv_handles_dirty: bool,
+    prefill_kv_dirty: bool,
     scope: String,
     mtp: Option<MtpRunner>,
     /// Last trunk `hc_residual` (`[hc_dim]`), tracked when `mtp` is active.
@@ -558,8 +589,16 @@ impl Qwen4ExpRunner {
             && opts.mtp.is_none()
             && rocm_fused_ops
             && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
-        let resident_kv = scan == ScanState::InPlace
-            && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
+        let gpu_lowered_qsa_kv =
+            rocm_fused_ops && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);
+        let resident_kv = if gpu_lowered_qsa_kv {
+            true
+        } else {
+            scan == ScanState::InPlace
+                && !opts.qsa_long_ctx
+                && opts.kv_quant == KvQuantMode::F32
+                && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device)
+        };
         let dec_opts = DecodeStepOpts {
             host_embed: opts.host_embed,
             resident_kv,
@@ -569,6 +608,8 @@ impl Qwen4ExpRunner {
             argmax_logits: use_gpu_argmax,
             last_row_logits: false,
             tap_layers: Vec::new(),
+            qsa_long_ctx: opts.qsa_long_ctx,
+            kv_quant: opts.kv_quant,
         };
         let pre_opts = DecodeStepOpts {
             host_embed: opts.host_embed,
@@ -579,6 +620,8 @@ impl Qwen4ExpRunner {
             argmax_logits: false,
             last_row_logits: opts.mtp.is_none(),
             tap_layers: Vec::new(),
+            qsa_long_ctx: opts.qsa_long_ctx,
+            kv_quant: opts.kv_quant,
         };
 
         let mut raw_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
@@ -689,6 +732,8 @@ impl Qwen4ExpRunner {
                 argmax_logits: false,
                 last_row_logits: false,
                 tap_layers: Vec::new(),
+                qsa_long_ctx: opts.qsa_long_ctx,
+                kv_quant: opts.kv_quant,
             };
             let mut owned_verify_loader;
             let verify_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
@@ -859,8 +904,16 @@ impl Qwen4ExpRunner {
         }
         let cap = Self::resolve_cap(&cfg, &opts)?;
         let scan = resolve_scan(&opts);
-        let resident_kv = scan == ScanState::InPlace
-            && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
+        let gpu_lowered_qsa_kv = crate::common::qwen4_rocm_fused_ops_for(opts.device)
+            && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);
+        let resident_kv = if gpu_lowered_qsa_kv {
+            true
+        } else {
+            scan == ScanState::InPlace
+                && !opts.qsa_long_ctx
+                && opts.kv_quant == KvQuantMode::F32
+                && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device)
+        };
         let mut split = SplitMergedSource::new(&cfg, weights);
         let built = build_qwen4exp_step_flow_with_rocm_fused(
             &cfg,
@@ -878,6 +931,8 @@ impl Qwen4ExpRunner {
                 argmax_logits: false,
                 last_row_logits: false,
                 tap_layers: Vec::new(),
+                qsa_long_ctx: opts.qsa_long_ctx,
+                kv_quant: opts.kv_quant,
             },
             crate::common::qwen4_fused_ops_for(opts.device),
             crate::common::qwen4_rocm_fused_ops_for(opts.device),
@@ -911,8 +966,16 @@ impl Qwen4ExpRunner {
         }
         let cap = Self::resolve_cap(&cfg, &opts)?;
         let scan = resolve_scan(&opts);
-        let resident_kv = scan == ScanState::InPlace
-            && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device);
+        let gpu_lowered_qsa_kv = crate::common::qwen4_rocm_fused_ops_for(opts.device)
+            && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);
+        let resident_kv = if gpu_lowered_qsa_kv {
+            true
+        } else {
+            scan == ScanState::InPlace
+                && !opts.qsa_long_ctx
+                && opts.kv_quant == KvQuantMode::F32
+                && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device)
+        };
         let mut split_dec = SplitMergedSource::new(&cfg, decode_weights);
         let fused_gpu_ops = crate::common::qwen4_fused_ops_for(opts.device);
         let rocm_fused_ops = crate::common::qwen4_rocm_fused_ops_for(opts.device);
@@ -932,6 +995,8 @@ impl Qwen4ExpRunner {
                 argmax_logits: false,
                 last_row_logits: false,
                 tap_layers: Vec::new(),
+                qsa_long_ctx: opts.qsa_long_ctx,
+                kv_quant: opts.kv_quant,
             },
             fused_gpu_ops,
             rocm_fused_ops,
@@ -953,6 +1018,8 @@ impl Qwen4ExpRunner {
                 argmax_logits: false,
                 last_row_logits: true,
                 tap_layers: Vec::new(),
+                qsa_long_ctx: opts.qsa_long_ctx,
+                kv_quant: opts.kv_quant,
             },
             fused_gpu_ops,
             rocm_fused_ops,
@@ -1007,6 +1074,11 @@ impl Qwen4ExpRunner {
         self.session.state_bytes()
     }
 
+    /// Host-side attention K/V cache footprint in bytes across all indexed layers.
+    pub fn kv_cache_bytes(&self) -> usize {
+        self.session.kv_cache_bytes()
+    }
+
     /// Cumulative PLE lookup & transfer telemetry.
     pub fn ple_telemetry(&self) -> PleTelemetry {
         let mut tel = self.ple.as_ref().map(|p| p.telemetry()).unwrap_or_default();
@@ -1040,6 +1112,7 @@ impl Qwen4ExpRunner {
         self.tokens.clear();
         self.ple_bytes_transferred = 0;
         self.kv_handles_dirty = true;
+        self.prefill_kv_dirty = true;
         self.last_hc = None;
         Ok(())
     }
@@ -1331,10 +1404,41 @@ impl Qwen4ExpRunner {
                         .set_param(scan_name, self.session.gdn_scan(i));
                 }
             }
+            if out.is_ok() && self.layout.gpu_lowered_qsa_kv {
+                let mut hnames: Vec<&str> = Vec::new();
+                for ai in 0..self.names.attn.len() {
+                    if self.layout.kv_quant == KvQuantMode::Int8 {
+                        hnames.push(self.names.attn_q[ai][0].as_str());
+                        hnames.push(self.names.attn_q[ai][1].as_str());
+                        hnames.push(self.names.attn_scale[ai][0].as_str());
+                        hnames.push(self.names.attn_scale[ai][1].as_str());
+                    } else {
+                        hnames.push(self.names.attn[ai][0].as_str());
+                        hnames.push(self.names.attn[ai][1].as_str());
+                    }
+                    if self.layout.qsa_long_ctx {
+                        hnames.push(self.names.idx_pooled[ai].as_str());
+                        hnames.push(self.names.idx_tail[ai].as_str());
+                    }
+                }
+                if !hnames.is_empty()
+                    && let Some(pre) = self.prefill.as_ref()
+                {
+                    if !self
+                        .decode
+                        .compiled
+                        .copy_gpu_handles_from(&pre.compiled, &hnames)
+                    {
+                        bail!("qwen4exp: D2D sync prefill -> decode QSA/KV handles failed");
+                    }
+                    self.kv_handles_dirty = false;
+                }
+            } else {
+                self.kv_handles_dirty = true;
+            }
             // Back onto the one-token layout even if a chunk failed, so the
             // session is never left parsing the wrong graph's output.
             self.session.set_chunk(self.layout.clone(), 1)?;
-            self.kv_handles_dirty = true;
         }
         if self.mtp.is_none() {
             return out;
@@ -1687,7 +1791,7 @@ impl Qwen4ExpRunner {
         if cap == 0 {
             bail!("qwen4exp: capacity must be > 0");
         }
-        if !cfg.qsa_is_dense(cap + max_chunk) {
+        if !opts.qsa_long_ctx && !cfg.qsa_is_dense(cap + max_chunk) {
             bail!(
                 "qwen4exp: a capacity of {cap} with a max step chunk of {max_chunk} \
                  reaches {} positions, past indexer_budget = {}",
@@ -1765,6 +1869,7 @@ impl Qwen4ExpRunner {
             layout,
             prefill_layout: None,
             kv_handles_dirty: true,
+            prefill_kv_dirty: true,
             scope: scope.to_string(),
             mtp: None,
             last_hc: None,
@@ -1858,10 +1963,80 @@ impl Qwen4ExpRunner {
         );
 
         self.session.set_real_len(real)?;
-        let use_resident_kv = which == StepGraph::Decode && self.layout.resident_kv;
+        let is_gpu_qsa_prefill =
+            which == StepGraph::Prefill && self.session.layout.gpu_lowered_qsa_kv;
+        let use_resident_kv =
+            is_gpu_qsa_prefill || (which == StepGraph::Decode && self.layout.resident_kv);
         let use_resident_conv = which == StepGraph::Decode && self.layout.resident_conv;
-        if (use_resident_kv || use_resident_conv) && self.kv_handles_dirty {
-            if use_resident_kv {
+        if is_gpu_qsa_prefill && self.prefill_kv_dirty {
+            let pre = self.prefill.as_mut().expect("chunked step without a graph");
+            for ai in 0..self.names.attn.len() {
+                let names_for_layer: Vec<&str> = if self.layout.kv_quant == KvQuantMode::Int8 {
+                    vec![
+                        self.names.attn_q[ai][0].as_str(),
+                        self.names.attn_q[ai][1].as_str(),
+                        self.names.attn_scale[ai][0].as_str(),
+                        self.names.attn_scale[ai][1].as_str(),
+                    ]
+                } else {
+                    vec![
+                        self.names.attn[ai][0].as_str(),
+                        self.names.attn[ai][1].as_str(),
+                    ]
+                };
+                for hn in names_for_layer {
+                    if !pre.compiled.prepare_resident_gpu_handle(hn) {
+                        bail!("qwen4exp: prepare_resident_gpu_handle({hn}) failed on prefill");
+                    }
+                }
+                if self.layout.qsa_long_ctx {
+                    for hn in [
+                        self.names.idx_pooled[ai].as_str(),
+                        self.names.idx_tail[ai].as_str(),
+                    ] {
+                        if !pre.compiled.prepare_resident_gpu_handle(hn) {
+                            bail!("qwen4exp: prepare_resident_gpu_handle({hn}) failed on prefill");
+                        }
+                    }
+                }
+            }
+            self.prefill_kv_dirty = false;
+        }
+        if (which == StepGraph::Decode && (use_resident_kv || use_resident_conv))
+            && self.kv_handles_dirty
+        {
+            if use_resident_kv && self.layout.gpu_lowered_qsa_kv {
+                for ai in 0..self.names.attn.len() {
+                    let kv_names: Vec<&str> = if self.layout.kv_quant == KvQuantMode::Int8 {
+                        vec![
+                            self.names.attn_q[ai][0].as_str(),
+                            self.names.attn_q[ai][1].as_str(),
+                            self.names.attn_scale[ai][0].as_str(),
+                            self.names.attn_scale[ai][1].as_str(),
+                        ]
+                    } else {
+                        vec![
+                            self.names.attn[ai][0].as_str(),
+                            self.names.attn[ai][1].as_str(),
+                        ]
+                    };
+                    for hn in kv_names {
+                        if !self.decode.compiled.prepare_resident_gpu_handle(hn) {
+                            bail!("qwen4exp: prepare_resident_gpu_handle({hn}) failed");
+                        }
+                    }
+                    if self.layout.qsa_long_ctx {
+                        for hn in [
+                            self.names.idx_pooled[ai].as_str(),
+                            self.names.idx_tail[ai].as_str(),
+                        ] {
+                            if !self.decode.compiled.prepare_resident_gpu_handle(hn) {
+                                bail!("qwen4exp: prepare_resident_gpu_handle({hn}) failed");
+                            }
+                        }
+                    }
+                }
+            } else if use_resident_kv {
                 for ai in 0..self.names.attn.len() {
                     let (k_buf, v_buf) = self.session.attn_cache(ai);
                     let kn = &self.names.attn[ai][0];
@@ -1922,28 +2097,32 @@ impl Qwen4ExpRunner {
             StepGraph::Verify => &mut self.mtp.as_mut().expect("verify step without MTP").verify,
         };
 
-        let mut inputs: Vec<(&str, &[f32])> = vec![
-            ("input_ids", ids.as_slice()),
-            (ROPE_COS_INPUT, cos.as_slice()),
-            (ROPE_SIN_INPUT, sin.as_slice()),
-        ];
-        if use_last_row {
-            inputs.push((LAST_ROW_INPUT, last_row_buf.as_slice()));
-        }
-        if let Some(embeds) = host_embeds.as_ref() {
-            inputs.push(("inputs_embeds", embeds.as_slice()));
-        }
-        for (name, buf) in &ple_bufs {
-            inputs.push((name.as_str(), buf.as_slice()));
-        }
-        inputs.extend(self.session.inputs_for_resident(
-            &self.cfg,
-            &self.names,
-            !use_resident_kv,
-            !use_resident_conv,
-        ));
-
         let out = if use_resident_kv || use_resident_conv {
+            if self.session.layout.gpu_lowered_qsa_kv {
+                self.session.prepare_qsa_gpu_ctrl(&self.cfg)?;
+            } else if self.session.layout.qsa_long_ctx {
+                self.session.prepare_qsa_step(&self.cfg)?;
+            }
+            let mut inputs: Vec<(&str, &[f32])> = vec![
+                ("input_ids", ids.as_slice()),
+                (ROPE_COS_INPUT, cos.as_slice()),
+                (ROPE_SIN_INPUT, sin.as_slice()),
+            ];
+            if use_last_row {
+                inputs.push((LAST_ROW_INPUT, last_row_buf.as_slice()));
+            }
+            if let Some(embeds) = host_embeds.as_ref() {
+                inputs.push(("inputs_embeds", embeds.as_slice()));
+            }
+            for (name, buf) in &ple_bufs {
+                inputs.push((name.as_str(), buf.as_slice()));
+            }
+            inputs.extend(self.session.inputs_for_resident(
+                &self.cfg,
+                &self.names,
+                !use_resident_kv,
+                !use_resident_conv,
+            ));
             let write_pos = self.session.position();
             let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
             let outs = graph.compiled.run_read_outputs(&inputs, Some(&[0]));
@@ -1951,16 +2130,37 @@ impl Qwen4ExpRunner {
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("qwen4exp: the step graph produced no output"))?;
             let out = self.session.commit(packed)?.to_vec();
-            if use_resident_kv && !graph.compiled.feed_kv_row(0, write_pos, kv_w) {
+            if self.session.layout.gpu_lowered_qsa_kv {
+                commit_qsa_kv_gpu_step(
+                    &mut graph.compiled,
+                    &self.session.layout,
+                    &self.names,
+                    &self.cfg,
+                    write_pos,
+                    real,
+                    chunk,
+                )?;
+            } else if use_resident_kv && !graph.compiled.feed_kv_row(0, write_pos, kv_w) {
                 bail!("qwen4exp: feed_kv_row failed at pos {write_pos}");
             }
             out
         } else {
-            let packed =
-                graph.compiled.run(&inputs).pop().ok_or_else(|| {
-                    anyhow::anyhow!("qwen4exp: the step graph produced no output")
-                })?;
-            self.session.commit(&packed)?.to_vec()
+            let mut extra_inputs: Vec<(&str, &[f32])> = vec![
+                ("input_ids", ids.as_slice()),
+                (ROPE_COS_INPUT, cos.as_slice()),
+                (ROPE_SIN_INPUT, sin.as_slice()),
+            ];
+            if use_last_row {
+                extra_inputs.push((LAST_ROW_INPUT, last_row_buf.as_slice()));
+            }
+            if let Some(embeds) = host_embeds.as_ref() {
+                extra_inputs.push(("inputs_embeds", embeds.as_slice()));
+            }
+            for (name, buf) in &ple_bufs {
+                extra_inputs.push((name.as_str(), buf.as_slice()));
+            }
+            self.session
+                .run_step(&self.cfg, &self.names, &mut graph.compiled, &extra_inputs)?
         };
 
         for &t in &toks[..real] {

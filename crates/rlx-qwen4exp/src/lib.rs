@@ -165,13 +165,13 @@ pub mod vision;
 #[cfg(feature = "vision")]
 pub mod vit;
 
-pub use attention::{AttnCache, AttnCacheOut, AttnDims};
+pub use attention::{AttnCache, AttnCacheOut, AttnDims, KvQuantMode, kv_group_size};
 pub use config::{
     ACCEPTED_ARCHES, HF_MODEL_TYPE, HF_MODEL_TYPE_MOE, HF_TEXT_MODEL_TYPE, HF_TEXT_MODEL_TYPE_MOE,
     LayerKind, PleConstants, PleHash, Qwen4ExpConfig,
 };
 pub use decode::{
-    ATTN_MASK_INPUT, DecodeLayout, DecodeNames, DecodeSession, ScanState,
+    ATTN_MASK_INPUT, DecodeLayout, DecodeNames, DecodeSession, DecodeStepOpts, ScanState,
     build_qwen4exp_decode_flow, build_qwen4exp_decode_flow_with, build_qwen4exp_step_flow,
     build_qwen4exp_step_flow_with,
 };
