@@ -80,11 +80,18 @@ pub mod inkling2 {
 #[cfg(feature = "qwen4exp")]
 pub mod qwen4exp {
     use anyhow::Result;
+    use rlx_qwen4exp::config::Qwen4ExpConfig;
+    use rlx_qwen4exp::dflash::Qwen4DflashRunner;
     use rlx_qwen4exp::runner::Qwen4ExpRunner;
     use rlx_qwen4exp::{QWEN4_BOS_TOKEN_ID, QWEN4_IM_END_TOKEN_ID};
     use rlx_runtime::LmRunner;
     use rlx_runtime::lm::SessionSnapshot;
-    use rlx_text::ChatTemplate;
+    use rlx_serve::engine::{
+        ChatTurn, Engine, FinishReason, GenRequest, ModelCard, SessionImportInfo, StreamItem,
+    };
+    use rlx_serve::stop;
+    use rlx_text::{ChatTemplate, StreamingDetokenizer, TokenizerHandle};
+    use std::sync::Mutex;
 
     const QWEN4_FALLBACK_TEMPLATE: &str = concat!(
         "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n",
@@ -98,13 +105,18 @@ pub mod qwen4exp {
         ChatTemplate::from_source(QWEN4_FALLBACK_TEMPLATE).ok()
     }
 
-    pub fn default_eos_ids(runner: &Qwen4ExpRunner) -> Vec<u32> {
+    pub fn default_eos_ids_for_cfg(cfg: &Qwen4ExpConfig) -> Vec<u32> {
         let mut ids = vec![QWEN4_IM_END_TOKEN_ID, QWEN4_BOS_TOKEN_ID];
-        let ple_eos = runner.config().ple_eos_token_id;
+        let ple_eos = cfg.ple_eos_token_id;
         if ple_eos != 0 && !ids.contains(&ple_eos) {
             ids.push(ple_eos);
         }
         ids
+    }
+
+    #[allow(dead_code)]
+    pub fn default_eos_ids(runner: &Qwen4ExpRunner) -> Vec<u32> {
+        default_eos_ids_for_cfg(runner.config())
     }
 
     /// Wraps [`Qwen4ExpRunner`] so multi-turn [`rlx_serve::SingleEngine`]
@@ -204,6 +216,175 @@ pub mod qwen4exp {
             }
             self.used_once = true;
             self.inner.generate_greedy(prompt_ids, n_new, on_token)
+        }
+    }
+
+    /// Serves [`Qwen4DflashRunner`] over [`rlx_serve::Engine`] with streaming
+    /// DFlash2 speculative decoding and `RLXQ4SN1` session export/import.
+    pub struct Qwen4DflashEngine {
+        runner: Mutex<Qwen4DflashRunner>,
+        model_id: String,
+        eos_ids: Vec<u32>,
+        tokenizer: TokenizerHandle,
+        chat_template: Option<ChatTemplate>,
+    }
+
+    impl Qwen4DflashEngine {
+        pub fn new(
+            runner: Qwen4DflashRunner,
+            model_id: String,
+            eos_ids: Vec<u32>,
+            tokenizer: TokenizerHandle,
+            chat_template: Option<ChatTemplate>,
+        ) -> Self {
+            Self {
+                runner: Mutex::new(runner),
+                model_id,
+                eos_ids,
+                tokenizer,
+                chat_template,
+            }
+        }
+    }
+
+    impl Engine for Qwen4DflashEngine {
+        fn model_cards(&self) -> Vec<ModelCard> {
+            vec![ModelCard {
+                id: self.model_id.clone(),
+            }]
+        }
+
+        fn encode_chat(&self, turns: &[ChatTurn]) -> Result<Vec<u32>> {
+            let text = match &self.chat_template {
+                Some(t) => {
+                    let msgs: Vec<rlx_text::ChatMessage> = turns
+                        .iter()
+                        .map(|m| rlx_text::ChatMessage {
+                            role: m.role.clone(),
+                            content: m.content.clone(),
+                        })
+                        .collect();
+                    t.render(&msgs, true)?
+                }
+                None => turns
+                    .iter()
+                    .map(|m| format!("{}: {}\n", m.role, m.content))
+                    .collect::<String>(),
+            };
+            self.encode_text(&text)
+        }
+
+        fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
+            self.tokenizer.encode(text, true)
+        }
+
+        fn eos_ids(&self) -> Vec<u32> {
+            self.eos_ids.clone()
+        }
+
+        fn decode_token(&self, id: u32) -> String {
+            self.tokenizer.decode(&[id], false).unwrap_or_default()
+        }
+
+        fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
+            let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
+            if runner.position() > 0
+                && let Err(e) = runner.reset()
+            {
+                emit(StreamItem::Error(e.to_string()));
+                return;
+            }
+            let prompt_tokens = req.prompt_ids.len();
+            let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
+            let mut emitted = String::new();
+            let mut completion = 0usize;
+            let mut finish = FinishReason::Length;
+            let mut client_disconnected = false;
+            let mut err_msg: Option<String> = None;
+
+            let res = runner.generate_greedy(&req.prompt_ids, req.max_tokens, |tok| {
+                if req.stop_ids.contains(&tok) {
+                    finish = FinishReason::Stop;
+                    return false;
+                }
+                let delta = match detok.push(tok) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        err_msg = Some(e.to_string());
+                        return false;
+                    }
+                };
+                completion += 1;
+                let candidate = format!("{emitted}{delta}");
+                if let Some(cut) = stop::first_stop(&candidate, &req.stop_strings) {
+                    let start = emitted.len().min(cut);
+                    let visible = &candidate[start..cut];
+                    if !visible.is_empty()
+                        && !emit(StreamItem::Token {
+                            id: tok,
+                            text: visible.to_string(),
+                            logprob: None,
+                        })
+                    {
+                        client_disconnected = true;
+                        return false;
+                    }
+                    finish = FinishReason::Stop;
+                    return false;
+                }
+                if !emit(StreamItem::Token {
+                    id: tok,
+                    text: delta,
+                    logprob: None,
+                }) {
+                    client_disconnected = true;
+                    return false;
+                }
+                emitted = candidate;
+                true
+            });
+
+            if let Some(e) = err_msg {
+                emit(StreamItem::Error(e));
+                return;
+            }
+            if let Err(e) = res {
+                emit(StreamItem::Error(e.to_string()));
+                return;
+            }
+            if !client_disconnected {
+                emit(StreamItem::Done {
+                    finish_reason: finish,
+                    prompt_tokens,
+                    completion_tokens: completion,
+                });
+            }
+        }
+
+        fn export_session_wire(&self) -> Result<Vec<u8>> {
+            let runner = self.runner.lock().expect("dflash runner mutex poisoned");
+            if let Some(snap) = runner.export_session() {
+                return Ok(snap.to_wire_bytes());
+            }
+            anyhow::bail!(
+                "session export: no active or parked session snapshot available to export"
+            )
+        }
+
+        fn import_session_wire(&self, wire: &[u8]) -> Result<SessionImportInfo> {
+            let snap = SessionSnapshot::from_wire_bytes(wire)?;
+            let tokens_len = snap.tokens.len();
+            let past_len = snap.kv.past_len;
+            let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
+            if !runner.restore_session(&snap) {
+                anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+            Ok(SessionImportInfo {
+                model: self.model_id.clone(),
+                tokens: tokens_len,
+                past_len,
+                wire_bytes: wire.len(),
+            })
         }
     }
 

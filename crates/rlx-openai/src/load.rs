@@ -34,6 +34,8 @@ pub struct EngineSpec {
     pub host_embed: bool,
     pub single_sequence: bool,
     pub prefill_chunk: Option<usize>,
+    pub dflash: Option<PathBuf>,
+    pub cap: Option<usize>,
 }
 
 impl EngineSpec {
@@ -58,6 +60,8 @@ impl EngineSpec {
             host_embed: false,
             single_sequence: false,
             prefill_chunk: None,
+            dflash: None,
+            cap: None,
         }
     }
 
@@ -253,6 +257,12 @@ fn reject_qwen4_only_flags(spec: &EngineSpec) -> Result<()> {
     }
     if spec.single_sequence {
         bail!("--single-sequence is only supported for --engine qwen4exp");
+    }
+    if spec.dflash.is_some() {
+        bail!("--dflash is only supported for --engine qwen4exp");
+    }
+    if spec.cap.is_some() {
+        bail!("--cap is only supported for --engine qwen4exp");
     }
     Ok(())
 }
@@ -599,8 +609,9 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
     #[cfg(feature = "qwen4exp")]
     {
         use crate::adapters::qwen4exp::{
-            Qwen4ExpServeRunner, default_eos_ids, fallback_chat_template,
+            Qwen4DflashEngine, Qwen4ExpServeRunner, default_eos_ids_for_cfg, fallback_chat_template,
         };
+        use rlx_qwen4exp::dflash::Qwen4DflashRunner;
         use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
 
         if spec.continuous || spec.fused {
@@ -628,16 +639,9 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         if let Some(chunk) = spec.prefill_chunk {
             opts = opts.prefill_chunk(chunk);
         }
-        eprintln!(
-            "[rlx-openai] loading qwen4exp {} on {device:?} (prefill_chunk={}, ple_ram={}, host_embed={}, single_sequence={}) as {}",
-            spec.weights.display(),
-            opts.prefill_chunk,
-            opts.ple_ram_resident,
-            opts.host_embed,
-            spec.single_sequence,
-            spec.model_id
-        );
-        let runner = Qwen4ExpRunner::open(&spec.weights, opts).context("opening Qwen4ExpRunner")?;
+        if let Some(cap) = spec.cap {
+            opts.cap = cap;
+        }
         let (tokenizer, mut chat_template) = load_tokenizer_and_template(spec)?;
         if chat_template.is_none() {
             chat_template = fallback_chat_template();
@@ -648,9 +652,48 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
                 );
             }
         }
+        if let Some(ref dflash_dir) = spec.dflash {
+            if spec.single_sequence {
+                bail!("--dflash does not support --single-sequence");
+            }
+            eprintln!(
+                "[rlx-openai] loading qwen4exp+dflash {} (dflash={}) on {device:?} (cap={}, prefill_chunk={}, ple_ram={}, host_embed={}) as {}",
+                spec.weights.display(),
+                dflash_dir.display(),
+                opts.cap,
+                opts.prefill_chunk,
+                opts.ple_ram_resident,
+                opts.host_embed,
+                spec.model_id
+            );
+            let runner = Qwen4DflashRunner::open(&spec.weights, dflash_dir, opts)
+                .context("opening Qwen4DflashRunner")?;
+            let mut eos_ids = spec.eos_ids();
+            if eos_ids.is_empty() {
+                eos_ids = default_eos_ids_for_cfg(runner.config());
+            }
+            return Ok(Arc::new(Qwen4DflashEngine::new(
+                runner,
+                spec.model_id.clone(),
+                eos_ids,
+                tokenizer,
+                chat_template,
+            )));
+        }
+        eprintln!(
+            "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, ple_ram={}, host_embed={}, single_sequence={}) as {}",
+            spec.weights.display(),
+            opts.cap,
+            opts.prefill_chunk,
+            opts.ple_ram_resident,
+            opts.host_embed,
+            spec.single_sequence,
+            spec.model_id
+        );
+        let runner = Qwen4ExpRunner::open(&spec.weights, opts).context("opening Qwen4ExpRunner")?;
         let mut eos_ids = spec.eos_ids();
         if eos_ids.is_empty() {
-            eos_ids = default_eos_ids(&runner);
+            eos_ids = default_eos_ids_for_cfg(runner.config());
         }
         Ok(single_lm(
             Box::new(Qwen4ExpServeRunner::new(runner)),
@@ -659,5 +702,25 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             tokenizer,
             chat_template,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_qwen4_only_flags_blocks_dflash_and_cap_on_other_engines() {
+        let mut spec = EngineSpec::new("qwen3");
+        spec.weights = PathBuf::from("/tmp/model.gguf");
+        spec.dflash = Some(PathBuf::from("/tmp/dflash2"));
+        assert!(reject_qwen4_only_flags(&spec).is_err());
+        let err = load_engine(&spec).err().expect("expected error");
+        assert!(format!("{err:#}").contains("--dflash"));
+
+        let mut cap_spec = EngineSpec::new("qwen3");
+        cap_spec.weights = PathBuf::from("/tmp/model.gguf");
+        cap_spec.cap = Some(2040);
+        assert!(reject_qwen4_only_flags(&cap_spec).is_err());
     }
 }

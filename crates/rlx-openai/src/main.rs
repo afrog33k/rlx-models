@@ -32,6 +32,7 @@ Usage:
       [--continuous-batching] [--fused] [--max-batch N] [--batch-tokens N] [--kv-bits N] \\
       [--prompt-cache-mb N] [--prefill-chunk N] \\
       [--ple-table PATH] [--ple-ram] [--host-embed] [--single-sequence] \\
+      [--dflash DIR] [--cap N] \\
     [--engine KIND …]
 
 Kinds enabled in this build: {}
@@ -46,6 +47,8 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --host-embed        Keep token_embd.weight in host RAM (qwen4exp).
   --single-sequence   Keep GatedDeltaNet scan state in-place on CPU/Metal/wgpu;
                       forbids reset() after the first request (qwen4exp).
+  --dflash DIR        Enable DFlash2 speculative decoding using drafter dir/GGUF (qwen4exp).
+  --cap N             KV/sequence capacity override for qwen4exp (e.g. 2040).
   --internal-session-routes
                       Enable opt-in P/D session transfer routes
                       (/v1/internal/session/export, /v1/internal/session/import).
@@ -248,6 +251,29 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, bool, Vec<EngineSp
                 })?;
                 spec.single_sequence = true;
             }
+            "--dflash" => {
+                i += 1;
+                let path = args.get(i).cloned().context("--dflash requires DIR")?;
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--dflash must follow --engine KIND"))?;
+                spec.dflash = Some(path.into());
+            }
+            "--cap" => {
+                i += 1;
+                let n: usize = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--cap requires a value"))?
+                    .parse()
+                    .context("--cap")?;
+                if n == 0 {
+                    bail!("--cap must be >= 1");
+                }
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--cap must follow --engine KIND"))?;
+                spec.cap = Some(n);
+            }
             "--prefill-chunk" => {
                 i += 1;
                 let n: usize = args
@@ -316,4 +342,34 @@ async fn async_main() -> Result<()> {
         ServeConfig::new(max_tokens).with_internal_session_routes(internal_session_routes),
     );
     serve_http(app, &host, port).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn parse_args_wires_dflash_and_cap_per_engine() {
+        let args: Vec<String> = [
+            "--engine",
+            "qwen4exp",
+            "--weights",
+            "/tmp/qwen4.gguf",
+            "--dflash",
+            "/tmp/dflash2",
+            "--cap",
+            "2040",
+            "--prefill-chunk",
+            "64",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let (_, _, _, _, specs) = parse_args(&args).expect("parse_args should succeed");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].dflash.as_deref(), Some(Path::new("/tmp/dflash2")));
+        assert_eq!(specs[0].cap, Some(2040));
+        assert_eq!(specs[0].prefill_chunk, Some(64));
+    }
 }
