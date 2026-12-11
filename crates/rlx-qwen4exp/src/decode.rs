@@ -698,19 +698,18 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
             None
         };
 
-        let shared_cached_bias = if chunk > 1
-            && kinds.iter().any(|k| matches!(k, LayerKind::Indexed))
-        {
-            Some(crate::attention::build_cached_chunk_bias(
-                emit,
-                mask,
-                cap,
-                chunk,
-                attn.n_heads,
-            ))
-        } else {
-            None
-        };
+        let shared_cached_bias =
+            if chunk > 1 && kinds.iter().any(|k| matches!(k, LayerKind::Indexed)) {
+                Some(crate::attention::build_cached_chunk_bias(
+                    emit,
+                    mask,
+                    cap,
+                    chunk,
+                    attn.n_heads,
+                ))
+            } else {
+                None
+            };
 
         // Hyper-connections carry no state across tokens, only across depth, so
         // the split is exactly prefill's.
@@ -1054,7 +1053,11 @@ impl DecodeSession {
             .gdn
             .iter()
             .map(|(c, s)| {
-                let c_len = if self.layout.resident_conv { 0 } else { c.len() };
+                let c_len = if self.layout.resident_conv {
+                    0
+                } else {
+                    c.len()
+                };
                 c_len + s.len()
             })
             .sum();
@@ -1441,6 +1444,103 @@ impl DecodeSession {
         self.shift = [0.0];
         self.history.clone_from(&snap.history);
     }
+
+    /// Restore host-tracked KV slices, recurrent GDN/PLE states, mask, and
+    /// n-gram history from validated snapshot parts. Returns `false` (without
+    /// mutating `self`) if any shape or layer count does not match.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_from_parts(
+        &mut self,
+        pos: usize,
+        kv_w: usize,
+        layers_k: &[Vec<f32>],
+        layers_v: &[Vec<f32>],
+        gdn_conv: &[&[f32]],
+        gdn_scan: &[&[f32]],
+        ple_conv: &[&[f32]],
+        history: &[u32],
+    ) -> bool {
+        if pos > self.cap
+            || layers_k.len() != self.attn.len()
+            || layers_v.len() != self.attn.len()
+            || gdn_conv.len() != self.gdn.len()
+            || gdn_scan.len() != self.gdn.len()
+            || ple_conv.len() != self.ple.len()
+        {
+            return false;
+        }
+        let need_kv = pos * kv_w;
+        for (ai, (dst_k, dst_v)) in self.attn.iter().enumerate() {
+            if layers_k[ai].len() != need_kv
+                || layers_v[ai].len() != need_kv
+                || need_kv > dst_k.len()
+                || need_kv > dst_v.len()
+            {
+                return false;
+            }
+        }
+        for (gi, (dst_c, dst_s)) in self.gdn.iter().enumerate() {
+            if gdn_conv[gi].len() != dst_c.len() || gdn_scan[gi].len() != dst_s.len() {
+                return false;
+            }
+        }
+        for (pi, dst_p) in self.ple.iter().enumerate() {
+            if ple_conv[pi].len() != dst_p.len() {
+                return false;
+            }
+        }
+        if history.len() > self.ngram_context {
+            return false;
+        }
+
+        // All invariants verified — mutate in place without reallocating.
+        self.pos = pos;
+        for (ai, (dst_k, dst_v)) in self.attn.iter_mut().enumerate() {
+            dst_k[..need_kv].copy_from_slice(&layers_k[ai]);
+            dst_k[need_kv..].fill(0.0);
+            dst_v[..need_kv].copy_from_slice(&layers_v[ai]);
+            dst_v[need_kv..].fill(0.0);
+        }
+        for (gi, (dst_c, dst_s)) in self.gdn.iter_mut().enumerate() {
+            dst_c.copy_from_slice(gdn_conv[gi]);
+            dst_s.copy_from_slice(gdn_scan[gi]);
+        }
+        for (pi, dst_p) in self.ple.iter_mut().enumerate() {
+            dst_p.copy_from_slice(ple_conv[pi]);
+        }
+        self.mask[..pos].fill(1.0);
+        self.mask[pos..self.cap].fill(0.0);
+        self.mask[self.cap..].fill(1.0);
+        self.pad.fill(1.0);
+        self.shift = [0.0];
+        self.history.clear();
+        self.history.extend_from_slice(history);
+        true
+    }
+}
+
+/// Pop a reusable `Vec<f32>` buffer from `recycle` (preferring the smallest
+/// capacity `>= src.len()`), clear it, and copy `src` into it.
+pub(crate) fn take_f32_buf(recycle: &mut Vec<Vec<f32>>, src: &[f32]) -> Vec<f32> {
+    let mut best: Option<usize> = None;
+    let mut best_cap = usize::MAX;
+    for (i, b) in recycle.iter().enumerate() {
+        let cap = b.capacity();
+        if cap >= src.len() && cap < best_cap {
+            best = Some(i);
+            best_cap = cap;
+        }
+    }
+    let mut buf = if let Some(idx) = best {
+        recycle.swap_remove(idx)
+    } else if !recycle.is_empty() {
+        recycle.pop().unwrap()
+    } else {
+        Vec::with_capacity(src.len())
+    };
+    buf.clear();
+    buf.extend_from_slice(src);
+    buf
 }
 
 /// Pre-formatted input names, so the hot loop does no string formatting.
@@ -1787,7 +1887,9 @@ mod tests {
             ver_sess.rollback(&snap);
             ver_sess.set_chunk(ver_layout.clone(), chunk).unwrap();
             let start_pos = ver_sess.position();
-            let positions: Vec<[usize; 4]> = (0..chunk).map(|i| text_section_pos(start_pos + i)).collect();
+            let positions: Vec<[usize; 4]> = (0..chunk)
+                .map(|i| text_section_pos(start_pos + i))
+                .collect();
             let (cos, sin) = mrope_tables(&cfg, chunk, Some(&positions));
             let hist = ver_sess.ngram_history().to_vec();
             let emb = ngram_embeddings(&hash, &draft, &hist, hd, |r| tbl.row(r)).unwrap();

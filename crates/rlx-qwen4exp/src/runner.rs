@@ -74,6 +74,7 @@ use std::path::Path;
 use rlx_core::flow_util::compile_built;
 use rlx_core::weight_loader::WeightLoader;
 use rlx_flow::WeightSource;
+use rlx_runtime::lm::{SessionExtraState, SessionSnapshot};
 use rlx_runtime::{CompiledGraph, Device, LmRunner};
 
 use crate::config::{PleHash, Qwen4ExpConfig};
@@ -123,6 +124,7 @@ fn resolve_scan(opts: &RunnerOptions) -> ScanState {
 pub struct RunnerSnapshot {
     session: crate::decode::DecodeSnapshot,
     consumed: usize,
+    tokens: Vec<u32>,
     last_hc: Option<Vec<f32>>,
 }
 
@@ -306,6 +308,7 @@ pub struct Qwen4ExpRunner {
     /// Optional host-resident token embedding table `[vocab_size, hidden_size]`.
     embed_host: Option<Vec<f32>>,
     consumed: usize,
+    tokens: Vec<u32>,
     scan: ScanState,
     /// Kept so [`Qwen4ExpRunner::reset`] can rebuild the session without
     /// rebuilding the graph, and so the session can be re-pointed between the
@@ -457,7 +460,9 @@ impl WeightSource for FallbackWeightSource<'_> {
         match self.primary.take(key, transpose) {
             Ok(v) => Ok(v),
             Err(primary_err) => self.fallback.take(key, transpose).map_err(|fallback_err| {
-                anyhow::anyhow!("{primary_err}; fallback source also missed `{key}`: {fallback_err}")
+                anyhow::anyhow!(
+                    "{primary_err}; fallback source also missed `{key}`: {fallback_err}"
+                )
             }),
         }
     }
@@ -653,9 +658,7 @@ impl Qwen4ExpRunner {
             let mtp_cfg = Qwen4ExpConfig::from_gguf_path(mtp_path)
                 .with_context(|| format!("qwen4exp: reading MTP metadata from {mtp_path:?}"))?;
             if mtp_cfg.num_nextn_predict_layers == 0 {
-                bail!(
-                    "qwen4exp: MTP checkpoint {mtp_path:?} declares nextn_predict_layers = 0"
-                );
+                bail!("qwen4exp: MTP checkpoint {mtp_path:?} declares nextn_predict_layers = 0");
             }
             if mtp_cfg.num_hidden_layers != me.cfg.num_hidden_layers
                 || mtp_cfg.hidden_size != me.cfg.hidden_size
@@ -719,10 +722,9 @@ impl Qwen4ExpRunner {
                     .with_context(|| format!("qwen4exp: re-opening {path:?} for head(1)"))?;
                 owned_head1_loader.as_mut()
             };
-            let head1_model =
-                with_weight_source(&me.cfg, head1_loader_ref, opts.packed, |src| {
-                    build_qwen4exp_head_flow_with(&me.cfg, src, 1)
-                })?;
+            let head1_model = with_weight_source(&me.cfg, head1_loader_ref, opts.packed, |src| {
+                build_qwen4exp_head_flow_with(&me.cfg, src, 1)
+            })?;
             let head_1 = rlx_runtime::with_param_sharing_scope(&me.scope, || {
                 compile_built(head1_model, opts.device)
             })?;
@@ -737,23 +739,25 @@ impl Qwen4ExpRunner {
                     })?;
                 owned_headv_loader.as_mut()
             };
-            let headv_model =
-                with_weight_source(&me.cfg, headv_loader_ref, opts.packed, |src| {
-                    build_qwen4exp_head_flow_with(&me.cfg, src, verify_chunk)
-                })?;
+            let headv_model = with_weight_source(&me.cfg, headv_loader_ref, opts.packed, |src| {
+                build_qwen4exp_head_flow_with(&me.cfg, src, verify_chunk)
+            })?;
             let head_verify = rlx_runtime::with_param_sharing_scope(&me.scope, || {
                 compile_built(headv_model, opts.device)
             })?;
 
-            let mut mtp_loader = rlx_core::weight_loader::GgufLoader::from_file(path_str(mtp_path)?)
-                .with_context(|| format!("qwen4exp: opening MTP weights {mtp_path:?}"))?;
+            let mut mtp_loader =
+                rlx_core::weight_loader::GgufLoader::from_file(path_str(mtp_path)?)
+                    .with_context(|| format!("qwen4exp: opening MTP weights {mtp_path:?}"))?;
             mtp_loader.include_mtp(true);
             let mut owned_mtp_trunk_loader;
             let mtp_trunk_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed {
                 &mut shared_loader
             } else {
                 owned_mtp_trunk_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
-                    .with_context(|| format!("qwen4exp: re-opening {path:?} for MTP shared weights"))?;
+                    .with_context(|| {
+                    format!("qwen4exp: re-opening {path:?} for MTP shared weights")
+                })?;
                 owned_mtp_trunk_loader.as_mut()
             };
             let mtp_has_next_h = mtp_k > 1;
@@ -955,8 +959,9 @@ impl Qwen4ExpRunner {
         )?;
         let scope = next_param_scope(Path::new("sources"));
         let mut me = Self::assemble(cfg, &opts, cap, decode, 1, &scope)?;
-        let compiled =
-            rlx_runtime::with_param_sharing_scope(&me.scope, || compile_built(pmodel, opts.device))?;
+        let compiled = rlx_runtime::with_param_sharing_scope(&me.scope, || {
+            compile_built(pmodel, opts.device)
+        })?;
         me.prefill = Some(Graph { compiled, chunk });
         me.prefill_layout = Some(plarge);
         Ok(me)
@@ -1032,6 +1037,7 @@ impl Qwen4ExpRunner {
         }
         self.session = DecodeSession::new(&self.cfg, self.layout.clone(), self.cap);
         self.consumed = 0;
+        self.tokens.clear();
         self.ple_bytes_transferred = 0;
         self.kv_handles_dirty = true;
         self.last_hc = None;
@@ -1043,6 +1049,7 @@ impl Qwen4ExpRunner {
         Ok(RunnerSnapshot {
             session: self.session.snapshot()?,
             consumed: self.consumed,
+            tokens: self.tokens.clone(),
             last_hc: self.last_hc.clone(),
         })
     }
@@ -1051,8 +1058,248 @@ impl Qwen4ExpRunner {
     pub fn rollback(&mut self, snap: &RunnerSnapshot) {
         self.session.rollback(&snap.session);
         self.consumed = snap.consumed;
+        self.tokens.clone_from(&snap.tokens);
         self.last_hc = snap.last_hc.clone();
         self.kv_handles_dirty = true;
+    }
+
+    /// Export this runner's full session state (KV prefix slice, GDN conv+scan,
+    /// PLE conv+n-gram history, MTP residual, and token history) into a
+    /// [`SessionSnapshot`], reusing `recycle` buffers when provided.
+    ///
+    /// Returns `None` when no tokens have been consumed or when the runner uses
+    /// non-portable on-device scan / resident handles.
+    pub fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
+        if self.scan != ScanState::Portable
+            || self.layout.resident_kv
+            || self.layout.resident_conv
+            || self.consumed == 0
+            || self.tokens.len() != self.consumed
+        {
+            return None;
+        }
+        let n = self.consumed;
+        let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let span = n * kv_w;
+        let n_attn = self.names.attn.len();
+        let mut layers_k = Vec::with_capacity(n_attn);
+        let mut layers_v = Vec::with_capacity(n_attn);
+        for ai in 0..n_attn {
+            let (k_src, v_src) = self.session.attn_cache(ai);
+            if k_src.len() < span || v_src.len() < span {
+                return None;
+            }
+            layers_k.push(crate::decode::take_f32_buf(recycle, &k_src[..span]));
+            layers_v.push(crate::decode::take_f32_buf(recycle, &v_src[..span]));
+        }
+
+        let n_gdn = self.names.gdn.len();
+        let n_ple = self.names.ple.len();
+        let mut tensors =
+            Vec::with_capacity(n_gdn * 2 + n_ple + usize::from(self.last_hc.is_some()));
+        for gi in 0..n_gdn {
+            let conv = self.session.gdn_conv(gi);
+            let scan = self.session.gdn_scan(gi);
+            if scan.is_empty() {
+                return None;
+            }
+            tensors.push((
+                format!("gdn.{gi}.conv"),
+                crate::decode::take_f32_buf(recycle, conv),
+            ));
+            tensors.push((
+                format!("gdn.{gi}.scan"),
+                crate::decode::take_f32_buf(recycle, scan),
+            ));
+        }
+        for pi in 0..n_ple {
+            let ple = self.session.ple_conv(pi);
+            tensors.push((
+                format!("ple.{pi}.conv"),
+                crate::decode::take_f32_buf(recycle, ple),
+            ));
+        }
+        if let Some(ref hc) = self.last_hc {
+            tensors.push((
+                "last_hc".to_string(),
+                crate::decode::take_f32_buf(recycle, hc),
+            ));
+        }
+
+        let extra = SessionExtraState {
+            tensors,
+            u32_vecs: vec![(
+                "ple.history".to_string(),
+                self.session.ngram_history().to_vec(),
+            )],
+            scalars: vec![("consumed".to_string(), n as u64)],
+            last_logits: None,
+        };
+        Some(SessionSnapshot::with_extra(
+            rlx_runtime::kv_cache::LayerKvCache {
+                past_len: n,
+                layers_k,
+                layers_v,
+                layers_kv_base: vec![0; n_attn],
+            },
+            self.tokens.clone(),
+            extra,
+        ))
+    }
+
+    /// Export this runner's full session state into a [`SessionSnapshot`].
+    pub fn export_session(&self) -> Option<SessionSnapshot> {
+        let mut empty = Vec::new();
+        self.export_session_into(&mut empty)
+    }
+
+    /// Restore a previously exported [`SessionSnapshot`], returning `true` if
+    /// all layer counts and state shapes match this runner.
+    pub fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
+        if self.scan != ScanState::Portable || self.layout.resident_kv || self.layout.resident_conv
+        {
+            return false;
+        }
+        let Some(ref extra) = snap.extra else {
+            return false;
+        };
+        let n = snap.tokens.len();
+        if n == 0 || n > self.cap || snap.kv.past_len != n {
+            return false;
+        }
+        let Some(&(_, saved_consumed)) = extra.scalars.iter().find(|(k, _)| k == "consumed") else {
+            return false;
+        };
+        if saved_consumed as usize != n {
+            return false;
+        }
+        let Some(history) = extra
+            .u32_vecs
+            .iter()
+            .find(|(k, _)| k == "ple.history")
+            .map(|(_, v)| v.as_slice())
+        else {
+            return false;
+        };
+
+        let n_gdn = self.names.gdn.len();
+        let n_ple = self.names.ple.len();
+        let mut gdn_conv: Vec<&[f32]> = Vec::with_capacity(n_gdn);
+        let mut gdn_scan: Vec<&[f32]> = Vec::with_capacity(n_gdn);
+        for gi in 0..n_gdn {
+            let ck = format!("gdn.{gi}.conv");
+            let sk = format!("gdn.{gi}.scan");
+            let Some(c) = extra
+                .tensors
+                .iter()
+                .find(|(k, _)| k == &ck)
+                .map(|(_, v)| v.as_slice())
+            else {
+                return false;
+            };
+            let Some(s) = extra
+                .tensors
+                .iter()
+                .find(|(k, _)| k == &sk)
+                .map(|(_, v)| v.as_slice())
+            else {
+                return false;
+            };
+            gdn_conv.push(c);
+            gdn_scan.push(s);
+        }
+        let mut ple_conv: Vec<&[f32]> = Vec::with_capacity(n_ple);
+        for pi in 0..n_ple {
+            let pk = format!("ple.{pi}.conv");
+            let Some(p) = extra
+                .tensors
+                .iter()
+                .find(|(k, _)| k == &pk)
+                .map(|(_, v)| v.as_slice())
+            else {
+                return false;
+            };
+            ple_conv.push(p);
+        }
+        let last_hc = extra
+            .tensors
+            .iter()
+            .find(|(k, _)| k == "last_hc")
+            .map(|(_, v)| v.clone());
+        if self.mtp.is_some()
+            && last_hc
+                .as_ref()
+                .is_some_and(|v| v.len() != self.cfg.hc_dim())
+        {
+            return false;
+        }
+
+        let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        if !self.session.restore_from_parts(
+            n,
+            kv_w,
+            &snap.kv.layers_k,
+            &snap.kv.layers_v,
+            &gdn_conv,
+            &gdn_scan,
+            &ple_conv,
+            history,
+        ) {
+            return false;
+        }
+        if let Some(rows) = self.ple.as_mut() {
+            rows.reset_prefetch();
+        }
+        self.consumed = n;
+        self.tokens.clone_from(&snap.tokens);
+        self.last_hc = last_hc;
+        self.kv_handles_dirty = true;
+        true
+    }
+
+    /// Prefill `prompt` reusing a cached [`SessionSnapshot`] covering its first
+    /// `reuse_len` tokens (`0 < reuse_len < prompt.len()`). Falls back to a
+    /// reset + full prefill if `snap` is incompatible or covers the entire prompt.
+    pub fn prefill_logits_reusing(
+        &mut self,
+        prompt: &[u32],
+        snap: &SessionSnapshot,
+        reuse_len: usize,
+    ) -> Result<Vec<f32>> {
+        if prompt.is_empty() {
+            bail!("qwen4exp: prefill needs at least one token");
+        }
+        let reusable = reuse_len > 0
+            && reuse_len < prompt.len()
+            && reuse_len == snap.tokens.len()
+            && prompt[..reuse_len] == snap.tokens[..]
+            && self.restore_session(snap);
+        if !reusable {
+            self.reset()?;
+            return self.prefill_logits(prompt);
+        }
+        self.prefill_logits(&prompt[reuse_len..])
+    }
+
+    /// Continue directly from the runner's live state when it already holds the
+    /// first `live_len` tokens of `prompt` (`0 < live_len < prompt.len()`).
+    pub fn continue_from_live(
+        &mut self,
+        prompt: &[u32],
+        live_len: usize,
+    ) -> Result<Option<Vec<f32>>> {
+        if self.scan != ScanState::Portable
+            || self.layout.resident_kv
+            || self.layout.resident_conv
+            || live_len == 0
+            || live_len >= prompt.len()
+            || self.consumed != live_len
+            || self.tokens.len() != live_len
+            || prompt[..live_len] != self.tokens[..]
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.prefill_logits(&prompt[live_len..])?))
     }
 
     /// Prefill `ids` and return the logits at the last position.
@@ -1513,6 +1760,7 @@ impl Qwen4ExpRunner {
             ple_bytes_transferred: 0,
             embed_host: None,
             consumed: 0,
+            tokens: Vec::new(),
             scan,
             layout,
             prefill_layout: None,
@@ -1527,17 +1775,19 @@ impl Qwen4ExpRunner {
     fn step_on(&mut self, which: StepGraph, tokens: &[u32]) -> Result<Vec<f32>> {
         let chunk = match which {
             StepGraph::Decode => self.decode.chunk,
-            StepGraph::Prefill => self
-                .prefill
-                .as_ref()
-                .expect("chunked prefill step without a graph")
-                .chunk,
-            StepGraph::Verify => self
-                .mtp
-                .as_ref()
-                .expect("verify step without MTP")
-                .verify
-                .chunk,
+            StepGraph::Prefill => {
+                self.prefill
+                    .as_ref()
+                    .expect("chunked prefill step without a graph")
+                    .chunk
+            }
+            StepGraph::Verify => {
+                self.mtp
+                    .as_ref()
+                    .expect("verify step without MTP")
+                    .verify
+                    .chunk
+            }
         };
         let real = tokens.len();
         if real == 0 || real > chunk {
@@ -1638,7 +1888,9 @@ impl Qwen4ExpRunner {
                             .compiled
                             .set_gpu_handle_feed(cn, self.layout.gdn_conv_out_indices[gi])
                     {
-                        bail!("qwen4exp: resident GPU GDN conv binding failed on linear layer {gi}");
+                        bail!(
+                            "qwen4exp: resident GPU GDN conv binding failed on linear layer {gi}"
+                        );
                     }
                 }
                 for pi in 0..self.names.ple.len() {
@@ -1704,17 +1956,17 @@ impl Qwen4ExpRunner {
             }
             out
         } else {
-            let packed = graph
-                .compiled
-                .run(&inputs)
-                .pop()
-                .ok_or_else(|| anyhow::anyhow!("qwen4exp: the step graph produced no output"))?;
+            let packed =
+                graph.compiled.run(&inputs).pop().ok_or_else(|| {
+                    anyhow::anyhow!("qwen4exp: the step graph produced no output")
+                })?;
             self.session.commit(&packed)?.to_vec()
         };
 
         for &t in &toks[..real] {
             self.session.push_token(t);
         }
+        self.tokens.extend_from_slice(&toks[..real]);
         self.consumed += real;
         Ok(out)
     }
@@ -1753,6 +2005,31 @@ impl LmRunner for Qwen4ExpRunner {
     ) -> Result<Vec<u32>> {
         Qwen4ExpRunner::generate_greedy(self, prompt_ids, n_new, on_token)
     }
+
+    fn prefill_logits_reusing(
+        &mut self,
+        prompt: &[u32],
+        snap: &SessionSnapshot,
+        reuse_len: usize,
+    ) -> Result<Vec<f32>> {
+        Qwen4ExpRunner::prefill_logits_reusing(self, prompt, snap, reuse_len)
+    }
+
+    fn export_session(&self) -> Option<SessionSnapshot> {
+        Qwen4ExpRunner::export_session(self)
+    }
+
+    fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
+        Qwen4ExpRunner::export_session_into(self, recycle)
+    }
+
+    fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
+        Qwen4ExpRunner::restore_session(self, snap)
+    }
+
+    fn continue_from_live(&mut self, prompt: &[u32], live_len: usize) -> Result<Option<Vec<f32>>> {
+        Qwen4ExpRunner::continue_from_live(self, prompt, live_len)
+    }
 }
 
 pub(crate) fn path_str(p: &Path) -> Result<&str> {
@@ -1762,7 +2039,10 @@ pub(crate) fn path_str(p: &Path) -> Result<&str> {
 
 /// Probe sibling split GGUF shards (`-00001-of-000NN.gguf` -> `-00002-of-000NN.gguf`, …)
 /// for [`PLE_TABLE_TENSOR`] when shard 1 does not carry it directly.
-pub(crate) fn discover_split_ple_shard(first_shard: &Path, head_dim: usize) -> Option<std::path::PathBuf> {
+pub(crate) fn discover_split_ple_shard(
+    first_shard: &Path,
+    head_dim: usize,
+) -> Option<std::path::PathBuf> {
     let name = first_shard.file_name()?.to_str()?;
     let stem = name.strip_suffix(".gguf")?;
     let of_pos = stem.rfind("-of-")?;
@@ -1901,10 +2181,16 @@ mod tests {
             assert_eq!(p1, p2);
         }
         assert_eq!(inner.take_packed_calls, 1);
-        assert!(inner.remaining_keys().contains(&"blk.0.attn_q.weight".to_string()));
+        assert!(
+            inner
+                .remaining_keys()
+                .contains(&"blk.0.attn_q.weight".to_string())
+        );
         inner.use_streaming = false;
         let mut shared2 = SharedPackedLoader::new(&mut inner);
-        let p3 = shared2.take_packed("blk.0.attn_q.weight")?.expect("borrowed");
+        let p3 = shared2
+            .take_packed("blk.0.attn_q.weight")?
+            .expect("borrowed");
         assert_eq!(p3.0, vec![0xaa, 0xbb, 0xcc]);
         Ok(())
     }

@@ -562,7 +562,10 @@ fn load_inkling2(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         if chat_template.is_none() {
             chat_template = crate::adapters::inkling2::fallback_chat_template();
             if chat_template.is_some() {
-                eprintln!("[rlx-openai] {}: using built-in Inkling 2 chat template", spec.model_id);
+                eprintln!(
+                    "[rlx-openai] {}: using built-in Inkling 2 chat template",
+                    spec.model_id
+                );
             }
         }
         let mut eos_ids = spec.eos_ids();
@@ -619,6 +622,8 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         }
         if spec.single_sequence {
             opts = opts.single_sequence();
+        } else {
+            opts.scan = Some(rlx_qwen4exp::ScanState::Portable);
         }
         if let Some(chunk) = spec.prefill_chunk {
             opts = opts.prefill_chunk(chunk);
@@ -637,7 +642,10 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         if chat_template.is_none() {
             chat_template = fallback_chat_template();
             if chat_template.is_some() {
-                eprintln!("[rlx-openai] {}: using built-in Qwen4 chat template", spec.model_id);
+                eprintln!(
+                    "[rlx-openai] {}: using built-in Qwen4 chat template",
+                    spec.model_id
+                );
             }
         }
         let mut eos_ids = spec.eos_ids();

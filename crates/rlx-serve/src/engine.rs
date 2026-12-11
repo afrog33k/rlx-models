@@ -14,12 +14,12 @@
 use crate::stop;
 use anyhow::Result;
 use rlx_core::lm_host_driven::HostDriven;
-use rlx_core::prompt_cache::PromptCache;
+use rlx_core::prompt_cache::{PromptCache, lower_current_thread_priority};
 use rlx_qwen3::SampleOpts;
 use rlx_qwen3::sampling::{apply_logit_bias, sample_token_with_history, softmax_logits};
-use rlx_runtime::lm::{LmRunner, SessionSnapshot};
+use rlx_runtime::lm::{LmRunner, SessionExtraState, SessionSnapshot};
 use rlx_text::{ChatTemplate, StreamingDetokenizer, TokenizerHandle};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, mpsc};
 
 /// A single generation request, already tokenized and mapped to rlx types.
 #[derive(Debug, Clone)]
@@ -182,9 +182,20 @@ pub fn run_generation(
 pub fn decode_loop(
     runner: &mut dyn LmRunner,
     req: &GenRequest,
+    logits: Vec<f32>,
+    detok: &mut dyn FnMut(u32) -> Result<String>,
+    emit: &mut dyn FnMut(StreamItem) -> bool,
+) -> Result<()> {
+    decode_loop_tracking(runner, req, logits, detok, emit, None)
+}
+
+fn decode_loop_tracking(
+    runner: &mut dyn LmRunner,
+    req: &GenRequest,
     mut logits: Vec<f32>,
     detok: &mut dyn FnMut(u32) -> Result<String>,
     emit: &mut dyn FnMut(StreamItem) -> bool,
+    mut live_tokens: Option<&mut Vec<u32>>,
 ) -> Result<()> {
     let prompt_tokens = req.prompt_ids.len();
     let mut history = req.prompt_ids.clone();
@@ -234,6 +245,9 @@ pub fn decode_loop(
         emitted = candidate;
         history.push(tok);
         logits = runner.decode_logits(tok)?;
+        if let Some(live) = live_tokens.as_deref_mut() {
+            live.push(tok);
+        }
     }
 
     emit(StreamItem::Done {
@@ -373,6 +387,256 @@ pub trait Engine: Send + Sync {
     fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool);
 }
 
+/// Telemetry for [`SingleEngine`] session parking, redundant-capture skip,
+/// and recycled/pre-faulted park buffers (Basalt `#1730`, `#1750`, `#1751`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParkStats {
+    /// Same-prefix continuations served directly on the live runner without
+    /// parking or restoring (`#1730`).
+    pub live_continuations: u64,
+    /// Displaced conversations parked into RAM (untiered park or prompt cache).
+    pub parks_saved: u64,
+    /// Prefix/parked restores applied before suffix prefill.
+    pub park_restores: u64,
+    /// Host snapshot captures skipped because RAM already held an exact
+    /// matching checkpoint for that prefix (`#1750`).
+    pub redundant_captures_skipped: u64,
+    /// Recycled `Vec<f32>` buffers popped from the park pool on export (`#1751`).
+    pub recycled_buf_hits: u64,
+    /// Buffers returned into the park pool on eviction/replacement (`#1751`).
+    pub recycled_buf_returns: u64,
+    /// Buffers allocated and page-touched on the low-priority pre-fault worker (`#1751`).
+    pub prefault_buffers: u64,
+    /// 4 KiB pages touched by the background pre-fault worker (`#1751`).
+    pub prefault_pages: u64,
+}
+
+const DEFAULT_PARK_POOL_BYTES: usize = 256 << 20;
+const OS_PAGE_BYTES: usize = 4096;
+
+enum PrefaultMsg {
+    Allocate(Vec<usize>),
+    Sync(mpsc::SyncSender<()>),
+}
+
+struct PoolInner {
+    free_bufs: Vec<Vec<f32>>,
+    pooled_cap_bytes: usize,
+    max_pool_bytes: usize,
+    recycled_hits: u64,
+    recycled_returns: u64,
+    prefault_buffers: u64,
+    prefault_pages: u64,
+    spare_scheduled: bool,
+}
+
+impl PoolInner {
+    fn push_returned(&mut self, mut bufs: Vec<Vec<f32>>, count_return: bool) {
+        for mut b in bufs.drain(..) {
+            let cap_bytes = b.capacity() * std::mem::size_of::<f32>();
+            if cap_bytes == 0 {
+                continue;
+            }
+            if self.pooled_cap_bytes + cap_bytes > self.max_pool_bytes {
+                continue;
+            }
+            b.clear();
+            self.pooled_cap_bytes += cap_bytes;
+            self.free_bufs.push(b);
+            if count_return {
+                self.recycled_returns += 1;
+            }
+        }
+    }
+}
+
+/// Recycled host park-buffer pool with a low-priority background pre-fault
+/// worker (`#1751`).
+struct ParkBufferPool {
+    inner: Arc<Mutex<PoolInner>>,
+    worker_tx: Mutex<Option<mpsc::Sender<PrefaultMsg>>>,
+    worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ParkBufferPool {
+    fn new(max_pool_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PoolInner {
+                free_bufs: Vec::new(),
+                pooled_cap_bytes: 0,
+                max_pool_bytes,
+                recycled_hits: 0,
+                recycled_returns: 0,
+                prefault_buffers: 0,
+                prefault_pages: 0,
+                spare_scheduled: false,
+            })),
+            worker_tx: Mutex::new(None),
+            worker_handle: Mutex::new(None),
+        }
+    }
+
+    fn ensure_worker(&self) -> Option<mpsc::Sender<PrefaultMsg>> {
+        let mut tx_guard = self.worker_tx.lock().expect("prefault tx poisoned");
+        if let Some(ref tx) = *tx_guard {
+            return Some(tx.clone());
+        }
+        let (tx, rx) = mpsc::channel::<PrefaultMsg>();
+        let inner = Arc::clone(&self.inner);
+        let handle = std::thread::Builder::new()
+            .name("rlx-park-prefault".to_string())
+            .spawn(move || {
+                lower_current_thread_priority();
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        PrefaultMsg::Allocate(sizes) => {
+                            let mut built = Vec::with_capacity(sizes.len());
+                            let mut pages_touched = 0u64;
+                            for elems in sizes {
+                                if elems == 0 {
+                                    continue;
+                                }
+                                let mut buf = Vec::with_capacity(elems);
+                                // Touch every OS page cleanly in safe Rust so
+                                // subsequent export writes incur zero page faults.
+                                buf.resize(elems, 0.0f32);
+                                pages_touched += (elems * std::mem::size_of::<f32>())
+                                    .div_ceil(OS_PAGE_BYTES)
+                                    as u64;
+                                buf.clear();
+                                built.push(buf);
+                            }
+                            let n_bufs = built.len() as u64;
+                            let mut g = inner.lock().expect("pool inner poisoned");
+                            g.push_returned(built, false);
+                            g.prefault_buffers += n_bufs;
+                            g.prefault_pages += pages_touched;
+                        }
+                        PrefaultMsg::Sync(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        *tx_guard = Some(tx.clone());
+        *self.worker_handle.lock().expect("worker handle poisoned") = Some(handle);
+        Some(tx)
+    }
+
+    fn schedule_prefault(&self, elem_counts: Vec<usize>) {
+        if elem_counts.is_empty() {
+            return;
+        }
+        if let Some(tx) = self.ensure_worker() {
+            let _ = tx.send(PrefaultMsg::Allocate(elem_counts));
+        }
+    }
+
+    fn wait_prefault(&self) {
+        let tx = {
+            let guard = self.worker_tx.lock().expect("prefault tx poisoned");
+            guard.clone()
+        };
+        if let Some(tx) = tx {
+            let (done_tx, done_rx) = mpsc::sync_channel(0);
+            if tx.send(PrefaultMsg::Sync(done_tx)).is_ok() {
+                let _ = done_rx.recv();
+            }
+        }
+    }
+
+    fn take_all(&self) -> (Vec<Vec<f32>>, usize) {
+        let mut g = self.inner.lock().expect("pool inner poisoned");
+        let drained = std::mem::take(&mut g.free_bufs);
+        g.pooled_cap_bytes = 0;
+        let n = drained.len();
+        (drained, n)
+    }
+
+    fn return_after_export(&self, bufs: Vec<Vec<f32>>, initial_len: usize) {
+        let mut g = self.inner.lock().expect("pool inner poisoned");
+        let consumed = initial_len.saturating_sub(bufs.len());
+        g.recycled_hits += consumed as u64;
+        g.push_returned(bufs, false);
+    }
+
+    fn recycle_snapshot(&self, snap: SessionSnapshot) {
+        let mut returned = Vec::new();
+        snap.recycle_buffers_into(&mut returned);
+        if !returned.is_empty() {
+            let mut g = self.inner.lock().expect("pool inner poisoned");
+            g.push_returned(returned, true);
+        }
+    }
+
+    fn maybe_schedule_spare(&self, snap: &SessionSnapshot) {
+        let mut sizes = Vec::new();
+        let mut should_schedule = false;
+        {
+            let mut g = self.inner.lock().expect("pool inner poisoned");
+            if !g.spare_scheduled && g.free_bufs.is_empty() {
+                let need_bytes = snap.byte_len();
+                if need_bytes > 0 && need_bytes <= g.max_pool_bytes / 2 {
+                    g.spare_scheduled = true;
+                    should_schedule = true;
+                }
+            }
+        }
+        if !should_schedule {
+            return;
+        }
+        for k in &snap.kv.layers_k {
+            if !k.is_empty() {
+                sizes.push(k.len());
+            }
+        }
+        for v in &snap.kv.layers_v {
+            if !v.is_empty() {
+                sizes.push(v.len());
+            }
+        }
+        if let Some(ref ex) = snap.extra {
+            for (_, t) in &ex.tensors {
+                if !t.is_empty() {
+                    sizes.push(t.len());
+                }
+            }
+        }
+        self.schedule_prefault(sizes);
+    }
+
+    fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("pool inner poisoned")
+            .free_bufs
+            .len()
+    }
+}
+
+impl Drop for ParkBufferPool {
+    fn drop(&mut self) {
+        if let Ok(mut tx) = self.worker_tx.lock() {
+            *tx = None;
+        }
+        if let Ok(mut h) = self.worker_handle.lock()
+            && let Some(handle) = h.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionParkState {
+    live_tokens: Vec<u32>,
+    /// Untiered single-conversation RAM park (`#1730`): holds at least one
+    /// displaced conversation image even when `PromptCache` is not sized.
+    untiered_park: Option<SessionSnapshot>,
+    stats: ParkStats,
+}
+
 /// Phase-0 engine: a single runner behind a `Mutex` (requests serialize).
 /// Weight-sharing pools / continuous batching slot in behind this same trait
 /// without changing the routes.
@@ -382,8 +646,11 @@ pub struct SingleEngine {
     chat_template: Option<ChatTemplate>,
     eos_ids: Vec<u32>,
     model_id: String,
-    /// Optional prompt-prefix KV cache (longest-prefix reuse). `None` ⇒ off.
+    /// Optional prompt-prefix KV cache (longest-prefix reuse). `None` ⇒ untiered
+    /// single-conversation RAM park (`#1730`) is still active.
     cache: Option<Mutex<PromptCache>>,
+    park: Mutex<SessionParkState>,
+    pool: ParkBufferPool,
 }
 
 impl SingleEngine {
@@ -401,13 +668,96 @@ impl SingleEngine {
             eos_ids,
             model_id,
             cache: None,
+            park: Mutex::new(SessionParkState::default()),
+            pool: ParkBufferPool::new(DEFAULT_PARK_POOL_BYTES),
         }
     }
 
     /// Enable the prompt-prefix KV cache, bounded to `cap_bytes` of KV data.
     pub fn with_prompt_cache(mut self, cap_bytes: usize) -> Self {
-        self.cache = Some(Mutex::new(PromptCache::new(cap_bytes)));
+        if cap_bytes > 0 {
+            self.cache = Some(Mutex::new(PromptCache::new(cap_bytes)));
+            let pool_cap = cap_bytes.max(DEFAULT_PARK_POOL_BYTES);
+            self.pool = ParkBufferPool::new(pool_cap);
+        }
         self
+    }
+
+    /// Snapshot of Basalt `#1730` / `#1750` / `#1751` parking and buffer-pool counters.
+    pub fn park_stats(&self) -> ParkStats {
+        let mut s = self.park.lock().expect("park mutex poisoned").stats;
+        let p = self.pool.inner.lock().expect("pool inner poisoned");
+        s.recycled_buf_hits = p.recycled_hits;
+        s.recycled_buf_returns = p.recycled_returns;
+        s.prefault_buffers = p.prefault_buffers;
+        s.prefault_pages = p.prefault_pages;
+        s
+    }
+
+    /// Returns `true` when at least one displaced conversation image is parked in RAM.
+    pub fn has_parked_conversation(&self) -> bool {
+        if self
+            .park
+            .lock()
+            .expect("park mutex poisoned")
+            .untiered_park
+            .is_some()
+        {
+            return true;
+        }
+        self.cache
+            .as_ref()
+            .is_some_and(|c| !c.lock().expect("cache mutex poisoned").is_empty())
+    }
+
+    /// Number of recycled/pre-faulted `Vec<f32>` buffers currently staged in the pool.
+    pub fn park_buffer_pool_len(&self) -> usize {
+        self.pool.len()
+    }
+
+    /// Asynchronously pre-fault park buffers of the requested element lengths on
+    /// the low-priority background thread (`#1751`).
+    pub fn prefault_park_buffers(&self, elem_counts: &[usize]) {
+        self.pool.schedule_prefault(elem_counts.to_vec());
+    }
+
+    /// Block until queued background pre-fault tasks have completed.
+    pub fn wait_prefault(&self) {
+        self.pool.wait_prefault();
+    }
+
+    fn export_using_pool(&self, runner: &dyn LmRunner) -> Option<SessionSnapshot> {
+        let (mut bufs, avail) = self.pool.take_all();
+        let snap = runner.export_session_into(&mut bufs);
+        self.pool.return_after_export(bufs, avail);
+        if let Some(ref s) = snap {
+            self.pool.maybe_schedule_spare(s);
+        }
+        snap
+    }
+}
+
+fn best_untiered_match<'a>(
+    untiered: Option<&'a SessionSnapshot>,
+    query: &[u32],
+) -> Option<(usize, &'a SessionSnapshot)> {
+    let snap = untiered?;
+    let n = snap.tokens.len();
+    if n == 0 || n > query.len() {
+        return None;
+    }
+    if n == query.len()
+        && !snap
+            .extra
+            .as_ref()
+            .is_some_and(|ex| ex.last_logits.is_some())
+    {
+        return None;
+    }
+    if query[..n] == snap.tokens[..] {
+        Some((n, snap))
+    } else {
+        None
     }
 }
 
@@ -453,45 +803,217 @@ impl Engine for SingleEngine {
 
     fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
         let mut runner = self.runner.lock().expect("runner mutex poisoned");
+        let live_tokens = self
+            .park
+            .lock()
+            .expect("park mutex poisoned")
+            .live_tokens
+            .clone();
 
-        // Prefill, reusing the longest cached prefix of this prompt if any.
-        let reuse = self.cache.as_ref().and_then(|c| {
-            c.lock()
-                .expect("cache mutex poisoned")
-                .longest_prefix(&req.prompt_ids)
-        });
-        let prefill = match reuse {
-            Some((p, entry)) if p > 0 => {
-                let snap = SessionSnapshot {
-                    kv: entry.kv,
-                    tokens: entry.tokens,
-                };
-                runner.prefill_logits_reusing(&req.prompt_ids, &snap, p)
-            }
-            _ => runner.prefill_logits(&req.prompt_ids),
-        };
-        let logits = match prefill {
-            Ok(l) => l,
-            Err(e) => {
-                emit(StreamItem::Error(e.to_string()));
-                return;
-            }
-        };
-
-        // Snapshot the prompt-only KV (cache covers exactly the prompt now)
-        // so future requests sharing this prefix can skip its prefill.
-        if let Some(c) = &self.cache
-            && let Some(snap) = runner.export_session()
+        // #1730: same-prefix continuation on the already-live runner skips
+        // both parking and restore.
+        let mut continued_live: Option<Vec<f32>> = None;
+        if !live_tokens.is_empty()
+            && req.prompt_ids.len() > live_tokens.len()
+            && req.prompt_ids.starts_with(&live_tokens)
+            && let Ok(Some(l)) = runner.continue_from_live(&req.prompt_ids, live_tokens.len())
         {
-            c.lock()
+            self.park
+                .lock()
+                .expect("park mutex poisoned")
+                .stats
+                .live_continuations += 1;
+            continued_live = Some(l);
+        }
+
+        let logits = if let Some(l) = continued_live {
+            l
+        } else {
+            // Find the longest reusable prefix across the prompt cache and the
+            // untiered park slot BEFORE displacing/evicting either.
+            let cache_hit = self.cache.as_ref().and_then(|c| {
+                c.lock()
+                    .expect("cache mutex poisoned")
+                    .longest_prefix_usable(&req.prompt_ids)
+            });
+            let untiered_hit = {
+                let p = self.park.lock().expect("park mutex poisoned");
+                best_untiered_match(p.untiered_park.as_ref(), &req.prompt_ids)
+                    .map(|(len, snap)| (len, snap.clone()))
+            };
+            let reuse: Option<(usize, SessionSnapshot)> = match (cache_hit, untiered_hit) {
+                (Some((cl, ce)), Some((ul, us))) => {
+                    if ul > cl {
+                        Some((ul, us))
+                    } else {
+                        Some((cl, ce.into_snapshot()))
+                    }
+                }
+                (Some((cl, ce)), None) => Some((cl, ce.into_snapshot())),
+                (None, Some((ul, us))) => Some((ul, us)),
+                (None, None) => None,
+            };
+
+            // Displacing a non-empty live conversation: park it in RAM unless
+            // #1750 finds an exact matching checkpoint already held in RAM.
+            if !live_tokens.is_empty() {
+                let already_cached = self.cache.as_ref().is_some_and(|c| {
+                    c.lock()
+                        .expect("cache mutex poisoned")
+                        .touch_exact(&live_tokens)
+                });
+                let already_parked = self
+                    .park
+                    .lock()
+                    .expect("park mutex poisoned")
+                    .untiered_park
+                    .as_ref()
+                    .is_some_and(|p| p.tokens == live_tokens);
+
+                if already_cached || already_parked {
+                    self.park
+                        .lock()
+                        .expect("park mutex poisoned")
+                        .stats
+                        .redundant_captures_skipped += 1;
+                } else {
+                    if self.cache.is_none() {
+                        let displaced = self
+                            .park
+                            .lock()
+                            .expect("park mutex poisoned")
+                            .untiered_park
+                            .take();
+                        if let Some(old_snap) = displaced {
+                            self.pool.recycle_snapshot(old_snap);
+                        }
+                    }
+                    if let Some(snap) = self.export_using_pool(runner.as_ref()) {
+                        if let Some(c) = &self.cache {
+                            let mut recycled = Vec::new();
+                            c.lock()
+                                .expect("cache mutex poisoned")
+                                .insert_snapshot_recycling(snap, Some(&mut recycled));
+                            if !recycled.is_empty() {
+                                self.pool
+                                    .inner
+                                    .lock()
+                                    .expect("pool inner poisoned")
+                                    .push_returned(recycled, true);
+                            }
+                        } else {
+                            let displaced = {
+                                let mut p = self.park.lock().expect("park mutex poisoned");
+                                p.untiered_park.replace(snap)
+                            };
+                            if let Some(old_snap) = displaced {
+                                self.pool.recycle_snapshot(old_snap);
+                            }
+                        }
+                        self.park
+                            .lock()
+                            .expect("park mutex poisoned")
+                            .stats
+                            .parks_saved += 1;
+                    }
+                }
+            }
+
+            let prefill = match reuse {
+                Some((p, snap))
+                    if p == req.prompt_ids.len()
+                        && snap
+                            .extra
+                            .as_ref()
+                            .is_some_and(|ex| ex.last_logits.is_some()) =>
+                {
+                    if runner.restore_session(&snap) {
+                        self.park
+                            .lock()
+                            .expect("park mutex poisoned")
+                            .stats
+                            .park_restores += 1;
+                        Ok(snap.extra.and_then(|ex| ex.last_logits).unwrap_or_default())
+                    } else {
+                        runner.prefill_logits(&req.prompt_ids)
+                    }
+                }
+                Some((p, snap)) if p > 0 => {
+                    self.park
+                        .lock()
+                        .expect("park mutex poisoned")
+                        .stats
+                        .park_restores += 1;
+                    runner.prefill_logits_reusing(&req.prompt_ids, &snap, p)
+                }
+                _ => runner.prefill_logits(&req.prompt_ids),
+            };
+            match prefill {
+                Ok(l) => l,
+                Err(e) => {
+                    self.park
+                        .lock()
+                        .expect("park mutex poisoned")
+                        .live_tokens
+                        .clear();
+                    emit(StreamItem::Error(e.to_string()));
+                    return;
+                }
+            }
+        };
+
+        // Snapshot the prompt-only state (with #1750 redundant-capture skip) so
+        // future branches or repeats sharing this prefix can skip prefill.
+        if let Some(c) = &self.cache {
+            let exact_present = c
+                .lock()
                 .expect("cache mutex poisoned")
-                .insert(snap.tokens, snap.kv);
+                .touch_exact(&req.prompt_ids);
+            if exact_present {
+                self.park
+                    .lock()
+                    .expect("park mutex poisoned")
+                    .stats
+                    .redundant_captures_skipped += 1;
+            } else if let Some(mut snap) = self.export_using_pool(runner.as_ref()) {
+                let extra = snap.extra.get_or_insert_with(SessionExtraState::default);
+                extra.last_logits = Some(logits.clone());
+                let mut recycled = Vec::new();
+                c.lock()
+                    .expect("cache mutex poisoned")
+                    .insert_snapshot_recycling(snap, Some(&mut recycled));
+                if !recycled.is_empty() {
+                    self.pool
+                        .inner
+                        .lock()
+                        .expect("pool inner poisoned")
+                        .push_returned(recycled, true);
+                }
+            }
         }
 
         let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
         let mut detok_fn = |tok: u32| detok.push(tok);
-        if let Err(e) = decode_loop(runner.as_mut(), req, logits, &mut detok_fn, emit) {
-            emit(StreamItem::Error(e.to_string()));
+        let mut current_tokens = req.prompt_ids.clone();
+        match decode_loop_tracking(
+            runner.as_mut(),
+            req,
+            logits,
+            &mut detok_fn,
+            emit,
+            Some(&mut current_tokens),
+        ) {
+            Ok(()) => {
+                self.park.lock().expect("park mutex poisoned").live_tokens = current_tokens;
+            }
+            Err(e) => {
+                self.park
+                    .lock()
+                    .expect("park mutex poisoned")
+                    .live_tokens
+                    .clear();
+                emit(StreamItem::Error(e.to_string()));
+            }
         }
     }
 }
@@ -701,5 +1223,427 @@ mod tests {
         assert!(lp.logprob <= 0.0);
         assert_eq!(lp.top.len(), 3);
         assert_eq!(lp.top[0].0, 5); // argmax is the one-hot token
+    }
+
+    /// Stateful mock runner whose next-token logits depend deterministically on
+    /// its full sequence of processed tokens (`tokens`), so any lost/corrupted
+    /// session restore or prefix mismatch changes the emitted tokens immediately.
+    struct StatefulMockRunner {
+        vocab: usize,
+        tokens: Vec<u32>,
+        state_payload: Vec<f32>,
+        exports: Arc<std::sync::atomic::AtomicUsize>,
+        prefill_tokens: Arc<std::sync::atomic::AtomicUsize>,
+        restores: Arc<std::sync::atomic::AtomicUsize>,
+        live_continues: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StatefulMockRunner {
+        fn new(vocab: usize, state_elems: usize) -> Self {
+            Self {
+                vocab,
+                tokens: Vec::new(),
+                state_payload: vec![0.0; state_elems],
+                exports: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                prefill_tokens: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                restores: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                live_continues: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn step_token(&mut self, tok: u32) {
+            self.tokens.push(tok);
+            let pos = self.tokens.len();
+            if !self.state_payload.is_empty() {
+                let idx = pos % self.state_payload.len();
+                self.state_payload[idx] = (tok as f32) + (pos as f32) * 0.1;
+            }
+        }
+
+        fn logits_now(&self) -> Vec<f32> {
+            let mut h: u64 = 0x517c_c1b7_2722_0a95;
+            for &t in &self.tokens {
+                h = h
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(t as u64 + 1);
+            }
+            for &v in &self.state_payload {
+                h ^= v.to_bits() as u64;
+                h = h.rotate_left(7);
+            }
+            let pick = (h as usize) % (self.vocab - 1) + 1; // 1..vocab
+            let mut logits = vec![0.0f32; self.vocab];
+            logits[pick] = 10.0;
+            logits
+        }
+    }
+
+    impl LmRunner for StatefulMockRunner {
+        fn family(&self) -> &'static str {
+            "stateful-mock"
+        }
+        fn vocab_size(&self) -> usize {
+            self.vocab
+        }
+        fn predict_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+            self.prefill_logits(prompt_ids)
+        }
+        fn prefill_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+            self.tokens.clear();
+            self.state_payload.fill(0.0);
+            for &t in prompt_ids {
+                self.step_token(t);
+            }
+            self.prefill_tokens
+                .fetch_add(prompt_ids.len(), std::sync::atomic::Ordering::Relaxed);
+            Ok(self.logits_now())
+        }
+        fn prefill_logits_reusing(
+            &mut self,
+            prompt: &[u32],
+            snap: &SessionSnapshot,
+            reuse_len: usize,
+        ) -> Result<Vec<f32>> {
+            if reuse_len > 0
+                && reuse_len < prompt.len()
+                && reuse_len == snap.tokens.len()
+                && prompt[..reuse_len] == snap.tokens[..]
+                && self.restore_session(snap)
+            {
+                let suffix = &prompt[reuse_len..];
+                for &t in suffix {
+                    self.step_token(t);
+                }
+                self.prefill_tokens
+                    .fetch_add(suffix.len(), std::sync::atomic::Ordering::Relaxed);
+                return Ok(self.logits_now());
+            }
+            self.prefill_logits(prompt)
+        }
+        fn decode_logits(&mut self, token: u32) -> Result<Vec<f32>> {
+            self.step_token(token);
+            Ok(self.logits_now())
+        }
+        fn export_session(&self) -> Option<SessionSnapshot> {
+            let mut empty = Vec::new();
+            self.export_session_into(&mut empty)
+        }
+        fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
+            if self.tokens.is_empty() {
+                return None;
+            }
+            self.exports
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let take_vec = |pool: &mut Vec<Vec<f32>>, src: &[f32]| -> Vec<f32> {
+                let mut v = pool
+                    .iter()
+                    .position(|b| b.capacity() >= src.len())
+                    .map(|i| pool.swap_remove(i))
+                    .unwrap_or_else(|| Vec::with_capacity(src.len()));
+                v.clear();
+                v.extend_from_slice(src);
+                v
+            };
+            let k = take_vec(recycle, &self.state_payload);
+            let v = take_vec(recycle, &self.state_payload);
+            let extra = SessionExtraState {
+                tensors: vec![("state".to_string(), take_vec(recycle, &self.state_payload))],
+                u32_vecs: Vec::new(),
+                scalars: vec![("len".to_string(), self.tokens.len() as u64)],
+                last_logits: None,
+            };
+            Some(SessionSnapshot::with_extra(
+                rlx_runtime::kv_cache::LayerKvCache {
+                    past_len: self.tokens.len(),
+                    layers_k: vec![k],
+                    layers_v: vec![v],
+                    layers_kv_base: vec![0],
+                },
+                self.tokens.clone(),
+                extra,
+            ))
+        }
+        fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
+            let Some(ref ex) = snap.extra else {
+                return false;
+            };
+            let Some((_, state)) = ex.tensors.iter().find(|(k, _)| k == "state") else {
+                return false;
+            };
+            if state.len() != self.state_payload.len() {
+                return false;
+            }
+            self.restores
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.tokens = snap.tokens.clone();
+            self.state_payload.copy_from_slice(state);
+            true
+        }
+        fn continue_from_live(
+            &mut self,
+            prompt: &[u32],
+            live_len: usize,
+        ) -> Result<Option<Vec<f32>>> {
+            if live_len == 0
+                || live_len >= prompt.len()
+                || self.tokens.len() != live_len
+                || prompt[..live_len] != self.tokens[..]
+            {
+                return Ok(None);
+            }
+            self.live_continues
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let suffix = &prompt[live_len..];
+            for &t in suffix {
+                self.step_token(t);
+            }
+            self.prefill_tokens
+                .fetch_add(suffix.len(), std::sync::atomic::Ordering::Relaxed);
+            Ok(Some(self.logits_now()))
+        }
+    }
+
+    fn test_tokenizer() -> TokenizerHandle {
+        let raw = rlx_text::tokenizer::RawTokenizer::from_bytes(
+            br#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}}"#,
+        )
+        .expect("dummy tokenizer");
+        TokenizerHandle::from_raw(raw)
+    }
+
+    fn run_engine_req(engine: &SingleEngine, prompt_ids: Vec<u32>, max_tokens: usize) -> Vec<u32> {
+        let r = GenRequest {
+            prompt_ids,
+            opts: SampleOpts::greedy(),
+            bias: vec![],
+            max_tokens,
+            stop_ids: vec![],
+            stop_strings: vec![],
+            want_logprobs: None,
+        };
+        let mut out = Vec::new();
+        engine.run(&r, &mut |item| {
+            if let StreamItem::Token { id, .. } = item {
+                out.push(id);
+            } else if let StreamItem::Error(e) = item {
+                panic!("engine error: {e}");
+            }
+            true
+        });
+        out
+    }
+
+    #[test]
+    fn untiered_ram_park_retains_one_displaced_conv_and_skips_same_prefix_park() {
+        let runner = StatefulMockRunner::new(64, 1024);
+        let exports = Arc::clone(&runner.exports);
+        let prefill_toks = Arc::clone(&runner.prefill_tokens);
+        let restores = Arc::clone(&runner.restores);
+        let live_cont = Arc::clone(&runner.live_continues);
+
+        // No `with_prompt_cache(...)`: untiered single-conversation RAM park (#1730).
+        let engine = SingleEngine::new(
+            Box::new(runner),
+            test_tokenizer(),
+            None,
+            vec![],
+            "mock".to_string(),
+        );
+
+        // Turn 1 of Conv A.
+        let mut conv_a_prompt1 = vec![1, 2, 3, 4];
+        let a_gen1 = run_engine_req(&engine, conv_a_prompt1.clone(), 2);
+        assert_eq!(a_gen1.len(), 2);
+        assert!(!engine.has_parked_conversation());
+        assert_eq!(exports.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Turn 2 of Conv A (same-prefix continuation): skips parking & restore!
+        conv_a_prompt1.extend_from_slice(&a_gen1);
+        conv_a_prompt1.extend_from_slice(&[10, 11]);
+        let a_gen2 = run_engine_req(&engine, conv_a_prompt1.clone(), 2);
+        assert_eq!(
+            exports.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "same-prefix continuation must skip parking"
+        );
+        assert_eq!(live_cont.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(engine.park_stats().live_continuations, 1);
+        assert_eq!(engine.park_stats().parks_saved, 0);
+
+        // Displace Conv A with Conv B -> Conv A must be parked in RAM.
+        let conv_b_prompt = vec![50, 51, 52];
+        let _b_gen1 = run_engine_req(&engine, conv_b_prompt, 2);
+        assert!(engine.has_parked_conversation());
+        assert_eq!(exports.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(engine.park_stats().parks_saved, 1);
+
+        // Return to Conv A Turn 3 -> restored from untiered park, prefilling only suffix!
+        let mut conv_a_prompt3 = conv_a_prompt1.clone();
+        conv_a_prompt3.extend_from_slice(&a_gen2);
+        conv_a_prompt3.extend_from_slice(&[12, 13]);
+        let before_toks = prefill_toks.load(std::sync::atomic::Ordering::Relaxed);
+        let a_gen3 = run_engine_req(&engine, conv_a_prompt3.clone(), 2);
+        let processed = prefill_toks.load(std::sync::atomic::Ordering::Relaxed) - before_toks;
+        assert_eq!(
+            processed, 2,
+            "only the 2 new suffix tokens should be prefilled"
+        );
+        assert_eq!(restores.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(engine.park_stats().park_restores, 1);
+
+        // Compare Turn 1+2+3 tokens against an unbroken fresh single-session oracle.
+        let mut oracle = StatefulMockRunner::new(64, 1024);
+        let mut expected_all = Vec::new();
+        let mut l = oracle.prefill_logits(&[1, 2, 3, 4]).unwrap();
+        for _ in 0..2 {
+            let t = sample_token_with_history(&l, &SampleOpts::greedy(), &[], 0);
+            expected_all.push(t);
+            l = oracle.decode_logits(t).unwrap();
+        }
+        let mut l = oracle
+            .prefill_logits_reusing(&conv_a_prompt1, &oracle.export_session().unwrap(), 6)
+            .unwrap();
+        for _ in 0..2 {
+            let t = sample_token_with_history(&l, &SampleOpts::greedy(), &[], 0);
+            expected_all.push(t);
+            l = oracle.decode_logits(t).unwrap();
+        }
+        let mut l = oracle
+            .prefill_logits_reusing(
+                &conv_a_prompt3,
+                &oracle.export_session().unwrap(),
+                conv_a_prompt3.len() - 2,
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let t = sample_token_with_history(&l, &SampleOpts::greedy(), &[], 0);
+            expected_all.push(t);
+            l = oracle.decode_logits(t).unwrap();
+        }
+        let mut got_all = Vec::new();
+        got_all.extend_from_slice(&a_gen1);
+        got_all.extend_from_slice(&a_gen2);
+        got_all.extend_from_slice(&a_gen3);
+        assert_eq!(got_all, expected_all);
+    }
+
+    #[test]
+    fn redundant_capture_skip_avoids_reexport_on_exact_match() {
+        let runner = StatefulMockRunner::new(64, 512);
+        let exports = Arc::clone(&runner.exports);
+        let prefill_toks = Arc::clone(&runner.prefill_tokens);
+
+        let engine = SingleEngine::new(
+            Box::new(runner),
+            test_tokenizer(),
+            None,
+            vec![],
+            "mock".to_string(),
+        )
+        .with_prompt_cache(1 << 20);
+
+        // Request 1: stop immediately on EOS (max_tokens = 0) so live_tokens == prompt.
+        let p1 = vec![7, 8, 9, 10];
+        let _ = run_engine_req(&engine, p1.clone(), 0);
+        assert_eq!(exports.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Request 2: different prompt displaces p1. Because p1 is already in
+        // PromptCache, #1750 skips re-exporting p1 when parking it!
+        let p2 = vec![30, 31, 32];
+        let _ = run_engine_req(&engine, p2, 0);
+        assert_eq!(
+            exports.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "only p2 post-prefill should export; p1 displacement capture must be skipped"
+        );
+        assert!(engine.park_stats().redundant_captures_skipped >= 1);
+
+        // Request 3: exact repeat of p1 hits cached last_logits (0 prefill tokens)
+        // and skips post-prefill re-export (#1750).
+        let toks_before = prefill_toks.load(std::sync::atomic::Ordering::Relaxed);
+        let exp_before = exports.load(std::sync::atomic::Ordering::Relaxed);
+        let skip_before = engine.park_stats().redundant_captures_skipped;
+        let _ = run_engine_req(&engine, p1, 0);
+        assert_eq!(
+            prefill_toks.load(std::sync::atomic::Ordering::Relaxed),
+            toks_before,
+            "exact cached prompt should restore with 0 prefill tokens"
+        );
+        assert_eq!(
+            exports.load(std::sync::atomic::Ordering::Relaxed),
+            exp_before,
+            "exact cached prompt must skip redundant host export"
+        );
+        assert!(engine.park_stats().redundant_captures_skipped > skip_before);
+    }
+
+    #[test]
+    fn park_buffer_recycling_and_low_prio_prefault() {
+        let runner = StatefulMockRunner::new(64, 2048);
+        let engine = SingleEngine::new(
+            Box::new(runner),
+            test_tokenizer(),
+            None,
+            vec![],
+            "mock".to_string(),
+        );
+
+        // Pre-fault buffers asynchronously on the low-priority worker (#1751).
+        engine.prefault_park_buffers(&[2048, 2048, 2048]);
+        engine.wait_prefault();
+        assert_eq!(engine.park_buffer_pool_len(), 3);
+        let st0 = engine.park_stats();
+        assert_eq!(st0.prefault_buffers, 3);
+        assert!(st0.prefault_pages >= 6);
+
+        // Conv A -> Conv B -> Conv C -> Conv D: parks, recycles, and restores
+        // cleanly without leaks or stale buffer corruption.
+        let a1 = run_engine_req(&engine, vec![1, 2, 3], 2);
+        let b1 = run_engine_req(&engine, vec![10, 11, 12], 2);
+        let st1 = engine.park_stats();
+        assert!(
+            st1.recycled_buf_hits >= 3,
+            "first park must consume pre-faulted pool buffers"
+        );
+
+        // Displacing Conv B evicts Conv A from untiered park -> returns Conv A's
+        // buffers to the pool and immediately recycles them for Conv B.
+        let _c1 = run_engine_req(&engine, vec![20, 21, 22], 2);
+        let st2 = engine.park_stats();
+        assert!(st2.recycled_buf_returns >= 3);
+        assert!(st2.recycled_buf_hits >= 6);
+
+        // Now Conv C is parked; returning to Conv C (displacing Conv D) restores
+        // exact Conv C prefix without corruption.
+        let mut c_next = vec![20, 21, 22];
+        c_next.extend_from_slice(&_c1);
+        c_next.push(23);
+        let _d1 = run_engine_req(&engine, vec![30, 31, 32], 2);
+        let c2 = run_engine_req(&engine, c_next.clone(), 2);
+        assert_eq!(engine.park_stats().park_restores, 1);
+
+        // Verify Conv C continuation matches an unbroken oracle.
+        let mut oracle = StatefulMockRunner::new(64, 2048);
+        let mut l = oracle.prefill_logits(&[20, 21, 22]).unwrap();
+        let mut oc1 = Vec::new();
+        for _ in 0..2 {
+            let t = sample_token_with_history(&l, &SampleOpts::greedy(), &[], 0);
+            oc1.push(t);
+            l = oracle.decode_logits(t).unwrap();
+        }
+        assert_eq!(_c1, oc1);
+        let mut l = oracle
+            .prefill_logits_reusing(&c_next, &oracle.export_session().unwrap(), 5)
+            .unwrap();
+        let mut oc2 = Vec::new();
+        for _ in 0..2 {
+            let t = sample_token_with_history(&l, &SampleOpts::greedy(), &[], 0);
+            oc2.push(t);
+            l = oracle.decode_logits(t).unwrap();
+        }
+        assert_eq!(c2, oc2);
+        assert!(!a1.is_empty() && !b1.is_empty());
+        // Pool remains bounded (no unbounded buffer growth).
+        assert!(engine.park_buffer_pool_len() <= 6);
     }
 }
