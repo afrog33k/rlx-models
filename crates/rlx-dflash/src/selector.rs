@@ -578,7 +578,11 @@ impl DinkelbachConfig {
     /// the top-k candidate score row.
     pub fn step_accept_prob(&self, row: &[f32], j_0based: usize) -> f32 {
         let probs = softmax(row, 1.0);
-        let p_top1 = probs.iter().copied().fold(0.0f32, f32::max).clamp(1e-5, 1.0 - 1e-5);
+        let p_top1 = probs
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max)
+            .clamp(1e-5, 1.0 - 1e-5);
         let qsa: f32 = probs.iter().map(|&p| p * p).sum();
         let logit_p = (p_top1 / (1.0 - p_top1)).ln();
         let z = self.w_slope * logit_p
@@ -747,6 +751,249 @@ pub struct RatePruneDecision {
     pub verify_buckets: Vec<usize>,
 }
 
+/// Online per-request conditional acceptance calibrator over top1-top2 logit margins.
+///
+/// Maintains a 32-bin empirical acceptance histogram regularized toward a 2-parameter
+/// logistic prior `sigmoid(prior_w0 + prior_w1 * margin)` via damped Newton steps.
+/// Recording an `accepted` prefix of length `a` out of `draft_len` proposed tokens adds
+/// `a` positive labels and (when `a < draft_len`) one negative label at index `a`,
+/// preserving the conditional distribution `P(right_k | prefix_{0..k-1} right)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnlineAcceptCalibrator {
+    accepted: [f64; Self::BINS],
+    total: [f64; Self::BINS],
+    margin_sum: [f64; Self::BINS],
+    pub w0: f64,
+    pub w1: f64,
+    prior_w0: f64,
+    prior_w1: f64,
+    observations: f64,
+}
+
+impl Default for OnlineAcceptCalibrator {
+    fn default() -> Self {
+        Self::new(-0.5, 0.8)
+    }
+}
+
+impl OnlineAcceptCalibrator {
+    pub const BINS: usize = 32;
+    pub const BIN_WIDTH: f64 = 0.5;
+    pub const PRIOR_WEIGHT: f64 = 10.0;
+    pub const WORDS: usize = 3 * Self::BINS + 3;
+
+    pub fn new(prior_w0: f64, prior_w1: f64) -> Self {
+        let p0 = if prior_w0.is_finite() { prior_w0 } else { -0.5 };
+        let p1 = if prior_w1.is_finite() { prior_w1 } else { 0.8 };
+        Self {
+            accepted: [0.0; Self::BINS],
+            total: [0.0; Self::BINS],
+            margin_sum: [0.0; Self::BINS],
+            w0: p0,
+            w1: p1,
+            prior_w0: p0,
+            prior_w1: p1,
+            observations: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.accepted.fill(0.0);
+        self.total.fill(0.0);
+        self.margin_sum.fill(0.0);
+        self.w0 = self.prior_w0;
+        self.w1 = self.prior_w1;
+        self.observations = 0.0;
+    }
+
+    pub fn observations(&self) -> f64 {
+        self.observations
+    }
+
+    #[inline]
+    fn sigmoid(z: f64) -> f64 {
+        if z >= 0.0 {
+            1.0 / (1.0 + (-z).exp())
+        } else {
+            let ez = z.exp();
+            ez / (1.0 + ez)
+        }
+    }
+
+    #[inline]
+    fn softplus(z: f64) -> f64 {
+        if z > 0.0 {
+            z + (-z).exp().ln_1p()
+        } else {
+            z.exp().ln_1p()
+        }
+    }
+
+    #[inline]
+    fn clamp_margin(margin: f32) -> f64 {
+        if margin.is_finite() && margin > 0.0 {
+            (margin as f64).min(32.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Predicted conditional probability `P(accept | margin)`.
+    pub fn predict_prob(&self, margin: f32) -> f32 {
+        let x = Self::clamp_margin(margin);
+        Self::sigmoid(self.w0 + self.w1 * x) as f32
+    }
+
+    fn push_sample(&mut self, margin: f32, ok: bool) {
+        let m = Self::clamp_margin(margin);
+        let b = ((m / Self::BIN_WIDTH) as usize).min(Self::BINS - 1);
+        if ok {
+            self.accepted[b] += 1.0;
+        }
+        self.total[b] += 1.0;
+        self.margin_sum[b] += m;
+        self.observations += 1.0;
+    }
+
+    /// Record one verified speculative round and re-fit `(w0, w1)`.
+    pub fn observe_round(&mut self, margins: &[f32], accepted: usize) {
+        if margins.is_empty() {
+            return;
+        }
+        let n_ok = accepted.min(margins.len());
+        for &m in &margins[..n_ok] {
+            self.push_sample(m, true);
+        }
+        if accepted < margins.len() {
+            self.push_sample(margins[accepted], false);
+        }
+        self.fit();
+    }
+
+    fn loss(&self, a: f64, b: f64) -> f64 {
+        let pw = Self::PRIOR_WEIGHT / 5.0;
+        let mut l = 0.0f64;
+        for j in 0..5 {
+            let x = 2.0 * (j as f64);
+            let y_prior = Self::sigmoid(self.prior_w0 + self.prior_w1 * x);
+            let z = a + b * x;
+            l += pw * (Self::softplus(z) - y_prior * z);
+        }
+        for i in 0..Self::BINS {
+            let t = self.total[i];
+            if t > 0.0 {
+                let x = self.margin_sum[i] / t;
+                let z = a + b * x;
+                l += t * Self::softplus(z) - self.accepted[i] * z;
+            }
+        }
+        l
+    }
+
+    fn fit(&mut self) {
+        let pw = Self::PRIOR_WEIGHT / 5.0;
+        for _ in 0..4 {
+            let (mut neg_g0, mut neg_g1) = (0.0f64, 0.0f64);
+            let (mut h00, mut h01, mut h11) = (0.0f64, 0.0f64, 0.0f64);
+            let mut accum = |x: f64, y_share: f64, w: f64| {
+                let p = Self::sigmoid(self.w0 + self.w1 * x);
+                let d = w * p * (1.0 - p);
+                neg_g0 += w * (y_share - p);
+                neg_g1 += w * (y_share - p) * x;
+                h00 += d;
+                h01 += d * x;
+                h11 += d * x * x;
+            };
+            for j in 0..5 {
+                let x = 2.0 * (j as f64);
+                let y_prior = Self::sigmoid(self.prior_w0 + self.prior_w1 * x);
+                accum(x, y_prior, pw);
+            }
+            for i in 0..Self::BINS {
+                let t = self.total[i];
+                if t > 0.0 {
+                    accum(self.margin_sum[i] / t, self.accepted[i] / t, t);
+                }
+            }
+            let det = h00 * h11 - h01 * h01;
+            if !det.is_finite() || det <= 1e-12 {
+                return;
+            }
+            let d0 = (h11 * neg_g0 - h01 * neg_g1) / det;
+            let d1 = (h00 * neg_g1 - h01 * neg_g0) / det;
+            if !d0.is_finite() || !d1.is_finite() {
+                return;
+            }
+            let l0 = self.loss(self.w0, self.w1);
+            let mut step = 1.0f64;
+            while step > 1e-9 {
+                let cand_loss = self.loss(self.w0 + step * d0, self.w1 + step * d1);
+                if cand_loss.is_finite() && cand_loss <= l0 {
+                    break;
+                }
+                step *= 0.5;
+            }
+            if step <= 1e-9 {
+                return;
+            }
+            self.w0 += step * d0;
+            self.w1 += step * d1;
+        }
+    }
+
+    pub fn to_words(&self) -> Vec<f64> {
+        let mut out = Vec::with_capacity(Self::WORDS);
+        out.extend_from_slice(&self.accepted);
+        out.extend_from_slice(&self.total);
+        out.extend_from_slice(&self.margin_sum);
+        out.push(self.w0);
+        out.push(self.w1);
+        out.push(self.observations);
+        out
+    }
+
+    pub fn restore_words(&mut self, words: &[f64]) -> bool {
+        if words.len() != Self::WORDS || words.iter().any(|w| !w.is_finite()) {
+            return false;
+        }
+        self.accepted.copy_from_slice(&words[..Self::BINS]);
+        self.total
+            .copy_from_slice(&words[Self::BINS..2 * Self::BINS]);
+        self.margin_sum
+            .copy_from_slice(&words[2 * Self::BINS..3 * Self::BINS]);
+        self.w0 = words[3 * Self::BINS];
+        self.w1 = words[3 * Self::BINS + 1];
+        self.observations = words[3 * Self::BINS + 2];
+        true
+    }
+}
+
+/// Top1-minus-top2 margin of one row of candidate scores, clamped to `>= 0.0`.
+#[inline]
+pub fn row_top2_margin(row: &[f32]) -> f32 {
+    if row.len() < 2 {
+        return 0.0;
+    }
+    let mut top1 = f32::NEG_INFINITY;
+    let mut top2 = f32::NEG_INFINITY;
+    for &s in row {
+        if !s.is_finite() {
+            continue;
+        }
+        if s >= top1 {
+            top2 = top1;
+            top1 = s;
+        } else if s > top2 {
+            top2 = s;
+        }
+    }
+    if top1.is_finite() && top2.is_finite() {
+        (top1 - top2).max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// Walk the selector lattice and prune each block with [`RatePruneConfig`],
 /// returning both the truncated [`DraftBlock`]s and the selected power-of-two
 /// verify bucket `M in {1, 2, 4, 8}` (or `{1, 2, 4, 8, 16}` under burst).
@@ -759,6 +1006,33 @@ pub fn walk_lattice_rate_prune(
     max_verify_m: usize,
     rng: &mut Philox4x32,
 ) -> RatePruneDecision {
+    walk_lattice_rate_prune_calibrated(
+        lattice,
+        mode,
+        cfg,
+        cost_model,
+        past_seq,
+        max_verify_m,
+        None,
+        rng,
+    )
+    .0
+}
+
+/// [`walk_lattice_rate_prune`] with optional [`OnlineAcceptCalibrator`] overriding
+/// the static softmax probability curve and returning per-batch step margins for
+/// post-verify feedback.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_lattice_rate_prune_calibrated(
+    lattice: &SelectorLattice,
+    mode: SelectorSampling,
+    cfg: &RatePruneConfig,
+    cost_model: &VerifyCostModel,
+    past_seq: usize,
+    max_verify_m: usize,
+    calibrator: Option<&OnlineAcceptCalibrator>,
+    rng: &mut Philox4x32,
+) -> (RatePruneDecision, Vec<Vec<f32>>) {
     let (bs, block, k) = (lattice.batch, lattice.block, lattice.top_k);
     assert_eq!(
         lattice.cand_ids.len(),
@@ -773,10 +1047,12 @@ pub fn walk_lattice_rate_prune(
     let max_pos = block.min(max_verify_m.clamp(1, 16));
     let mut blocks = Vec::with_capacity(bs);
     let mut verify_buckets = Vec::with_capacity(bs);
+    let mut batch_margins = Vec::with_capacity(bs);
     let mut cond_probs = Vec::with_capacity(max_pos.saturating_sub(1));
 
     for bi in 0..bs {
         let mut blk = DraftBlock::default();
+        let mut step_margins = Vec::with_capacity(max_pos.saturating_sub(1));
         let mut predecessor = 0usize;
         cond_probs.clear();
 
@@ -784,7 +1060,8 @@ pub fn walk_lattice_rate_prune(
             let row =
                 &lattice.scores[((bi * (block - 1)) + (pos - 1)) * k * k + predecessor * k..][..k];
             let ids = &lattice.cand_ids[(bi * block + pos) * k..][..k];
-            let cal_probs = softmax(row, cfg.tau);
+            let margin = row_top2_margin(row);
+            step_margins.push(margin);
 
             let picked = match mode {
                 SelectorSampling::Greedy => argmax(row),
@@ -803,23 +1080,32 @@ pub fn walk_lattice_rate_prune(
                 }
             };
             predecessor = picked;
-            cond_probs.push(cal_probs[picked]);
+            let p_step = match calibrator {
+                Some(cal) => cal.predict_prob(margin),
+                None => softmax(row, cfg.tau)[picked],
+            };
+            cond_probs.push(p_step);
             blk.tokens.push(ids[picked]);
         }
 
         let best_k = cfg.optimal_k(&cond_probs, cost_model, past_seq);
         blk.tokens.truncate(best_k);
+        step_margins.truncate(best_k);
         if !blk.dists.is_empty() {
             blk.dists.truncate(best_k);
         }
         verify_buckets.push(verify_bucket_for_width(best_k + 1, max_verify_m));
         blocks.push(blk);
+        batch_margins.push(step_margins);
     }
 
-    RatePruneDecision {
-        blocks,
-        verify_buckets,
-    }
+    (
+        RatePruneDecision {
+            blocks,
+            verify_buckets,
+        },
+        batch_margins,
+    )
 }
 
 /// Walk the 16-slot selector lattice using Logistic Dinkelbach verify-width
@@ -1314,5 +1600,101 @@ mod tests {
             low.verify_buckets[0]
         );
         assert!(low.blocks[0].tokens.len() <= 3);
+    }
+
+    #[test]
+    fn online_calibrator_adapts_up_and_down_safely() {
+        let mut cal = OnlineAcceptCalibrator::default();
+        let p_cold = cal.predict_prob(1.0);
+        assert!((p_cold - 0.5744425).abs() < 1e-4);
+
+        // High acceptance rounds push predictions upward.
+        let high_margins = [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        for _ in 0..8 {
+            cal.observe_round(&high_margins, 7);
+        }
+        assert!(cal.predict_prob(1.0) > p_cold + 0.15);
+
+        // Low acceptance rounds push predictions back down.
+        let mut cal_low = OnlineAcceptCalibrator::default();
+        let med_margins = [2.0f32, 2.0, 2.0, 2.0];
+        for _ in 0..10 {
+            cal_low.observe_round(&med_margins, 0);
+        }
+        assert!(cal_low.predict_prob(2.0) < 0.65);
+
+        // Adversarial NaN / negative margins remain finite and bounded.
+        cal_low.observe_round(&[f32::NAN, -5.0, f32::INFINITY], 2);
+        let p_nan = cal_low.predict_prob(f32::NAN);
+        assert!(p_nan.is_finite() && (0.0..=1.0).contains(&p_nan));
+
+        // Serialization round-trip & invalid length rejection.
+        let words = cal.to_words();
+        assert_eq!(words.len(), OnlineAcceptCalibrator::WORDS);
+        let mut restored = OnlineAcceptCalibrator::default();
+        assert!(restored.restore_words(&words));
+        assert_eq!(restored, cal);
+        assert!(!restored.restore_words(&words[..10]));
+    }
+
+    #[test]
+    fn calibrated_rate_prune_adapts_verify_width_without_changing_tokens() {
+        let block = 8usize;
+        let k = 4usize;
+        let cands: Vec<u32> = (0..block * k).map(|i| (i + 100) as u32).collect();
+        // Moderate top1-top2 margin (~1.2) across all positions.
+        let mut scores = vec![0.0f32; (block - 1) * k * k];
+        for pos in 0..(block - 1) {
+            for a in 0..k {
+                scores[pos * k * k + a * k] = 1.2;
+            }
+        }
+        let lattice = SelectorLattice {
+            batch: 1,
+            block,
+            top_k: k,
+            cand_ids: cands,
+            scores,
+        };
+        let cfg = RatePruneConfig::default();
+        let stx = VerifyCostModel::strix_halo();
+        let mut rng = Philox4x32::new(11);
+
+        let mut cal_hi = OnlineAcceptCalibrator::default();
+        for _ in 0..12 {
+            cal_hi.observe_round(&[1.2; 7], 7);
+        }
+        let mut cal_lo = OnlineAcceptCalibrator::default();
+        for _ in 0..12 {
+            cal_lo.observe_round(&[1.2; 7], 0);
+        }
+
+        let (dec_hi, margins_hi) = walk_lattice_rate_prune_calibrated(
+            &lattice,
+            SelectorSampling::Greedy,
+            &cfg,
+            &stx,
+            512,
+            8,
+            Some(&cal_hi),
+            &mut rng,
+        );
+        let (dec_lo, _) = walk_lattice_rate_prune_calibrated(
+            &lattice,
+            SelectorSampling::Greedy,
+            &cfg,
+            &stx,
+            512,
+            8,
+            Some(&cal_lo),
+            &mut rng,
+        );
+        assert!(dec_hi.blocks[0].tokens.len() > dec_lo.blocks[0].tokens.len());
+        assert_eq!(margins_hi[0].len(), dec_hi.blocks[0].tokens.len());
+        // Greedy prefix tokens stay identical at overlapping positions.
+        assert_eq!(
+            &dec_hi.blocks[0].tokens[..dec_lo.blocks[0].tokens.len()],
+            dec_lo.blocks[0].tokens.as_slice()
+        );
     }
 }

@@ -1357,6 +1357,14 @@ impl Qwen4DflashRunner {
             ));
         }
 
+        let cal_u32: Vec<u32> = dflash
+            .calibrator_words
+            .iter()
+            .flat_map(|v| {
+                let b = v.to_bits();
+                [b as u32, (b >> 32) as u32]
+            })
+            .collect();
         let extra = SessionExtraState {
             tensors,
             u32_vecs: vec![
@@ -1366,6 +1374,7 @@ impl Qwen4DflashRunner {
                 ),
                 ("dflash.verbatim".to_string(), dflash.verbatim_history),
                 ("dflash.rng".to_string(), dflash.rng_words.to_vec()),
+                ("dflash.calibrator".to_string(), cal_u32),
             ],
             scalars: vec![
                 ("consumed".to_string(), n as u64),
@@ -1473,6 +1482,18 @@ impl Qwen4DflashRunner {
             };
             d_cache.push(v);
         }
+        let calibrator_words = extra
+            .u32_vecs
+            .iter()
+            .find(|(k, _)| k == "dflash.calibrator")
+            .map(|(_, v)| {
+                v.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f64::from_bits((c[0] as u64) | ((c[1] as u64) << 32)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let dflash_state = DflashDrafterState {
             n_past: d_n_past,
             kv_dim: d_kv_dim,
@@ -1481,6 +1502,7 @@ impl Qwen4DflashRunner {
             burst_in,
             burst_streak,
             rng_words,
+            calibrator_words,
         };
 
         let n_gdn = self.target.names.gdn.len();

@@ -105,6 +105,7 @@ pub use runner::{
     ReplayLoader, TargetStep,
 };
 pub use selector::{
-    RatePruneConfig, RatePruneDecision, SelectorLattice, VerifyCostModel, emit_selector_lattice,
-    verify_bucket_for_width, walk_lattice, walk_lattice_rate_prune,
+    OnlineAcceptCalibrator, RatePruneConfig, RatePruneDecision, SelectorLattice, VerifyCostModel,
+    emit_selector_lattice, verify_bucket_for_width, walk_lattice, walk_lattice_rate_prune,
+    walk_lattice_rate_prune_calibrated,
 };

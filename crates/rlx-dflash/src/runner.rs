@@ -82,9 +82,9 @@ use crate::builder::{
 };
 use crate::config::{DflashConfig, hf_to_dflash_name};
 use crate::selector::{
-    DinkelbachConfig, RatePruneConfig, SelectorLattice, SelectorSampling, VerifyCostModel,
-    verify_bucket_for_width, walk_lattice_dinkelbach_at_pos, walk_lattice_rate_prune,
-    walk_lattice_with_min_conf,
+    DinkelbachConfig, OnlineAcceptCalibrator, RatePruneConfig, SelectorLattice, SelectorSampling,
+    VerifyCostModel, row_top2_margin, verify_bucket_for_width, walk_lattice_dinkelbach_at_pos,
+    walk_lattice_rate_prune_calibrated, walk_lattice_with_min_conf,
 };
 use crate::speculate::SpecStats;
 
@@ -214,6 +214,8 @@ pub struct DrafterOptions {
     pub dinkelbach: DinkelbachConfig,
     /// TensorFold `ratePruneTree` hyperparameters.
     pub rate_prune: RatePruneConfig,
+    /// Enable online per-request logistic calibration over draft margins (`RLX_DFLASH_ONLINE_CAL=1`).
+    pub online_cal: bool,
 }
 
 impl Default for DrafterOptions {
@@ -241,6 +243,7 @@ impl Default for DrafterOptions {
             .ok()
             .is_none_or(|v| !matches!(v.trim(), "1" | "true" | "on"));
         let use_rate_prune = rlx_ir::env::flag("RLX_DFLASH_RATE_PRUNE");
+        let online_cal = rlx_ir::env::flag("RLX_DFLASH_ONLINE_CAL");
         Self {
             device: Device::Cpu,
             max_context: 4096,
@@ -256,6 +259,7 @@ impl Default for DrafterOptions {
             cost_model: VerifyCostModel::from_env(),
             dinkelbach: DinkelbachConfig::from_env(),
             rate_prune: RatePruneConfig::from_env(),
+            online_cal,
         }
     }
 }
@@ -700,6 +704,7 @@ pub struct DflashDrafterState {
     pub burst_in: bool,
     pub burst_streak: usize,
     pub rng_words: [u32; 11],
+    pub calibrator_words: Vec<f64>,
 }
 
 /// The drafter: three graphs, a KV cache, and the block-proposal step.
@@ -736,6 +741,9 @@ pub struct DflashDrafter {
     burst_state: BurstState,
     /// Rolling `k=15` prompt/history verbatim matcher.
     verbatim: VerbatimLookup,
+    /// Online logistic acceptance calibrator and most recent draft margins.
+    calibrator: OnlineAcceptCalibrator,
+    last_margins: Vec<f32>,
     max_block: usize,
 }
 
@@ -892,6 +900,8 @@ impl DflashDrafter {
             scratch,
             burst_state,
             verbatim,
+            calibrator: OnlineAcceptCalibrator::default(),
+            last_margins: Vec::new(),
             max_block,
         })
     }
@@ -975,6 +985,10 @@ impl DflashDrafter {
 
     pub fn notify_accepted(&mut self, draft_len: usize, accepted: usize) {
         self.burst_state.record(draft_len, accepted);
+        if self.opts.online_cal && !self.last_margins.is_empty() {
+            self.calibrator.observe_round(&self.last_margins, accepted);
+        }
+        self.last_margins.clear();
     }
 
     /// Power-of-two verify bucket `M in {1, 2, 4, 8}` (or up to `16` during
@@ -1014,6 +1028,8 @@ impl DflashDrafter {
         self.n_past = 0;
         self.burst_state.reset();
         self.verbatim.clear();
+        self.calibrator.reset();
+        self.last_margins.clear();
     }
 
     /// Snapshot the drafter's KV cache, `n_past`, verbatim context ring history,
@@ -1054,6 +1070,7 @@ impl DflashDrafter {
             burst_in,
             burst_streak,
             rng_words: self.rng.state_words(),
+            calibrator_words: self.calibrator.to_words(),
         })
     }
 
@@ -1102,6 +1119,12 @@ impl DflashDrafter {
         self.burst_state
             .restore_parts(state.burst_in, state.burst_streak);
         self.rng = Philox4x32::from_state_words(state.rng_words);
+        if state.calibrator_words.len() == OnlineAcceptCalibrator::WORDS {
+            let _ = self.calibrator.restore_words(&state.calibrator_words);
+        } else {
+            self.calibrator.reset();
+        }
+        self.last_margins.clear();
         true
     }
 
@@ -1292,6 +1315,7 @@ impl DflashDrafter {
             if let Some(v_draft) = self.verbatim.match_tokens(anchor, max_k)
                 && v_draft.len() >= self.opts.n_min
             {
+                self.last_margins.clear();
                 return Ok((v_draft, Vec::new()));
             }
         }
@@ -1497,36 +1521,57 @@ impl DflashDrafter {
         };
 
         let max_m = block.min(16);
-        let mut blocks = if self.opts.use_rate_prune {
-            walk_lattice_rate_prune(
+        let (mut blocks, mut step_margins) = if self.opts.use_rate_prune || self.opts.online_cal {
+            let cal = self.opts.online_cal.then_some(&self.calibrator);
+            let (dec, margins) = walk_lattice_rate_prune_calibrated(
                 &lattice,
                 self.opts.sampling,
                 &self.opts.rate_prune,
                 &self.opts.cost_model,
                 self.n_past,
                 max_m,
+                cal,
                 &mut self.rng,
-            )
-            .blocks
+            );
+            (dec.blocks, margins)
         } else if self.opts.use_dinkelbach {
-            walk_lattice_dinkelbach_at_pos(
+            let b = walk_lattice_dinkelbach_at_pos(
                 &lattice,
                 self.opts.sampling,
                 &self.opts.dinkelbach,
                 &self.opts.cost_model,
                 self.n_past,
                 &mut self.rng,
-            )
+            );
+            (b, Vec::new())
         } else {
-            walk_lattice_with_min_conf(
+            let b = walk_lattice_with_min_conf(
                 &lattice,
                 self.opts.sampling,
                 self.opts.n_min,
                 self.opts.min_conf,
                 &mut self.rng,
-            )
+            );
+            (b, Vec::new())
         };
         let b = blocks.remove(0);
+        if self.opts.online_cal {
+            self.last_margins = if !step_margins.is_empty() {
+                step_margins.remove(0)
+            } else {
+                let mut m = Vec::with_capacity(b.tokens.len());
+                let mut pred = 0usize;
+                let k = lattice.top_k;
+                for pos in 1..=b.tokens.len().min(block.saturating_sub(1)) {
+                    let row = &lattice.scores[(pos - 1) * k * k + pred * k..][..k];
+                    m.push(row_top2_margin(row));
+                    pred = rlx_runtime::search::argmax(row);
+                }
+                m
+            };
+        } else {
+            self.last_margins.clear();
+        }
         let dists = b
             .dists
             .into_iter()
@@ -2539,5 +2584,49 @@ mod tests {
         d_rocm.inject(&taps).unwrap();
         let (toks_rocm, _) = d_rocm.propose(7).unwrap();
         assert_eq!(toks_rocm, toks_cpu);
+    }
+
+    #[test]
+    fn online_cal_preserves_greedy_parity_and_session_roundtrip() {
+        let d2 = crate::config::Dflash2Config {
+            conv_kernel_size: 2,
+            conv_group_size: 2,
+            selector_rank: 4,
+            selector_top_k: 4,
+        };
+        let cfg = crate::builder::tests::cfg(Some(d2));
+        let tap_dim = cfg.fused_input_dim();
+        let mut w = crate::builder::tests::synth(&cfg);
+        let mut drafter = DflashDrafter::new(
+            cfg,
+            &mut w,
+            DrafterOptions {
+                max_context: 64,
+                min_bucket: 32,
+                online_cal: true,
+                use_rate_prune: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let taps = vec![0.05f32; 3 * tap_dim];
+        drafter.inject(&taps).unwrap();
+        let (toks1, _) = drafter.propose(7).unwrap();
+        drafter.notify_accepted(toks1.len(), toks1.len());
+        let snap = drafter.export_session_state().expect("export");
+        assert_eq!(
+            snap.calibrator_words.len(),
+            crate::selector::OnlineAcceptCalibrator::WORDS
+        );
+        let (want_toks, _) = drafter.propose(7).unwrap();
+
+        drafter.reset();
+        drafter.inject(&taps).unwrap();
+        let (cold_toks, _) = drafter.propose(7).unwrap();
+        assert!(drafter.restore_session_state(&snap));
+        let (restored_toks, _) = drafter.propose(7).unwrap();
+        assert_eq!(restored_toks, want_toks);
+        let min_len = cold_toks.len().min(restored_toks.len());
+        assert_eq!(&cold_toks[..min_len], &restored_toks[..min_len]);
     }
 }
