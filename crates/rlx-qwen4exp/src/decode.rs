@@ -1849,7 +1849,10 @@ impl DecodeSession {
                     gi += 1;
                 }
                 LayerKind::Indexed => {
-                    if include_kv && self.layout.kv_quant == KvQuantMode::F32 {
+                    if include_kv
+                        && !self.layout.gpu_lowered_qsa_kv
+                        && self.layout.kv_quant == KvQuantMode::F32
+                    {
                         let (k, val) = &self.attn[ai];
                         v.push((names.attn[ai][0].as_str(), k.as_slice()));
                         v.push((names.attn[ai][1].as_str(), val.as_slice()));
@@ -2133,7 +2136,10 @@ impl DecodeSession {
         // and the mask turns them on. Storing at `pos` rather than appending at
         // the end is what keeps the cache in position order for a future
         // indexer, even though attention itself does not need it to be.
-        if !self.layout.resident_kv && self.layout.kv_quant == KvQuantMode::F32 {
+        if !self.layout.resident_kv
+            && !self.layout.gpu_lowered_qsa_kv
+            && self.layout.kv_quant == KvQuantMode::F32
+        {
             for (li, &(off, w)) in self.layout.attn.iter().enumerate() {
                 let row = w / self.chunk;
                 let (k, v) = &mut self.attn[li];
@@ -2151,7 +2157,7 @@ impl DecodeSession {
     }
 
     fn commit_qsa_indexer(&mut self, packed: &[f32], real: usize) {
-        if !self.layout.qsa_long_ctx {
+        if !self.layout.qsa_long_ctx || self.layout.gpu_lowered_qsa_kv {
             return;
         }
         let r = self.qsa_ratio.max(1);

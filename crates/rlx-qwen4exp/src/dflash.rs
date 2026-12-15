@@ -864,6 +864,17 @@ fn resolve_dflash_paths(dflash_path: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((cfg, dflash_path.to_path_buf()))
 }
 
+fn is_env_truthy(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("on")
+    })
+}
+
+fn qwen4_dflash_burst_enabled(burst_env: Option<&str>, no_burst_env: Option<&str>) -> bool {
+    is_env_truthy(burst_env) && !is_env_truthy(no_burst_env)
+}
+
 impl Qwen4DflashRunner {
     pub fn open(
         gguf_path: impl AsRef<Path>,
@@ -923,6 +934,17 @@ impl Qwen4DflashRunner {
             host_embed: opts.host_embed,
             ..Default::default()
         };
+        // `burst_verify` (B=8->16) diverged on live ROCm greedy decode even under
+        // `RLX_DFLASH_NO_LAZY_GDN=1` and `RLX_ROCM_EXEC=eager`, whereas `B=8` matched
+        // AR bit-for-bit at AL=7.5 / 92.9% acceptance while saving ~1.5 GiB VRAM and
+        // ~80s cold graph compile; set `RLX_DFLASH_BURST=1` to opt into burst debugging.
+        let enable_burst = qwen4_dflash_burst_enabled(
+            std::env::var("RLX_DFLASH_BURST").ok().as_deref(),
+            std::env::var("RLX_DFLASH_NO_BURST").ok().as_deref(),
+        );
+        if !enable_burst {
+            drafter_opts.max_block_size = 0;
+        }
         let burst_block = drafter_opts.max_block_size.max(block_size);
         let max_chunk = if opts.prefill_chunk > 1 {
             burst_block.max(opts.prefill_chunk)
@@ -1958,5 +1980,20 @@ impl Qwen4DflashRunner {
             },
             exported,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qwen4_dflash_burst_enabled;
+
+    #[test]
+    fn qwen4_dflash_burst_defaults_off_and_respects_overrides() {
+        assert!(!qwen4_dflash_burst_enabled(None, None));
+        assert!(!qwen4_dflash_burst_enabled(Some("0"), None));
+        assert!(qwen4_dflash_burst_enabled(Some("1"), None));
+        assert!(qwen4_dflash_burst_enabled(Some("true"), None));
+        assert!(!qwen4_dflash_burst_enabled(Some("1"), Some("1")));
+        assert!(qwen4_dflash_burst_enabled(Some("1"), Some("0")));
     }
 }
