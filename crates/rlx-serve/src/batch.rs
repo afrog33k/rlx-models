@@ -548,6 +548,7 @@ impl ContinuousBatcher {
                 finish_reason: reason,
                 prompt_tokens: s.prompt_len,
                 completion_tokens: s.completion,
+                spec_stats: None,
             });
         }
         self.runner.release(sid);

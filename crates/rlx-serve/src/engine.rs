@@ -19,6 +19,7 @@ use rlx_qwen3::SampleOpts;
 use rlx_qwen3::sampling::{apply_logit_bias, sample_token_with_history, softmax_logits};
 use rlx_runtime::lm::{LmRunner, SessionExtraState, SessionSnapshot};
 use rlx_text::{ChatTemplate, StreamingDetokenizer, TokenizerHandle};
+use serde::Serialize;
 use std::sync::{Arc, Mutex, mpsc};
 
 /// A single generation request, already tokenized and mapped to rlx types.
@@ -60,6 +61,29 @@ pub struct TokenLogprob {
     pub top: Vec<(u32, f32)>,
 }
 
+/// Speculative decoding acceptance statistics for a single request.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SpecDecodeStats {
+    pub accepted_tokens: usize,
+    pub verify_steps: usize,
+    pub acceptance_length: f64,
+    pub drafted_tokens: usize,
+    pub acceptance_rate: f64,
+}
+
+/// Cumulative and last-request speculative decoding metrics for `/metrics`.
+#[derive(Debug, Clone, Default)]
+pub struct SpecMetricsSnapshot {
+    pub model: String,
+    pub requests_total: u64,
+    pub accepted_tokens_total: u64,
+    pub verify_steps_total: u64,
+    pub drafted_tokens_total: u64,
+    pub last_accepted_tokens: u64,
+    pub last_verify_steps: u64,
+    pub last_acceptance_length: f64,
+}
+
 /// One item in the generation stream.
 #[derive(Debug, Clone)]
 pub enum StreamItem {
@@ -72,6 +96,7 @@ pub enum StreamItem {
         finish_reason: FinishReason,
         prompt_tokens: usize,
         completion_tokens: usize,
+        spec_stats: Option<SpecDecodeStats>,
     },
     Error(String),
 }
@@ -254,6 +279,7 @@ fn decode_loop_tracking(
         finish_reason: finish,
         prompt_tokens,
         completion_tokens: completion,
+        spec_stats: None,
     });
     Ok(())
 }
@@ -392,6 +418,10 @@ pub trait Engine: Send + Sync {
     /// Import a raw `RLXQ4SN1` binary session snapshot into this engine's runner.
     fn import_session_wire(&self, _wire: &[u8]) -> Result<SessionImportInfo> {
         anyhow::bail!("session import is unsupported by this engine")
+    }
+    /// Speculative decoding telemetry snapshot for `/metrics`, if supported.
+    fn spec_metrics(&self) -> Option<SpecMetricsSnapshot> {
+        None
     }
 }
 

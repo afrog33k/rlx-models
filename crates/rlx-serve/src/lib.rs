@@ -22,7 +22,10 @@ pub use backend::{ModelBackend, RegistryBackend, SingleBackend};
 pub use batch::{
     BatchRunner, BatchedEngine, ContinuousBatcher, FusedBatchRunner, RunnerBatchRunner,
 };
-pub use engine::{ChatToolCall, Engine, GenRequest, SingleEngine, StreamItem, host_drivable};
+pub use engine::{
+    ChatToolCall, Engine, GenRequest, SingleEngine, SpecDecodeStats, SpecMetricsSnapshot,
+    StreamItem, host_drivable,
+};
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -84,6 +87,7 @@ pub fn build_router_with_config(backend: Arc<dyn ModelBackend>, cfg: ServeConfig
     };
     let mut router = Router::new()
         .route("/health", get(routes::health))
+        .route("/metrics", get(routes::metrics))
         .route("/v1/models", get(routes::models))
         .route("/v1/chat/completions", post(routes::chat_completions))
         .route("/v1/completions", post(routes::completions));
@@ -121,7 +125,7 @@ pub async fn serve_http(app: Router, host: &str, port: u16) -> anyhow::Result<()
         .await
         .map_err(|e| anyhow::anyhow!("binding {addr}: {e}"))?;
     eprintln!("rlx-serve listening on http://{addr}");
-    eprintln!("  GET  /health  /v1/models");
+    eprintln!("  GET  /health  /metrics  /v1/models");
     eprintln!("  POST /v1/chat/completions  /v1/completions");
     axum::serve(listener, app)
         .await

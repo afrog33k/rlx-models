@@ -36,6 +36,7 @@ pub struct EngineSpec {
     pub prefill_chunk: Option<usize>,
     pub dflash: Option<PathBuf>,
     pub cap: Option<usize>,
+    pub tap_export_dir: Option<PathBuf>,
 }
 
 impl EngineSpec {
@@ -62,6 +63,7 @@ impl EngineSpec {
             prefill_chunk: None,
             dflash: None,
             cap: None,
+            tap_export_dir: None,
         }
     }
 
@@ -263,6 +265,9 @@ fn reject_qwen4_only_flags(spec: &EngineSpec) -> Result<()> {
     }
     if spec.cap.is_some() {
         bail!("--cap is only supported for --engine qwen4exp");
+    }
+    if spec.tap_export_dir.is_some() {
+        bail!("--tap-export-dir is only supported for --engine qwen4exp --dflash");
     }
     Ok(())
 }
@@ -672,13 +677,19 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             if eos_ids.is_empty() {
                 eos_ids = default_eos_ids_for_cfg(runner.config());
             }
-            return Ok(Arc::new(Qwen4DflashEngine::new(
-                runner,
-                spec.model_id.clone(),
-                eos_ids,
-                tokenizer,
-                chat_template,
-            )));
+            return Ok(Arc::new(
+                Qwen4DflashEngine::new(
+                    runner,
+                    spec.model_id.clone(),
+                    eos_ids,
+                    tokenizer,
+                    chat_template,
+                )
+                .with_tap_export_dir(spec.tap_export_dir.clone()),
+            ));
+        }
+        if spec.tap_export_dir.is_some() {
+            bail!("--tap-export-dir requires --dflash DIR on --engine qwen4exp");
         }
         eprintln!(
             "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, ple_ram={}, host_embed={}, single_sequence={}) as {}",

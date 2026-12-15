@@ -834,6 +834,7 @@ impl DflashTarget for Qwen4DflashTarget {
 pub struct Qwen4DflashRunner {
     drafter: DflashDrafter,
     target: Qwen4DflashTarget,
+    target_layers: Vec<usize>,
     tap_shift: usize,
     capture_layers: Vec<usize>,
 }
@@ -874,6 +875,7 @@ impl Qwen4DflashRunner {
         )
         .with_context(|| format!("qwen4exp(dflash): parsing {cfg_path:?}"))?;
         let dflash_cfg = DflashConfig::from_hf_json(&dflash_json)?;
+        let target_layers = dflash_cfg.target_layers.clone();
 
         let tap_shift: usize = std::env::var("RLX_DFLASH_TAP_SHIFT")
             .ok()
@@ -1216,6 +1218,7 @@ impl Qwen4DflashRunner {
                 verify_ms: 0.0,
                 commit_ms: 0.0,
             },
+            target_layers,
             tap_shift,
             capture_layers,
         })
@@ -1692,8 +1695,26 @@ impl Qwen4DflashRunner {
         &mut self,
         prompt_ids: &[u32],
         n_new: usize,
-        mut on_token: impl FnMut(u32) -> bool,
+        on_token: impl FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, Qwen4DflashStats)> {
+        let (tokens, stats, _) =
+            self.generate_greedy_with_taps(prompt_ids, n_new, false, on_token)?;
+        Ok((tokens, stats))
+    }
+
+    /// Run greedy DFlash2 decoding and optionally capture prefill + accepted verify-step
+    /// hidden-state taps for offline export.
+    pub fn generate_greedy_with_taps(
+        &mut self,
+        prompt_ids: &[u32],
+        n_new: usize,
+        capture_taps: bool,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(
+        Vec<u32>,
+        Qwen4DflashStats,
+        Option<crate::tap_export::ExportedTaps>,
+    )> {
         if n_new == 0 {
             return Ok((
                 Vec::new(),
@@ -1713,34 +1734,96 @@ impl Qwen4DflashRunner {
                     tap_shift: self.tap_shift,
                     capture_layers: self.capture_layers.clone(),
                 },
+                None,
             ));
         }
 
         self.drafter.reset();
-        let (pre, skipped_taps) = self
-            .target
-            .prefill_impl(prompt_ids, self.target.dflash_window)?;
+        let keep_rows = if capture_taps {
+            None
+        } else {
+            self.target.dflash_window
+        };
+        let (pre, skipped_taps) = self.target.prefill_impl(prompt_ids, keep_rows)?;
         let mut anchor = pre
             .dists
             .last()
             .and_then(|d| d.ids.first().copied())
             .context("qwen4exp(dflash): prefill returned no first token")?;
 
+        let tap_dim = self.target.tap_dim();
+        let hidden = self.target.cfg.hidden_size;
+        let vocab_size = self.target.cfg.vocab_size;
+        let n_taps = self.target_layers.len();
+        let mut cap_tokens: Vec<u32> = if capture_taps {
+            prompt_ids.to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut cap_layers: Vec<Vec<f32>> = if capture_taps {
+            let mut per_layer: Vec<Vec<f32>> = (0..n_taps)
+                .map(|_| Vec::with_capacity(prompt_ids.len() * hidden))
+                .collect();
+            for row in pre.taps.chunks_exact(tap_dim) {
+                for ti in 0..n_taps {
+                    per_layer[ti].extend_from_slice(&row[ti * hidden..(ti + 1) * hidden]);
+                }
+            }
+            per_layer
+        } else {
+            Vec::new()
+        };
+
         let t_inj0 = Instant::now();
-        if skipped_taps > 0 {
-            self.drafter.skip_past(skipped_taps);
+        let (inject_slice, drafter_skip) = if capture_taps {
+            let skip = self
+                .target
+                .dflash_window
+                .map(|w| prompt_ids.len().saturating_sub(w))
+                .unwrap_or(0);
+            (&pre.taps[skip * tap_dim..], skip)
+        } else {
+            (pre.taps.as_slice(), skipped_taps)
+        };
+        if drafter_skip > 0 {
+            self.drafter.skip_past(drafter_skip);
         }
-        self.drafter.inject(&pre.taps)?;
+        self.drafter.inject(inject_slice)?;
         self.drafter.record_history(prompt_ids);
         self.drafter.record_history(&[anchor]);
         let mut inject_ms = t_inj0.elapsed().as_secs_f64() * 1e3;
         let mut draft_ms = 0.0f64;
+
+        let target_layers_ref = &self.target_layers;
+        let capture_layers_ref = &self.capture_layers;
+        let tap_shift = self.tap_shift;
+        let build_exported = |tokens: Vec<u32>, next_tok: u32, layers: Vec<Vec<f32>>| {
+            let mut target_tokens = Vec::with_capacity(tokens.len());
+            for i in 0..tokens.len() {
+                if i + 1 < tokens.len() {
+                    target_tokens.push(tokens[i + 1] as i32);
+                } else {
+                    target_tokens.push(next_tok as i32);
+                }
+            }
+            crate::tap_export::ExportedTaps {
+                target_layers: target_layers_ref.clone(),
+                capture_layers: capture_layers_ref.clone(),
+                tap_shift,
+                hidden_size: hidden,
+                vocab_size,
+                input_ids: tokens.into_iter().map(|t| t as i32).collect(),
+                target_tokens,
+                layers,
+            }
+        };
 
         let mut out = Vec::with_capacity(n_new);
         let mut stats = SpecStats::default();
         out.push(anchor);
         if !on_token(anchor) || out.len() >= n_new || self.target.consumed >= self.target.cap {
             let emitted = out.len();
+            let exported = capture_taps.then(|| build_exported(cap_tokens, anchor, cap_layers));
             return Ok((
                 out,
                 Qwen4DflashStats {
@@ -1759,6 +1842,7 @@ impl Qwen4DflashRunner {
                     tap_shift: self.tap_shift,
                     capture_layers: self.capture_layers.clone(),
                 },
+                exported,
             ));
         }
 
@@ -1797,7 +1881,15 @@ impl Qwen4DflashRunner {
             self.target.rollback(accepted)?;
 
             let inject_rows = accepted + 1;
-            let tap_dim = self.target.tap_dim();
+            if capture_taps {
+                cap_tokens.push(anchor);
+                cap_tokens.extend_from_slice(&draft[..accepted]);
+                for row in step.taps[..inject_rows * tap_dim].chunks_exact(tap_dim) {
+                    for ti in 0..n_taps {
+                        cap_layers[ti].extend_from_slice(&row[ti * hidden..(ti + 1) * hidden]);
+                    }
+                }
+            }
             let can_inject = self.drafter.n_past() + inject_rows <= self.target.cap;
             if can_inject && self.target.consumed < self.target.cap {
                 let t_i = Instant::now();
@@ -1832,6 +1924,7 @@ impl Qwen4DflashRunner {
             0.0
         };
         let emitted = out.len();
+        let exported = capture_taps.then(|| build_exported(cap_tokens, anchor, cap_layers));
         Ok((
             out,
             Qwen4DflashStats {
@@ -1850,6 +1943,7 @@ impl Qwen4DflashRunner {
                 tap_shift: self.tap_shift,
                 capture_layers: self.capture_layers.clone(),
             },
+            exported,
         ))
     }
 }

@@ -12,7 +12,8 @@ use http_body_util::BodyExt;
 use rlx_runtime::kv_cache::LayerKvCache;
 use rlx_runtime::lm::{SessionExtraState, SessionSnapshot};
 use rlx_serve::engine::{
-    ChatTurn, Engine, FinishReason, GenRequest, ModelCard, SessionImportInfo, StreamItem,
+    ChatTurn, Engine, FinishReason, GenRequest, ModelCard, SessionImportInfo, SpecDecodeStats,
+    SpecMetricsSnapshot, StreamItem,
 };
 use rlx_serve::{ServeConfig, SingleBackend, build_router, build_router_with_config};
 use std::io::{Read, Write};
@@ -52,6 +53,7 @@ impl Engine for MockEngine {
             finish_reason: FinishReason::Length,
             prompt_tokens: 3,
             completion_tokens: n,
+            spec_stats: None,
         });
     }
 }
@@ -156,6 +158,7 @@ impl Engine for ToolMockEngine {
             finish_reason: FinishReason::Stop,
             prompt_tokens: 1,
             completion_tokens: 1,
+            spec_stats: None,
         });
     }
 }
@@ -256,6 +259,7 @@ impl Engine for SessionMockEngine {
             finish_reason: FinishReason::Stop,
             prompt_tokens: 2,
             completion_tokens: 0,
+            spec_stats: None,
         });
     }
     fn export_session_wire(&self) -> anyhow::Result<Vec<u8>> {
@@ -394,4 +398,156 @@ async fn internal_session_export_import_http_loopback_bit_exact() {
 
     src_task.abort();
     dst_task.abort();
+}
+
+struct DflashMockEngine;
+
+impl Engine for DflashMockEngine {
+    fn model_cards(&self) -> Vec<ModelCard> {
+        vec![ModelCard {
+            id: "qwen4-dflash".into(),
+        }]
+    }
+    fn encode_chat(&self, _t: &[ChatTurn]) -> anyhow::Result<Vec<u32>> {
+        Ok(vec![1, 2, 3, 4])
+    }
+    fn encode_text(&self, _t: &str) -> anyhow::Result<Vec<u32>> {
+        Ok(vec![1, 2, 3, 4])
+    }
+    fn eos_ids(&self) -> Vec<u32> {
+        vec![]
+    }
+    fn decode_token(&self, id: u32) -> String {
+        format!("<{id}>")
+    }
+    fn run(&self, _req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
+        emit(StreamItem::Token {
+            id: 10,
+            text: "ok".into(),
+            logprob: None,
+        });
+        emit(StreamItem::Done {
+            finish_reason: FinishReason::Stop,
+            prompt_tokens: 4,
+            completion_tokens: 5,
+            spec_stats: Some(SpecDecodeStats {
+                accepted_tokens: 3,
+                verify_steps: 2,
+                acceptance_length: 2.5,
+                drafted_tokens: 4,
+                acceptance_rate: 0.75,
+            }),
+        });
+    }
+    fn spec_metrics(&self) -> Option<SpecMetricsSnapshot> {
+        Some(SpecMetricsSnapshot {
+            model: "qwen4-dflash".into(),
+            requests_total: 2,
+            accepted_tokens_total: 6,
+            verify_steps_total: 4,
+            drafted_tokens_total: 8,
+            last_accepted_tokens: 3,
+            last_verify_steps: 2,
+            last_acceptance_length: 2.5,
+        })
+    }
+}
+
+#[tokio::test]
+async fn dflash_spec_stats_in_usage_sse_and_metrics() {
+    let app = build_router(Arc::new(DflashMockEngine), 8);
+
+    // Non-stream usage carries spec_stats.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"qwen4-dflash","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["usage"]["accepted_tokens"], 3);
+    assert_eq!(v["usage"]["verify_steps"], 2);
+    assert_eq!(v["usage"]["acceptance_length"], 2.5);
+    assert_eq!(v["usage"]["drafted_tokens"], 4);
+    assert_eq!(v["usage"]["acceptance_rate"], 0.75);
+
+    // SSE final chunk carries usage before [DONE].
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"qwen4-dflash","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_bytes = sse_resp.into_body().collect().await.unwrap().to_bytes();
+    let sse_text = String::from_utf8(sse_bytes.to_vec()).unwrap();
+    let data_lines: Vec<&str> = sse_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .collect();
+    assert_eq!(data_lines.last().copied(), Some("[DONE]"));
+    let final_chunk: serde_json::Value =
+        serde_json::from_str(data_lines[data_lines.len() - 2]).unwrap();
+    assert_eq!(final_chunk["usage"]["accepted_tokens"], 3);
+    assert_eq!(final_chunk["usage"]["verify_steps"], 2);
+    assert_eq!(final_chunk["usage"]["acceptance_length"], 2.5);
+
+    // Non-spec MockEngine omits spec fields cleanly.
+    let plain_resp = self::app()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"mock","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let plain_v = body_json(plain_resp).await;
+    assert!(plain_v["usage"].get("accepted_tokens").is_none());
+
+    // /metrics exposes Prometheus text with all 8 metrics.
+    let m_resp = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(m_resp.status(), StatusCode::OK);
+    assert_eq!(
+        m_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let m_bytes = m_resp.into_body().collect().await.unwrap().to_bytes();
+    let m_text = String::from_utf8(m_bytes.to_vec()).unwrap();
+    for metric in [
+        "rlx_dflash_requests_total",
+        "rlx_dflash_accepted_tokens_total",
+        "rlx_dflash_verify_steps_total",
+        "rlx_dflash_drafted_tokens_total",
+        "rlx_dflash_acceptance_length",
+        "rlx_dflash_last_accepted_tokens",
+        "rlx_dflash_last_verify_steps",
+        "rlx_dflash_last_acceptance_length",
+    ] {
+        assert!(
+            m_text.contains(&format!("{metric}{{model=\"qwen4-dflash\"}}")),
+            "missing metric {metric} in:\n{m_text}"
+        );
+    }
 }

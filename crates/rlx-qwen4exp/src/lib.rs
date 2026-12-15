@@ -159,6 +159,7 @@ pub mod ple;
 pub mod rope;
 pub mod runner;
 pub mod synth;
+pub mod tap_export;
 pub mod tokenizer;
 #[cfg(feature = "vision")]
 pub mod vision;

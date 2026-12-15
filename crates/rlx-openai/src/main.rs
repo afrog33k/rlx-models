@@ -32,7 +32,7 @@ Usage:
       [--continuous-batching] [--fused] [--max-batch N] [--batch-tokens N] [--kv-bits N] \\
       [--prompt-cache-mb N] [--prefill-chunk N] \\
       [--ple-table PATH] [--ple-ram] [--host-embed] [--single-sequence] \\
-      [--dflash DIR] [--cap N] \\
+      [--dflash DIR] [--tap-export-dir DIR] [--cap N] \\
     [--engine KIND …]
 
 Kinds enabled in this build: {}
@@ -48,6 +48,9 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --single-sequence   Keep GatedDeltaNet scan state in-place on CPU/Metal/wgpu;
                       forbids reset() after the first request (qwen4exp).
   --dflash DIR        Enable DFlash2 speculative decoding using drafter dir/GGUF (qwen4exp).
+  --tap-export-dir DIR
+                      Opt-in: write prefill + accepted verify-step taps per request
+                      to DIR/<req_id>.safetensors (requires --dflash).
   --cap N             KV/sequence capacity override for qwen4exp (e.g. 2040).
   --internal-session-routes
                       Enable opt-in P/D session transfer routes
@@ -258,6 +261,17 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, bool, Vec<EngineSp
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("--dflash must follow --engine KIND"))?;
                 spec.dflash = Some(path.into());
+            }
+            "--tap-export-dir" => {
+                i += 1;
+                let path = args
+                    .get(i)
+                    .cloned()
+                    .context("--tap-export-dir requires DIR")?;
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--tap-export-dir must follow --engine KIND"))?;
+                spec.tap_export_dir = Some(path.into());
             }
             "--cap" => {
                 i += 1;

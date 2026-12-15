@@ -6,7 +6,7 @@
 //! OpenAI-compatible request/response wire types for `/v1/chat/completions`,
 //! `/v1/completions`, and `/v1/models`.
 
-use crate::engine::{ChatTurn, TokenLogprob};
+use crate::engine::{ChatTurn, SpecDecodeStats, TokenLogprob};
 use crate::sampling_map::SamplingParams;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -194,6 +194,50 @@ pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_steps: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance_length: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drafted_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance_rate: Option<f64>,
+}
+
+impl Usage {
+    pub fn basic(prompt_tokens: usize, completion_tokens: usize) -> Self {
+        Self::with_spec(prompt_tokens, completion_tokens, None)
+    }
+
+    pub fn with_spec(
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        spec_stats: Option<SpecDecodeStats>,
+    ) -> Self {
+        let (accepted_tokens, verify_steps, acceptance_length, drafted_tokens, acceptance_rate) =
+            match spec_stats {
+                Some(s) => (
+                    Some(s.accepted_tokens),
+                    Some(s.verify_steps),
+                    Some(s.acceptance_length),
+                    Some(s.drafted_tokens),
+                    Some(s.acceptance_rate),
+                ),
+                None => (None, None, None, None, None),
+            };
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+            accepted_tokens,
+            verify_steps,
+            acceptance_length,
+            drafted_tokens,
+            acceptance_rate,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -335,6 +379,8 @@ pub struct ChatCompletionChunk {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChatChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 // completions (legacy)

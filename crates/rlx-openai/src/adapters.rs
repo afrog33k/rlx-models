@@ -87,11 +87,15 @@ pub mod qwen4exp {
     use rlx_runtime::LmRunner;
     use rlx_runtime::lm::SessionSnapshot;
     use rlx_serve::engine::{
-        ChatTurn, Engine, FinishReason, GenRequest, ModelCard, SessionImportInfo, StreamItem,
+        ChatTurn, Engine, FinishReason, GenRequest, ModelCard, SessionImportInfo, SpecDecodeStats,
+        SpecMetricsSnapshot, StreamItem,
     };
     use rlx_serve::stop;
     use rlx_text::{ChatTemplate, StreamingDetokenizer, TokenizerHandle};
+    use std::path::PathBuf;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     const QWEN4_FALLBACK_TEMPLATE: &str = concat!(
         "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n",
@@ -227,6 +231,9 @@ pub mod qwen4exp {
         eos_ids: Vec<u32>,
         tokenizer: TokenizerHandle,
         chat_template: Option<ChatTemplate>,
+        metrics: Mutex<SpecMetricsSnapshot>,
+        tap_export_dir: Option<PathBuf>,
+        tap_seq: AtomicU64,
     }
 
     impl Qwen4DflashEngine {
@@ -237,13 +244,25 @@ pub mod qwen4exp {
             tokenizer: TokenizerHandle,
             chat_template: Option<ChatTemplate>,
         ) -> Self {
+            let metrics = SpecMetricsSnapshot {
+                model: model_id.clone(),
+                ..Default::default()
+            };
             Self {
                 runner: Mutex::new(runner),
                 model_id,
                 eos_ids,
                 tokenizer,
                 chat_template,
+                metrics: Mutex::new(metrics),
+                tap_export_dir: None,
+                tap_seq: AtomicU64::new(0),
             }
+        }
+
+        pub fn with_tap_export_dir(mut self, dir: Option<PathBuf>) -> Self {
+            self.tap_export_dir = dir;
+            self
         }
     }
 
@@ -302,61 +321,106 @@ pub mod qwen4exp {
             let mut client_disconnected = false;
             let mut err_msg: Option<String> = None;
 
-            let res = runner.generate_greedy(&req.prompt_ids, req.max_tokens, |tok| {
-                if req.stop_ids.contains(&tok) {
-                    finish = FinishReason::Stop;
-                    return false;
-                }
-                let delta = match detok.push(tok) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        err_msg = Some(e.to_string());
+            let capture_taps = self.tap_export_dir.is_some();
+            let res = runner.generate_greedy_with_taps(
+                &req.prompt_ids,
+                req.max_tokens,
+                capture_taps,
+                |tok| {
+                    if req.stop_ids.contains(&tok) {
+                        finish = FinishReason::Stop;
                         return false;
                     }
-                };
-                completion += 1;
-                let candidate = format!("{emitted}{delta}");
-                if let Some(cut) = stop::first_stop(&candidate, &req.stop_strings) {
-                    let start = emitted.len().min(cut);
-                    let visible = &candidate[start..cut];
-                    if !visible.is_empty()
-                        && !emit(StreamItem::Token {
-                            id: tok,
-                            text: visible.to_string(),
-                            logprob: None,
-                        })
-                    {
+                    let delta = match detok.push(tok) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            err_msg = Some(e.to_string());
+                            return false;
+                        }
+                    };
+                    completion += 1;
+                    let candidate = format!("{emitted}{delta}");
+                    if let Some(cut) = stop::first_stop(&candidate, &req.stop_strings) {
+                        let start = emitted.len().min(cut);
+                        let visible = &candidate[start..cut];
+                        if !visible.is_empty()
+                            && !emit(StreamItem::Token {
+                                id: tok,
+                                text: visible.to_string(),
+                                logprob: None,
+                            })
+                        {
+                            client_disconnected = true;
+                            return false;
+                        }
+                        finish = FinishReason::Stop;
+                        return false;
+                    }
+                    if !emit(StreamItem::Token {
+                        id: tok,
+                        text: delta,
+                        logprob: None,
+                    }) {
                         client_disconnected = true;
                         return false;
                     }
-                    finish = FinishReason::Stop;
-                    return false;
-                }
-                if !emit(StreamItem::Token {
-                    id: tok,
-                    text: delta,
-                    logprob: None,
-                }) {
-                    client_disconnected = true;
-                    return false;
-                }
-                emitted = candidate;
-                true
-            });
+                    emitted = candidate;
+                    true
+                },
+            );
 
             if let Some(e) = err_msg {
                 emit(StreamItem::Error(e));
                 return;
             }
-            if let Err(e) = res {
-                emit(StreamItem::Error(e.to_string()));
-                return;
+            let (_tokens, dflash_stats, exported_taps) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    emit(StreamItem::Error(e.to_string()));
+                    return;
+                }
+            };
+            {
+                let mut m = self.metrics.lock().expect("dflash metrics mutex poisoned");
+                m.requests_total += 1;
+                m.accepted_tokens_total += dflash_stats.accepted as u64;
+                m.verify_steps_total += dflash_stats.rounds as u64;
+                m.drafted_tokens_total += dflash_stats.drafted as u64;
+                m.last_accepted_tokens = dflash_stats.accepted as u64;
+                m.last_verify_steps = dflash_stats.rounds as u64;
+                m.last_acceptance_length = dflash_stats.al;
+            }
+            if let (Some(dir), Some(taps)) = (&self.tap_export_dir, exported_taps) {
+                let seq = self.tap_seq.fetch_add(1, Ordering::Relaxed);
+                let ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let out_path = dir.join(format!("req-{ms}-{seq:06}.safetensors"));
+                if let Err(e) = taps.write_safetensors(
+                    &out_path,
+                    rlx_qwen4exp::tap_export::TapDtype::Bf16,
+                    &self.model_id,
+                ) {
+                    emit(StreamItem::Error(format!(
+                        "tap export {}: {e}",
+                        out_path.display()
+                    )));
+                    return;
+                }
             }
             if !client_disconnected {
                 emit(StreamItem::Done {
                     finish_reason: finish,
                     prompt_tokens,
                     completion_tokens: completion,
+                    spec_stats: Some(SpecDecodeStats {
+                        accepted_tokens: dflash_stats.accepted,
+                        verify_steps: dflash_stats.rounds,
+                        acceptance_length: dflash_stats.al,
+                        drafted_tokens: dflash_stats.drafted,
+                        acceptance_rate: dflash_stats.acceptance_rate,
+                    }),
                 });
             }
         }
@@ -385,6 +449,15 @@ pub mod qwen4exp {
                 past_len,
                 wire_bytes: wire.len(),
             })
+        }
+
+        fn spec_metrics(&self) -> Option<SpecMetricsSnapshot> {
+            Some(
+                self.metrics
+                    .lock()
+                    .expect("dflash metrics mutex poisoned")
+                    .clone(),
+            )
         }
     }
 
