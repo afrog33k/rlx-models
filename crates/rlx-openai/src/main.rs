@@ -32,7 +32,7 @@ Usage:
       [--continuous-batching] [--fused] [--max-batch N] [--batch-tokens N] [--kv-bits N] \\
       [--prompt-cache-mb N] [--prefill-chunk N] \\
       [--ple-table PATH] [--ple-ram] [--host-embed] [--single-sequence] \\
-      [--dflash DIR] [--tap-export-dir DIR] [--cap N] \\
+      [--dflash DIR] [--tap-export-dir DIR] [--cap N] [--qsa-long-ctx] \\
     [--engine KIND …]
 
 Kinds enabled in this build: {}
@@ -51,7 +51,9 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --tap-export-dir DIR
                       Opt-in: write prefill + accepted verify-step taps per request
                       to DIR/<req_id>.safetensors (requires --dflash).
-  --cap N             KV/sequence capacity override for qwen4exp (e.g. 2040).
+  --cap N             KV/sequence capacity override for qwen4exp (e.g. 2040, 16384, 32768).
+  --qsa-long-ctx      Force position-ordered long-context QSA cache for cap > 2048 (qwen4exp;
+                      also enabled automatically when --cap exceeds the QSA budget).
   --internal-session-routes
                       Enable opt-in P/D session transfer routes
                       (/v1/internal/session/export, /v1/internal/session/import).
@@ -288,6 +290,12 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, bool, Vec<EngineSp
                     .ok_or_else(|| anyhow::anyhow!("--cap must follow --engine KIND"))?;
                 spec.cap = Some(n);
             }
+            "--qsa-long-ctx" => {
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--qsa-long-ctx must follow --engine KIND"))?;
+                spec.qsa_long_ctx = true;
+            }
             "--prefill-chunk" => {
                 i += 1;
                 let n: usize = args
@@ -384,6 +392,34 @@ mod tests {
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].dflash.as_deref(), Some(Path::new("/tmp/dflash2")));
         assert_eq!(specs[0].cap, Some(2040));
+        assert_eq!(specs[0].prefill_chunk, Some(64));
+        assert!(!specs[0].qsa_long_ctx);
+        assert_eq!(specs[0].kv_bits, 0);
+    }
+
+    #[test]
+    fn parse_args_wires_qsa_long_ctx_and_kv_bits() {
+        let args: Vec<String> = [
+            "--engine",
+            "qwen4exp",
+            "--weights",
+            "/tmp/qwen4.gguf",
+            "--cap",
+            "16384",
+            "--kv-bits",
+            "8",
+            "--qsa-long-ctx",
+            "--prefill-chunk",
+            "64",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let (_, _, _, _, specs) = parse_args(&args).expect("parse_args should succeed");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].cap, Some(16384));
+        assert_eq!(specs[0].kv_bits, 8);
+        assert!(specs[0].qsa_long_ctx);
         assert_eq!(specs[0].prefill_chunk, Some(64));
     }
 }

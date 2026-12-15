@@ -1004,14 +1004,20 @@ mod tests {
         let payload = &bytes[8 + header_len..];
         assert_eq!(payload.len(), 20);
         let got_ids: Vec<i32> = payload[..12]
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(i32::from_le_bytes)
             .collect();
         assert_eq!(got_ids, ids);
 
         let got_bf16: Vec<u16> = payload[12..20]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         let want_bf16: Vec<u16> = floats.iter().copied().map(f32_to_bf16_bits).collect();
         assert_eq!(got_bf16, want_bf16);

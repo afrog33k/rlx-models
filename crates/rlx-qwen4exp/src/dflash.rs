@@ -489,6 +489,8 @@ impl Qwen4DflashTarget {
         self.session.set_real_len(real)?;
         if self.session.layout.gpu_lowered_qsa_kv {
             self.session.prepare_qsa_gpu_ctrl(&self.cfg)?;
+        } else if self.session.layout.qsa_long_ctx {
+            self.session.prepare_qsa_step(&self.cfg)?;
         }
 
         let mut inputs: Vec<(&str, &[f32])> = vec![
@@ -642,6 +644,8 @@ impl Qwen4DflashTarget {
                     self.session.set_real_len(real)?;
                     if gpu_qsa_kv {
                         self.session.prepare_qsa_gpu_ctrl(&self.cfg)?;
+                    } else if prefill_layout.qsa_long_ctx {
+                        self.session.prepare_qsa_step(&self.cfg)?;
                     }
                     let last_row_buf = [(real - 1) as f32];
 
@@ -1259,12 +1263,17 @@ impl Qwen4DflashRunner {
         self.target.consumed = 0;
         self.target.tokens.clear();
         self.target.handles_bound = false;
+        self.target.kv_handles_bound = false;
+        self.target.prefill_handles_prepared = false;
         self.target.active_verify_is_burst = false;
         self.target.gdn_conv_write = self.target.cfg.ssm_conv_kernel - 1;
         self.target.gdn_state_base = 0;
         self.target.gdn_unflushed = 0;
         self.target.gdn_ring_ctrl = [0.0; 5];
         self.target.last_step = None;
+        self.target.prefill_ms = 0.0;
+        self.target.verify_ms = 0.0;
+        self.target.commit_ms = 0.0;
         Ok(())
     }
 
@@ -1273,7 +1282,11 @@ impl Qwen4DflashRunner {
     /// into a [`SessionSnapshot`], reusing `recycle` buffers when provided.
     pub fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
         let t = &self.target;
-        if t.consumed == 0 || t.tokens.len() != t.consumed {
+        if t.consumed == 0
+            || t.tokens.len() != t.consumed
+            || t.verify_layout.kv_quant != KvQuantMode::F32
+            || t.verify_layout.qsa_long_ctx
+        {
             return None;
         }
         let active_graph = if t.active_verify_is_burst {
