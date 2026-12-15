@@ -32,7 +32,7 @@ Usage:
       [--continuous-batching] [--fused] [--max-batch N] [--batch-tokens N] [--kv-bits N] \\
       [--prompt-cache-mb N] [--prefill-chunk N] \\
       [--ple-table PATH] [--ple-ram] [--host-embed] [--single-sequence] \\
-      [--dflash DIR] [--tap-export-dir DIR] [--cap N] [--qsa-long-ctx] \\
+      [--mmproj PATH] [--dflash DIR] [--tap-export-dir DIR] [--cap N] [--qsa-long-ctx] \\
     [--engine KIND …]
 
 Kinds enabled in this build: {}
@@ -48,6 +48,7 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --single-sequence   Keep GatedDeltaNet scan state in-place on CPU/Metal/wgpu;
                       forbids reset() after the first request (qwen4exp).
   --dflash DIR        Enable DFlash2 speculative decoding using drafter dir/GGUF (qwen4exp).
+  --mmproj PATH       Vision projector GGUF path (qwen4exp multimodal; implies --host-embed).
   --tap-export-dir DIR
                       Opt-in: write prefill + accepted verify-step taps per request
                       to DIR/<req_id>.safetensors (requires --dflash).
@@ -264,6 +265,14 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, bool, Vec<EngineSp
                     .ok_or_else(|| anyhow::anyhow!("--dflash must follow --engine KIND"))?;
                 spec.dflash = Some(path.into());
             }
+            "--mmproj" => {
+                i += 1;
+                let path = args.get(i).cloned().context("--mmproj requires PATH")?;
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--mmproj must follow --engine KIND"))?;
+                spec.mmproj = Some(path.into());
+            }
             "--tap-export-dir" => {
                 i += 1;
                 let path = args
@@ -380,6 +389,8 @@ mod tests {
             "/tmp/qwen4.gguf",
             "--dflash",
             "/tmp/dflash2",
+            "--mmproj",
+            "/tmp/mmproj-F16.gguf",
             "--cap",
             "2040",
             "--prefill-chunk",
@@ -391,6 +402,10 @@ mod tests {
         let (_, _, _, _, specs) = parse_args(&args).expect("parse_args should succeed");
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].dflash.as_deref(), Some(Path::new("/tmp/dflash2")));
+        assert_eq!(
+            specs[0].mmproj.as_deref(),
+            Some(Path::new("/tmp/mmproj-F16.gguf"))
+        );
         assert_eq!(specs[0].cap, Some(2040));
         assert_eq!(specs[0].prefill_chunk, Some(64));
         assert!(!specs[0].qsa_long_ctx);

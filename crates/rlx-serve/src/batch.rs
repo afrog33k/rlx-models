@@ -724,6 +724,7 @@ mod tests {
             stop_ids: vec![eos],
             stop_strings: vec![],
             want_logprobs: None,
+            json_schema: None,
         }
     }
 

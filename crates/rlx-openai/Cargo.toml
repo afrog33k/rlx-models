@@ -38,7 +38,7 @@ llama32 = ["dep:rlx-llama32"]
 lfm = ["dep:rlx-lfm"]
 kimi-k3 = ["dep:rlx-kimi-k3"]
 inkling2 = ["dep:rlx-inkling"]
-qwen4exp = ["dep:rlx-qwen4exp"]
+qwen4exp = ["dep:rlx-qwen4exp", "rlx-qwen4exp/vision"]
 # All chat LM engines known to this binary.
 all-engines = [
     "laguna",

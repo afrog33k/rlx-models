@@ -88,7 +88,9 @@ struct Qwen4DflashTarget {
     ple_modules: Vec<usize>,
     ple_hashes: Vec<PleHash>,
     embed_host: Option<Arc<Vec<f32>>>,
+    device: rlx_runtime::Device,
     consumed: usize,
+    mrope_pos: usize,
     tokens: Vec<u32>,
     handles_bound: bool,
     kv_handles_bound: bool,
@@ -433,10 +435,23 @@ impl Qwen4DflashTarget {
         self.session.advance_resident(committed)?;
         self.tokens.extend_from_slice(committed);
         self.consumed += commit;
+        self.mrope_pos += commit;
+        self.session
+            .set_mrope_delta(self.consumed.saturating_sub(self.mrope_pos));
         Ok(())
     }
 
     fn run_verify_chunk(&mut self, batch: &[u32]) -> Result<(Vec<f32>, Vec<f32>, bool)> {
+        self.run_verify_chunk_batch(batch, None, None, None)
+    }
+
+    fn run_verify_chunk_batch(
+        &mut self,
+        batch: &[u32],
+        ple_toks_override: Option<&[u32]>,
+        host_embeds_override: Option<&[f32]>,
+        positions_override: Option<&[[usize; 4]]>,
+    ) -> Result<(Vec<f32>, Vec<f32>, bool)> {
         let real = batch.len();
         let max_chunk = self
             .burst_verify
@@ -463,15 +478,37 @@ impl Qwen4DflashTarget {
             self.block_size
         };
         self.verify_toks[..active_chunk].fill(self.cfg.ple_eos_token_id);
-        self.verify_toks[..real].copy_from_slice(batch);
+        match ple_toks_override {
+            Some(ple_src) => self.verify_toks[..real].copy_from_slice(&ple_src[..real]),
+            None => self.verify_toks[..real].copy_from_slice(batch),
+        }
         for (dst, &src) in self.verify_ids[..active_chunk]
             .iter_mut()
             .zip(self.verify_toks[..active_chunk].iter())
         {
             *dst = src as f32;
         }
-        for (i, pos_slot) in self.verify_pos[..active_chunk].iter_mut().enumerate() {
-            *pos_slot = text_section_pos(start_pos + i);
+        match positions_override {
+            Some(pos_slice) => {
+                self.session
+                    .record_mrope_positions(start_pos, &pos_slice[..real]);
+                let pad_base = pos_slice
+                    .last()
+                    .map(|p| p[0] + 1)
+                    .unwrap_or(self.mrope_pos);
+                for (i, pos_slot) in self.verify_pos[..active_chunk].iter_mut().enumerate() {
+                    *pos_slot = if i < real {
+                        pos_slice[i]
+                    } else {
+                        text_section_pos(pad_base + (i - real))
+                    };
+                }
+            }
+            None => {
+                for (i, pos_slot) in self.verify_pos[..active_chunk].iter_mut().enumerate() {
+                    *pos_slot = text_section_pos(self.mrope_pos + i);
+                }
+            }
         }
         let (cos, sin) = mrope_tables(
             &self.cfg,
@@ -480,12 +517,20 @@ impl Qwen4DflashTarget {
         );
         let toks_copy = self.verify_toks[..active_chunk].to_vec();
         let ple_bufs = self.ple_inputs(&toks_copy)?;
-        let host_embeds = host_embeds_for(
-            self.embed_host.as_deref().map(Vec::as_slice),
-            self.cfg.vocab_size,
-            self.cfg.hidden_size,
-            &toks_copy,
-        );
+        let host_embeds = match host_embeds_override {
+            Some(embs) => {
+                let hidden = self.cfg.hidden_size;
+                let mut buf = vec![0.0f32; active_chunk * hidden];
+                buf[..real * hidden].copy_from_slice(&embs[..real * hidden]);
+                Some(buf)
+            }
+            None => host_embeds_for(
+                self.embed_host.as_deref().map(Vec::as_slice),
+                self.cfg.vocab_size,
+                self.cfg.hidden_size,
+                &toks_copy,
+            ),
+        };
         self.session.set_real_len(real)?;
         if self.session.layout.gpu_lowered_qsa_kv {
             self.session.prepare_qsa_gpu_ctrl(&self.cfg)?;
@@ -558,10 +603,30 @@ impl Qwen4DflashTarget {
     }
 }
 
+struct DflashMultimodalPrefill<'a> {
+    inputs_embeds: &'a [f32],
+    ple_token_ids: &'a [u32],
+    section_positions: &'a [[usize; 4]],
+    next_mrope_pos: usize,
+    image_spans: Vec<(usize, usize)>,
+}
+
 impl Qwen4DflashTarget {
     fn prefill_impl(
         &mut self,
         prompt: &[u32],
+        keep_tail_rows: Option<usize>,
+    ) -> Result<(TargetStep, usize)> {
+        self.prefill_batch_impl(prompt, None, None, None, None, keep_tail_rows)
+    }
+
+    fn prefill_batch_impl(
+        &mut self,
+        prompt: &[u32],
+        host_embeds_all: Option<&[f32]>,
+        ple_tokens_all: Option<&[u32]>,
+        sections_all: Option<&[[usize; 4]]>,
+        next_mrope_pos: Option<usize>,
         keep_tail_rows: Option<usize>,
     ) -> Result<(TargetStep, usize)> {
         if prompt.is_empty() {
@@ -628,19 +693,51 @@ impl Qwen4DflashTarget {
                 while at < prompt.len() {
                     let real = (prompt.len() - at).min(chunk);
                     let mut toks = vec![self.cfg.ple_eos_token_id; chunk];
-                    toks[..real].copy_from_slice(&prompt[at..at + real]);
+                    match ple_tokens_all {
+                        Some(ple_src) => toks[..real].copy_from_slice(&ple_src[at..at + real]),
+                        None => toks[..real].copy_from_slice(&prompt[at..at + real]),
+                    }
                     let ids: Vec<f32> = toks.iter().map(|&t| t as f32).collect();
                     let pos = self.session.position();
-                    let positions: Vec<[usize; 4]> =
-                        (0..chunk).map(|i| text_section_pos(pos + i)).collect();
+                    let positions: Vec<[usize; 4]> = match sections_all {
+                        Some(sec_all) => {
+                            let sec_slice = &sec_all[at..at + real];
+                            self.session.record_mrope_positions(pos, sec_slice);
+                            let pad_base = sec_slice
+                                .last()
+                                .map(|p| p[0] + 1)
+                                .unwrap_or(self.mrope_pos);
+                            (0..chunk)
+                                .map(|i| {
+                                    if i < real {
+                                        sec_slice[i]
+                                    } else {
+                                        text_section_pos(pad_base + (i - real))
+                                    }
+                                })
+                                .collect()
+                        }
+                        None => (0..chunk)
+                            .map(|i| text_section_pos(self.mrope_pos + i))
+                            .collect(),
+                    };
                     let (cos, sin) = mrope_tables(&self.cfg, chunk, Some(&positions));
                     let ple_bufs = self.ple_inputs(&toks)?;
-                    let host_embeds = host_embeds_for(
-                        self.embed_host.as_deref().map(Vec::as_slice),
-                        self.cfg.vocab_size,
-                        self.cfg.hidden_size,
-                        &toks,
-                    );
+                    let hidden = self.cfg.hidden_size;
+                    let host_embeds = match host_embeds_all {
+                        Some(all_embs) => {
+                            let mut buf = vec![0.0f32; chunk * hidden];
+                            buf[..real * hidden]
+                                .copy_from_slice(&all_embs[at * hidden..(at + real) * hidden]);
+                            Some(buf)
+                        }
+                        None => host_embeds_for(
+                            self.embed_host.as_deref().map(Vec::as_slice),
+                            self.cfg.vocab_size,
+                            hidden,
+                            &toks,
+                        ),
+                    };
                     self.session.set_real_len(real)?;
                     if gpu_qsa_kv {
                         self.session.prepare_qsa_gpu_ctrl(&self.cfg)?;
@@ -687,7 +784,7 @@ impl Qwen4DflashTarget {
                     for &t in &toks[..real] {
                         self.session.push_token(t);
                     }
-                    self.tokens.extend_from_slice(&toks[..real]);
+                    self.tokens.extend_from_slice(&prompt[at..at + real]);
                     let chunk_end = at + real;
                     if chunk_end > keep_start {
                         let s_tok = keep_start.saturating_sub(at);
@@ -696,7 +793,15 @@ impl Qwen4DflashTarget {
                         );
                     }
                     self.consumed += real;
+                    if sections_all.is_none() {
+                        self.mrope_pos += real;
+                    }
                     at += real;
+                }
+                if let Some(next_m) = next_mrope_pos {
+                    self.mrope_pos = next_m;
+                    self.session
+                        .set_mrope_delta(self.consumed.saturating_sub(self.mrope_pos));
                 }
                 Ok(())
             })();
@@ -740,12 +845,17 @@ impl Qwen4DflashTarget {
             self.bind_resident_handles()?;
             first_tok = argmax_u32(&last_logits);
         } else {
+            let hidden = self.cfg.hidden_size;
             let mut at = 0usize;
             while at < prompt.len() {
                 let real = (prompt.len() - at).min(self.block_size);
                 let batch = &prompt[at..at + real];
                 let start_pos = self.session.position();
-                let (logits_or_toks, taps, argmax_logits) = self.run_verify_chunk(batch)?;
+                let ple_slice = ple_tokens_all.map(|p| &p[at..at + real]);
+                let emb_slice = host_embeds_all.map(|e| &e[at * hidden..(at + real) * hidden]);
+                let pos_slice = sections_all.map(|s| &s[at..at + real]);
+                let (logits_or_toks, taps, argmax_logits) =
+                    self.run_verify_chunk_batch(batch, ple_slice, emb_slice, pos_slice)?;
                 if argmax_logits {
                     first_tok = logits_or_toks[real - 1] as u32;
                 } else {
@@ -761,6 +871,11 @@ impl Qwen4DflashTarget {
                         .extend_from_slice(&taps[s_tok * self.tap_width..real * self.tap_width]);
                 }
                 at += real;
+            }
+            if let Some(next_m) = next_mrope_pos {
+                self.mrope_pos = next_m;
+                self.session
+                    .set_mrope_delta(self.consumed.saturating_sub(self.mrope_pos));
             }
         }
         self.prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -1226,7 +1341,9 @@ impl Qwen4DflashRunner {
                 ple_modules,
                 ple_hashes,
                 embed_host,
+                device: opts.device,
                 consumed: 0,
+                mrope_pos: 0,
                 tokens: Vec::new(),
                 handles_bound: false,
                 kv_handles_bound: false,
@@ -1258,6 +1375,18 @@ impl Qwen4DflashRunner {
         self.target.consumed
     }
 
+    pub fn mrope_position(&self) -> usize {
+        self.target.mrope_pos
+    }
+
+    pub fn device(&self) -> rlx_runtime::Device {
+        self.target.device
+    }
+
+    pub fn has_host_embed(&self) -> bool {
+        self.target.embed_host.is_some()
+    }
+
     /// Clear target and drafter caches so the next prefill starts a fresh sequence.
     pub fn reset(&mut self) -> Result<()> {
         self.drafter.reset();
@@ -1283,6 +1412,7 @@ impl Qwen4DflashRunner {
             session_chunk,
         );
         self.target.consumed = 0;
+        self.target.mrope_pos = 0;
         self.target.tokens.clear();
         self.target.handles_bound = false;
         self.target.kv_handles_bound = false;
@@ -1416,6 +1546,7 @@ impl Qwen4DflashRunner {
             ],
             scalars: vec![
                 ("consumed".to_string(), n as u64),
+                ("mrope_pos".to_string(), t.mrope_pos as u64),
                 ("handles_bound".to_string(), u64::from(t.handles_bound)),
                 ("gdn_conv_write".to_string(), t.gdn_conv_write as u64),
                 ("gdn_state_base".to_string(), t.gdn_state_base as u64),
@@ -1633,7 +1764,12 @@ impl Qwen4DflashRunner {
         if let Some(rows) = self.target.ple.as_mut() {
             rows.reset_prefetch();
         }
+        let mrope_pos = scalar("mrope_pos").unwrap_or(n as u64) as usize;
+        self.target
+            .session
+            .set_mrope_delta(n.saturating_sub(mrope_pos));
         self.target.consumed = n;
+        self.target.mrope_pos = mrope_pos;
         self.target.tokens.clone_from(&snap.tokens);
         self.target.last_step = None;
         self.target.active_verify_is_burst = false;
@@ -1744,6 +1880,69 @@ impl Qwen4DflashRunner {
         prompt_ids: &[u32],
         n_new: usize,
         capture_taps: bool,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(
+        Vec<u32>,
+        Qwen4DflashStats,
+        Option<crate::tap_export::ExportedTaps>,
+    )> {
+        self.generate_greedy_with_taps_inner(prompt_ids, None, n_new, capture_taps, on_token)
+    }
+
+    /// Generate up to `n_new` tokens greedily from a multimodal prompt using
+    /// DFlash2 speculative decoding. Image spans must be sorted, disjoint, and
+    /// built from `embed_host` (`RunnerOptions::host_embed(true)`).
+    #[cfg(feature = "vision")]
+    pub fn generate_greedy_multimodal(
+        &mut self,
+        prompt_ids: &[u32],
+        images: &[crate::vision::ImageSpan<'_>],
+        n_new: usize,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, Qwen4DflashStats)> {
+        if images.is_empty() {
+            return self.generate_greedy(prompt_ids, n_new, on_token);
+        }
+        if n_new == 0 {
+            let (out, stats, _) =
+                self.generate_greedy_with_taps_inner(prompt_ids, None, 0, false, on_token)?;
+            return Ok((out, stats));
+        }
+        let embed_table = self.target.embed_host.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "qwen4exp(dflash): multimodal prefill requires RunnerOptions::host_embed(true)"
+            )
+        })?;
+        let (batch, next_mrope) = crate::vision::assemble_multimodal_at(
+            &self.target.cfg,
+            prompt_ids,
+            embed_table.as_slice(),
+            images,
+            self.target.mrope_pos,
+        )?;
+        let image_spans = images.iter().map(|s| (s.start, s.n_tokens())).collect();
+        let (out, stats, _) = self.generate_greedy_with_taps_inner(
+            prompt_ids,
+            Some(DflashMultimodalPrefill {
+                inputs_embeds: &batch.inputs_embeds,
+                ple_token_ids: &batch.ple_token_ids,
+                section_positions: &batch.section_positions,
+                next_mrope_pos: next_mrope,
+                image_spans,
+            }),
+            n_new,
+            false,
+            on_token,
+        )?;
+        Ok((out, stats))
+    }
+
+    fn generate_greedy_with_taps_inner(
+        &mut self,
+        prompt_ids: &[u32],
+        multimodal: Option<DflashMultimodalPrefill<'_>>,
+        n_new: usize,
+        capture_taps: bool,
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<(
         Vec<u32>,
@@ -1779,7 +1978,17 @@ impl Qwen4DflashRunner {
         } else {
             self.target.dflash_window
         };
-        let (pre, skipped_taps) = self.target.prefill_impl(prompt_ids, keep_rows)?;
+        let (pre, skipped_taps) = match multimodal.as_ref() {
+            Some(mm) => self.target.prefill_batch_impl(
+                prompt_ids,
+                Some(mm.inputs_embeds),
+                Some(mm.ple_token_ids),
+                Some(mm.section_positions),
+                Some(mm.next_mrope_pos),
+                keep_rows,
+            )?,
+            None => self.target.prefill_impl(prompt_ids, keep_rows)?,
+        };
         let mut anchor = pre
             .dists
             .last()
@@ -1824,7 +2033,16 @@ impl Qwen4DflashRunner {
             self.drafter.skip_past(drafter_skip);
         }
         self.drafter.inject(inject_slice)?;
-        self.drafter.record_history(prompt_ids);
+        if let Some(mm) = multimodal.as_ref().filter(|m| !m.image_spans.is_empty()) {
+            let mut verbatim_ids = prompt_ids.to_vec();
+            for &(start, len) in &mm.image_spans {
+                let end = (start + len).min(verbatim_ids.len());
+                verbatim_ids[start..end].fill(u32::MAX);
+            }
+            self.drafter.record_history(&verbatim_ids);
+        } else {
+            self.drafter.record_history(prompt_ids);
+        }
         self.drafter.record_history(&[anchor]);
         let mut inject_ms = t_inj0.elapsed().as_secs_f64() * 1e3;
         let mut draft_ms = 0.0f64;

@@ -463,3 +463,137 @@ fn the_native_tower_runs_on_real_mmproj_weights() {
         "the tower ignored its input (max delta {delta})"
     );
 }
+
+#[test]
+fn multimodal_runner_advances_mrope_by_max_grid_and_preserves_decode() {
+    use rlx_core::flow_util::WeightMapSource;
+    use rlx_core::weight_map::WeightMap;
+    use rlx_qwen4exp::config::PleHash;
+    use rlx_qwen4exp::decode::ScanState;
+    use rlx_qwen4exp::flow::{FlowOptions, build_qwen4exp_text_flow_with_options};
+    use rlx_qwen4exp::ple::DensePleTable;
+    use rlx_qwen4exp::rope::{mrope_tables, text_section_pos};
+    use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
+    use rlx_qwen4exp::vision::{ImageSpan, assemble_multimodal_at};
+
+    let mut cfg = synth::tiny_config(256);
+    cfg.ple_image_token_id = 17;
+    let pad_id = 12u32;
+    let prompt = vec![1u32, pad_id, pad_id, pad_id, pad_id, 2u32];
+    let next_tok = 3u32;
+    let emb_rows = synth::fill(4 * cfg.hidden_size, 910);
+    let span = ImageSpan {
+        start: 1,
+        nx: 2,
+        ny: 2,
+        embeds: &emb_rows,
+    };
+
+    let tensors = synth::synth_tensors(&cfg, 47);
+    let embed_table = tensors["token_embd.weight"].0.clone();
+    let rows = PleHash::derive(&cfg, 0).padded_rows as usize;
+    let hd = cfg.ple_head_dim;
+    let ple_data: Vec<f32> = (0..rows * hd)
+        .map(|i| ((i % 79) as f32 - 39.0) * 0.004)
+        .collect();
+    let make_ple = || DensePleTable {
+        data: ple_data.clone(),
+        rows,
+        head_dim: hd,
+    };
+
+    let mut runner_tensors = tensors.clone();
+    runner_tensors.remove("per_layer_token_embd.weight");
+    let mut wm = WeightMap::from_tensors(runner_tensors);
+    let mut opts = RunnerOptions::new(Device::Cpu).host_embed(true);
+    opts.cap = 32;
+    opts.scan = Some(ScanState::Portable);
+    let mut runner = Qwen4ExpRunner::from_source(cfg.clone(), &mut WeightMapSource(&mut wm), opts)
+        .expect("build multimodal runner")
+        .with_ple_rows(Box::new(make_ple()));
+
+    let pre_logits = runner
+        .prefill_multimodal_logits(&prompt, &[span])
+        .expect("prefill multimodal");
+    assert_eq!(runner.position(), 6);
+    assert_eq!(runner.mrope_position(), 4, "1 text + max(2,2)=2 + 1 text");
+
+    let dec_logits = runner.decode_logits(next_tok).expect("decode after image");
+    assert_eq!(runner.position(), 7);
+    assert_eq!(runner.mrope_position(), 5);
+
+    // Export/import must preserve both KV slot count and diverged M-RoPE pos.
+    let snap = runner.export_session().expect("export multimodal session");
+    runner.reset().expect("reset runner");
+    assert!(runner.restore_session(&snap));
+    assert_eq!(runner.position(), 7);
+    assert_eq!(runner.mrope_position(), 5);
+
+    // Compare against the unchunked M-RoPE + host_embed reference graph over all 7 tokens.
+    let (batch, next_pos) =
+        assemble_multimodal_at(&cfg, &prompt, &embed_table, &[span], 0).expect("assemble batch");
+    assert_eq!(next_pos, 4);
+
+    let mut all_embeds = batch.inputs_embeds;
+    let s = next_tok as usize * cfg.hidden_size;
+    all_embeds.extend_from_slice(&embed_table[s..s + cfg.hidden_size]);
+    let mut all_ple_ids = batch.ple_token_ids;
+    all_ple_ids.push(next_tok);
+    let mut all_positions = batch.section_positions;
+    all_positions.push(text_section_pos(4));
+
+    let mut ref_tensors = tensors;
+    ref_tensors.remove("per_layer_token_embd.weight");
+    let mut ref_wm = WeightMap::from_tensors(ref_tensors);
+    let mut flow_opts = FlowOptions::prefill(7);
+    flow_opts.runtime_mrope = true;
+    flow_opts.host_embed = true;
+    let built = build_qwen4exp_text_flow_with_options(
+        &cfg,
+        &mut WeightMapSource(&mut ref_wm),
+        flow_opts,
+    )
+    .expect("build reference graph");
+    let mut compiled = compile_built(built, Device::Cpu).expect("compile reference");
+    let (cos, sin) = mrope_tables(&cfg, 7, Some(&all_positions));
+    let mut ref_ple = make_ple();
+    let hash = PleHash::derive(&cfg, 0);
+    let ple_emb = rlx_qwen4exp::ple::ngram_embeddings_batch(
+        &hash,
+        &all_ple_ids,
+        &[],
+        cfg.ple_head_dim,
+        &mut ref_ple,
+    )
+    .expect("ple batch");
+    let ids_f32: Vec<f32> = all_ple_ids.iter().map(|&t| t as f32).collect();
+    let ref_all = compiled
+        .run(&[
+            ("input_ids", ids_f32.as_slice()),
+            ("rope_cos", cos.as_slice()),
+            ("rope_sin", sin.as_slice()),
+            ("inputs_embeds", all_embeds.as_slice()),
+            ("ple_embeddings.0", ple_emb.as_slice()),
+        ])
+        .first()
+        .expect("reference output")
+        .to_vec();
+    let vocab = cfg.vocab_size;
+    assert_eq!(ref_all.len(), 7 * vocab);
+    assert_eq!(pre_logits.len(), vocab);
+    let max_pre_err = pre_logits
+        .iter()
+        .zip(&ref_all[5 * vocab..6 * vocab])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let max_dec_err = dec_logits
+        .iter()
+        .zip(&ref_all[6 * vocab..7 * vocab])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_pre_err < 1e-4, "prefill multimodal drift {max_pre_err}");
+    assert!(
+        max_dec_err < 1e-4,
+        "decode M-RoPE offset drift {max_dec_err}"
+    );
+}

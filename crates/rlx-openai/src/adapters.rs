@@ -79,16 +79,20 @@ pub mod inkling2 {
 
 #[cfg(feature = "qwen4exp")]
 pub mod qwen4exp {
-    use anyhow::Result;
+    use anyhow::{Context, Result, bail};
     use rlx_qwen4exp::config::Qwen4ExpConfig;
-    use rlx_qwen4exp::dflash::Qwen4DflashRunner;
+    use rlx_qwen4exp::dflash::{Qwen4DflashRunner, Qwen4DflashStats};
     use rlx_qwen4exp::runner::Qwen4ExpRunner;
+    use rlx_qwen4exp::vision::{
+        ImageSpan, VisionEncodeOutput, VisionEncoder, ple_vision_token,
+    };
     use rlx_qwen4exp::{QWEN4_BOS_TOKEN_ID, QWEN4_IM_END_TOKEN_ID};
     use rlx_runtime::LmRunner;
     use rlx_runtime::lm::SessionSnapshot;
     use rlx_serve::engine::{
-        ChatTurn, Engine, FinishReason, GenRequest, ModelCard, SessionImportInfo, SpecDecodeStats,
-        SpecMetricsSnapshot, StreamItem,
+        ChatTemplateOptions, ChatTurn, Engine, FinishReason, GenRequest, ModelCard,
+        SessionImportInfo, Sha256LruCache, SpecDecodeStats, SpecMetricsSnapshot, StreamItem,
+        VisionImage, decode_loop, render_chat_template, run_generation,
     };
     use rlx_serve::stop;
     use rlx_text::{ChatTemplate, StreamingDetokenizer, TokenizerHandle};
@@ -97,13 +101,127 @@ pub mod qwen4exp {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    pub const VISION_EMBED_CACHE_CAP: usize = 16;
+
     const QWEN4_FALLBACK_TEMPLATE: &str = concat!(
-        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n",
+        "{%- set enable_thinking = enable_thinking | default(none) -%}",
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}",
+        "{%- if enable_thinking is none -%}",
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}",
+        "{%- elif enable_thinking -%}",
+        "{%- if reasoning_effort == 'off' -%}{{ raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') }}{%- endif -%}",
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}",
+        "{%- else -%}",
+        "{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{ raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') }}{%- endif -%}",
+        "{%- set effort = 'off' -%}",
+        "{%- endif -%}",
+        "<|im_start|>system\nReasoning effort is set to {{ effort }}.",
+        "{%- if tools %}\n\n# Tools\n\n<tools>\n{% for t in tools %}{{ t | tojson }}\n{% endfor %}</tools>{%- endif -%}",
+        "<|im_end|>\n",
         "{%- for m in messages %}",
         "<|im_start|>{{ 'system' if m.role == 'developer' else m.role }}\n{{ m.content }}<|im_end|>\n",
         "{%- endfor %}",
-        "{%- if add_generation_prompt %}<|im_start|>assistant\n<think>{%- endif %}",
+        "{%- if add_generation_prompt %}<|im_start|>assistant\n<think>{%- if effort == 'off' -%}</think>{%- endif -%}{%- endif %}",
     );
+
+    pub struct Qwen4VisionPipeline {
+        encoder: VisionEncoder,
+        cache: Sha256LruCache<VisionEncodeOutput>,
+    }
+
+    impl Qwen4VisionPipeline {
+        pub fn new(encoder: VisionEncoder) -> Self {
+            Self {
+                encoder,
+                cache: Sha256LruCache::new(VISION_EMBED_CACHE_CAP),
+            }
+        }
+
+        pub fn encode_cached(&mut self, img: &VisionImage) -> Result<VisionEncodeOutput> {
+            if !img.is_consistent() {
+                bail!(
+                    "inconsistent vision image buffer: {} bytes for {}x{}x3",
+                    img.rgb.len(),
+                    img.width,
+                    img.height
+                );
+            }
+            if let Some(hit) = self.cache.get(&img.sha256) {
+                return Ok(hit);
+            }
+            let out = self.encoder.encode_rgb(&img.rgb, img.width, img.height)?;
+            self.cache.insert(img.sha256, out.clone());
+            Ok(out)
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub fn cache_stats(&self) -> (u64, u64, usize) {
+            (self.cache.hits(), self.cache.misses(), self.cache.len())
+        }
+    }
+
+    pub fn prepare_multimodal_inputs(
+        tokenizer: &TokenizerHandle,
+        cfg: &Qwen4ExpConfig,
+        rendered_prompt: &str,
+        images: &[VisionImage],
+        vision: &mut Qwen4VisionPipeline,
+    ) -> Result<(Vec<u32>, Vec<VisionEncodeOutput>, Vec<usize>)> {
+        const IMAGE_PAD: &str = "<|image_pad|>";
+        let parts: Vec<&str> = rendered_prompt.split(IMAGE_PAD).collect();
+        if parts.len() != images.len() + 1 {
+            bail!(
+                "prompt contains {} `{IMAGE_PAD}` placeholder(s) for {} image(s)",
+                parts.len().saturating_sub(1),
+                images.len()
+            );
+        }
+        let mut encoded = Vec::with_capacity(images.len());
+        for img in images {
+            encoded.push(vision.encode_cached(img)?);
+        }
+        let img_tok = tokenizer
+            .raw()
+            .token_to_id(IMAGE_PAD)
+            .or_else(|| {
+                tokenizer
+                    .encode(IMAGE_PAD, false)
+                    .ok()
+                    .filter(|v| v.len() == 1)
+                    .map(|v| v[0])
+            })
+            .unwrap_or_else(|| ple_vision_token(cfg));
+
+        let mut prompt_ids = Vec::new();
+        let mut span_starts = Vec::with_capacity(encoded.len());
+        for (idx, part) in parts.iter().enumerate() {
+            if !part.is_empty() {
+                let tids = tokenizer
+                    .encode(part, idx == 0)
+                    .with_context(|| format!("tokenizing prompt segment {idx}"))?;
+                prompt_ids.extend_from_slice(&tids);
+            }
+            if let Some(enc) = encoded.get(idx) {
+                span_starts.push(prompt_ids.len());
+                prompt_ids.extend(std::iter::repeat_n(img_tok, enc.n_tokens));
+            }
+        }
+        if prompt_ids.is_empty() {
+            bail!("empty multimodal prompt after tokenization");
+        }
+        Ok((prompt_ids, encoded, span_starts))
+    }
+
+    pub fn build_image_spans<'a>(
+        encoded: &'a [VisionEncodeOutput],
+        span_starts: &[usize],
+    ) -> Result<Vec<ImageSpan<'a>>> {
+        span_starts
+            .iter()
+            .zip(encoded.iter())
+            .map(|(&start, enc)| ImageSpan::from_encode(start, enc))
+            .collect()
+    }
 
     pub fn fallback_chat_template() -> Option<ChatTemplate> {
         ChatTemplate::from_source(QWEN4_FALLBACK_TEMPLATE).ok()
@@ -227,6 +345,7 @@ pub mod qwen4exp {
     /// DFlash2 speculative decoding and `RLXQ4SN1` session export/import.
     pub struct Qwen4DflashEngine {
         runner: Mutex<Qwen4DflashRunner>,
+        vision: Option<Mutex<Qwen4VisionPipeline>>,
         model_id: String,
         eos_ids: Vec<u32>,
         tokenizer: TokenizerHandle,
@@ -250,6 +369,7 @@ pub mod qwen4exp {
             };
             Self {
                 runner: Mutex::new(runner),
+                vision: None,
                 model_id,
                 eos_ids,
                 tokenizer,
@@ -264,56 +384,25 @@ pub mod qwen4exp {
             self.tap_export_dir = dir;
             self
         }
-    }
 
-    impl Engine for Qwen4DflashEngine {
-        fn model_cards(&self) -> Vec<ModelCard> {
-            vec![ModelCard {
-                id: self.model_id.clone(),
-            }]
+        pub fn with_vision(mut self, encoder: VisionEncoder) -> Self {
+            self.vision = Some(Mutex::new(Qwen4VisionPipeline::new(encoder)));
+            self
         }
 
-        fn encode_chat(&self, turns: &[ChatTurn]) -> Result<Vec<u32>> {
-            let text = match &self.chat_template {
-                Some(t) => {
-                    let msgs: Vec<rlx_text::ChatMessage> = turns
-                        .iter()
-                        .map(|m| rlx_text::ChatMessage {
-                            role: m.role.clone(),
-                            content: m.content.clone(),
-                        })
-                        .collect();
-                    t.render(&msgs, true)?
-                }
-                None => turns
-                    .iter()
-                    .map(|m| format!("{}: {}\n", m.role, m.content))
-                    .collect::<String>(),
-            };
-            self.encode_text(&text)
-        }
-
-        fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
-            self.tokenizer.encode(text, true)
-        }
-
-        fn eos_ids(&self) -> Vec<u32> {
-            self.eos_ids.clone()
-        }
-
-        fn decode_token(&self, id: u32) -> String {
-            self.tokenizer.decode(&[id], false).unwrap_or_default()
-        }
-
-        fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
-            let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
-            if runner.position() > 0
-                && let Err(e) = runner.reset()
-            {
-                emit(StreamItem::Error(e.to_string()));
-                return;
-            }
-            let prompt_tokens = req.prompt_ids.len();
+        fn drive_dflash_stream(
+            &self,
+            req: &GenRequest,
+            prompt_tokens: usize,
+            emit: &mut dyn FnMut(StreamItem) -> bool,
+            run_fn: impl FnOnce(
+                &mut dyn FnMut(u32) -> bool,
+            ) -> Result<(
+                Vec<u32>,
+                Qwen4DflashStats,
+                Option<rlx_qwen4exp::tap_export::ExportedTaps>,
+            )>,
+        ) {
             let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
             let mut emitted = String::new();
             let mut completion = 0usize;
@@ -321,53 +410,47 @@ pub mod qwen4exp {
             let mut client_disconnected = false;
             let mut err_msg: Option<String> = None;
 
-            let capture_taps = self.tap_export_dir.is_some();
-            let res = runner.generate_greedy_with_taps(
-                &req.prompt_ids,
-                req.max_tokens,
-                capture_taps,
-                |tok| {
-                    if req.stop_ids.contains(&tok) {
-                        finish = FinishReason::Stop;
+            let res = run_fn(&mut |tok| {
+                if req.stop_ids.contains(&tok) {
+                    finish = FinishReason::Stop;
+                    return false;
+                }
+                let delta = match detok.push(tok) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        err_msg = Some(e.to_string());
                         return false;
                     }
-                    let delta = match detok.push(tok) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            err_msg = Some(e.to_string());
-                            return false;
-                        }
-                    };
-                    completion += 1;
-                    let candidate = format!("{emitted}{delta}");
-                    if let Some(cut) = stop::first_stop(&candidate, &req.stop_strings) {
-                        let start = emitted.len().min(cut);
-                        let visible = &candidate[start..cut];
-                        if !visible.is_empty()
-                            && !emit(StreamItem::Token {
-                                id: tok,
-                                text: visible.to_string(),
-                                logprob: None,
-                            })
-                        {
-                            client_disconnected = true;
-                            return false;
-                        }
-                        finish = FinishReason::Stop;
-                        return false;
-                    }
-                    if !emit(StreamItem::Token {
-                        id: tok,
-                        text: delta,
-                        logprob: None,
-                    }) {
+                };
+                completion += 1;
+                let candidate = format!("{emitted}{delta}");
+                if let Some(cut) = stop::first_stop(&candidate, &req.stop_strings) {
+                    let start = emitted.len().min(cut);
+                    let visible = &candidate[start..cut];
+                    if !visible.is_empty()
+                        && !emit(StreamItem::Token {
+                            id: tok,
+                            text: visible.to_string(),
+                            logprob: None,
+                        })
+                    {
                         client_disconnected = true;
                         return false;
                     }
-                    emitted = candidate;
-                    true
-                },
-            );
+                    finish = FinishReason::Stop;
+                    return false;
+                }
+                if !emit(StreamItem::Token {
+                    id: tok,
+                    text: delta,
+                    logprob: None,
+                }) {
+                    client_disconnected = true;
+                    return false;
+                }
+                emitted = candidate;
+                true
+            });
 
             if let Some(e) = err_msg {
                 emit(StreamItem::Error(e));
@@ -424,6 +507,154 @@ pub mod qwen4exp {
                 });
             }
         }
+    }
+
+    impl Engine for Qwen4DflashEngine {
+        fn model_cards(&self) -> Vec<ModelCard> {
+            vec![ModelCard {
+                id: self.model_id.clone(),
+            }]
+        }
+
+        fn encode_chat(&self, turns: &[ChatTurn]) -> Result<Vec<u32>> {
+            self.encode_chat_with_options(turns, &[], &ChatTemplateOptions::default())
+        }
+
+        fn encode_chat_with_tools(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+        ) -> Result<Vec<u32>> {
+            self.encode_chat_with_options(turns, tools, &ChatTemplateOptions::default())
+        }
+
+        fn encode_chat_full(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            think: Option<bool>,
+        ) -> Result<Vec<u32>> {
+            self.encode_chat_with_options(
+                turns,
+                tools,
+                &ChatTemplateOptions {
+                    enable_thinking: think,
+                    ..Default::default()
+                },
+            )
+        }
+
+        fn encode_chat_with_options(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            opts: &ChatTemplateOptions,
+        ) -> Result<Vec<u32>> {
+            let text = self.render_chat_with_options(turns, tools, opts)?;
+            self.encode_text(&text)
+        }
+
+        fn supports_tools(&self) -> bool {
+            self.chat_template.is_some()
+        }
+
+        fn supports_thinking(&self) -> bool {
+            self.chat_template.is_some()
+        }
+
+        fn supports_vision(&self) -> bool {
+            self.vision.is_some()
+        }
+
+        fn render_chat(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            think: Option<bool>,
+        ) -> Result<String> {
+            self.render_chat_with_options(
+                turns,
+                tools,
+                &ChatTemplateOptions {
+                    enable_thinking: think,
+                    ..Default::default()
+                },
+            )
+        }
+
+        fn render_chat_with_options(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            opts: &ChatTemplateOptions,
+        ) -> Result<String> {
+            render_chat_template(
+                self.chat_template.as_ref(),
+                turns,
+                tools,
+                opts,
+                true,
+            )
+        }
+
+        fn run_vision(
+            &self,
+            req: &GenRequest,
+            prompt: &str,
+            images: &[VisionImage],
+            emit: &mut dyn FnMut(StreamItem) -> bool,
+        ) -> Result<()> {
+            let Some(ref vision_mtx) = self.vision else {
+                bail!("qwen4exp+dflash has no vision tower loaded (pass --mmproj PATH)");
+            };
+            let cfg = {
+                let runner = self.runner.lock().expect("dflash runner mutex poisoned");
+                runner.config().clone()
+            };
+            let (prompt_ids, encoded, span_starts) = {
+                let mut vision = vision_mtx.lock().expect("vision pipeline mutex poisoned");
+                prepare_multimodal_inputs(&self.tokenizer, &cfg, prompt, images, &mut vision)?
+            };
+            let spans = build_image_spans(&encoded, &span_starts)?;
+            let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
+            if runner.position() > 0 {
+                runner.reset()?;
+            }
+            let n_prompt = prompt_ids.len();
+            self.drive_dflash_stream(req, n_prompt, emit, |cb| {
+                let (toks, stats) =
+                    runner.generate_greedy_multimodal(&prompt_ids, &spans, req.max_tokens, cb)?;
+                Ok((toks, stats, None))
+            });
+            Ok(())
+        }
+
+        fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
+            self.tokenizer.encode(text, true)
+        }
+
+        fn eos_ids(&self) -> Vec<u32> {
+            self.eos_ids.clone()
+        }
+
+        fn decode_token(&self, id: u32) -> String {
+            self.tokenizer.decode(&[id], false).unwrap_or_default()
+        }
+
+        fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
+            let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
+            if runner.position() > 0
+                && let Err(e) = runner.reset()
+            {
+                emit(StreamItem::Error(e.to_string()));
+                return;
+            }
+            let prompt_tokens = req.prompt_ids.len();
+            let capture_taps = self.tap_export_dir.is_some();
+            self.drive_dflash_stream(req, prompt_tokens, emit, |cb| {
+                runner.generate_greedy_with_taps(&req.prompt_ids, req.max_tokens, capture_taps, cb)
+            });
+        }
 
         fn export_session_wire(&self) -> Result<Vec<u8>> {
             let runner = self.runner.lock().expect("dflash runner mutex poisoned");
@@ -458,6 +689,199 @@ pub mod qwen4exp {
                     .expect("dflash metrics mutex poisoned")
                     .clone(),
             )
+        }
+    }
+
+    /// Multimodal serving engine wrapping [`Qwen4ExpRunner`] + [`VisionEncoder`]
+    /// with a SHA-256 image-bytes LRU cache (for non-dflash `--mmproj` runs).
+    pub struct Qwen4ExpVisionEngine {
+        runner: Mutex<Qwen4ExpRunner>,
+        vision: Mutex<Qwen4VisionPipeline>,
+        model_id: String,
+        eos_ids: Vec<u32>,
+        tokenizer: TokenizerHandle,
+        chat_template: Option<ChatTemplate>,
+    }
+
+    impl Qwen4ExpVisionEngine {
+        pub fn new(
+            runner: Qwen4ExpRunner,
+            vision: VisionEncoder,
+            model_id: String,
+            eos_ids: Vec<u32>,
+            tokenizer: TokenizerHandle,
+            chat_template: Option<ChatTemplate>,
+        ) -> Self {
+            Self {
+                runner: Mutex::new(runner),
+                vision: Mutex::new(Qwen4VisionPipeline::new(vision)),
+                model_id,
+                eos_ids,
+                tokenizer,
+                chat_template,
+            }
+        }
+    }
+
+    impl Engine for Qwen4ExpVisionEngine {
+        fn model_cards(&self) -> Vec<ModelCard> {
+            vec![ModelCard {
+                id: self.model_id.clone(),
+            }]
+        }
+
+        fn encode_chat(&self, turns: &[ChatTurn]) -> Result<Vec<u32>> {
+            self.encode_chat_with_options(turns, &[], &ChatTemplateOptions::default())
+        }
+
+        fn encode_chat_with_tools(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+        ) -> Result<Vec<u32>> {
+            self.encode_chat_with_options(turns, tools, &ChatTemplateOptions::default())
+        }
+
+        fn encode_chat_full(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            think: Option<bool>,
+        ) -> Result<Vec<u32>> {
+            self.encode_chat_with_options(
+                turns,
+                tools,
+                &ChatTemplateOptions {
+                    enable_thinking: think,
+                    ..Default::default()
+                },
+            )
+        }
+
+        fn encode_chat_with_options(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            opts: &ChatTemplateOptions,
+        ) -> Result<Vec<u32>> {
+            let text = self.render_chat_with_options(turns, tools, opts)?;
+            self.encode_text(&text)
+        }
+
+        fn supports_tools(&self) -> bool {
+            self.chat_template.is_some()
+        }
+
+        fn supports_thinking(&self) -> bool {
+            self.chat_template.is_some()
+        }
+
+        fn supports_vision(&self) -> bool {
+            true
+        }
+
+        fn render_chat(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            think: Option<bool>,
+        ) -> Result<String> {
+            self.render_chat_with_options(
+                turns,
+                tools,
+                &ChatTemplateOptions {
+                    enable_thinking: think,
+                    ..Default::default()
+                },
+            )
+        }
+
+        fn render_chat_with_options(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            opts: &ChatTemplateOptions,
+        ) -> Result<String> {
+            render_chat_template(self.chat_template.as_ref(), turns, tools, opts, true)
+        }
+
+        fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
+            self.tokenizer.encode(text, true)
+        }
+
+        fn eos_ids(&self) -> Vec<u32> {
+            self.eos_ids.clone()
+        }
+
+        fn decode_token(&self, id: u32) -> String {
+            self.tokenizer.decode(&[id], false).unwrap_or_default()
+        }
+
+        fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
+            let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
+            if runner.position() > 0
+                && let Err(e) = runner.reset()
+            {
+                emit(StreamItem::Error(e.to_string()));
+                return;
+            }
+            let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
+            let mut detok_fn = |id: u32| detok.push(id);
+            if let Err(e) = run_generation(&mut *runner, req, &mut detok_fn, emit) {
+                emit(StreamItem::Error(e.to_string()));
+            }
+        }
+
+        fn run_vision(
+            &self,
+            req: &GenRequest,
+            prompt: &str,
+            images: &[VisionImage],
+            emit: &mut dyn FnMut(StreamItem) -> bool,
+        ) -> Result<()> {
+            let cfg = {
+                let runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
+                runner.config().clone()
+            };
+            let (prompt_ids, encoded, span_starts) = {
+                let mut vision = self.vision.lock().expect("vision pipeline mutex poisoned");
+                prepare_multimodal_inputs(&self.tokenizer, &cfg, prompt, images, &mut vision)?
+            };
+            let spans = build_image_spans(&encoded, &span_starts)?;
+            let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
+            if runner.position() > 0 {
+                runner.reset()?;
+            }
+            let logits = runner.prefill_multimodal_logits(&prompt_ids, &spans)?;
+            let mut vision_req = req.clone();
+            vision_req.prompt_ids = prompt_ids;
+            let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
+            let mut detok_fn = |id: u32| detok.push(id);
+            decode_loop(&mut *runner, &vision_req, logits, &mut detok_fn, emit)
+        }
+
+        fn export_session_wire(&self) -> Result<Vec<u8>> {
+            let runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
+            if let Some(snap) = runner.export_session() {
+                return Ok(snap.to_wire_bytes());
+            }
+            anyhow::bail!("session export returned None")
+        }
+
+        fn import_session_wire(&self, wire: &[u8]) -> Result<SessionImportInfo> {
+            let snap = SessionSnapshot::from_wire_bytes(wire)?;
+            let tokens_len = snap.tokens.len();
+            let past_len = snap.kv.past_len;
+            let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
+            if !runner.restore_session(&snap) {
+                anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+            Ok(SessionImportInfo {
+                model: self.model_id.clone(),
+                tokens: tokens_len,
+                past_len,
+                wire_bytes: wire.len(),
+            })
         }
     }
 
@@ -514,6 +938,7 @@ pub mod qwen4exp {
                 stop_ids: vec![],
                 stop_strings: vec![],
                 want_logprobs: None,
+                json_schema: None,
             };
             let mut out = Vec::new();
             engine.run(&req, &mut |item| {
@@ -596,6 +1021,158 @@ pub mod qwen4exp {
             let st = engine.park_stats();
             assert!(st.recycled_buf_returns > 0);
             assert!(st.recycled_buf_hits > 0);
+        }
+
+        #[test]
+        fn qwen4_template_honors_thinking_off_and_reasoning_effort_off() {
+            let tpl = fallback_chat_template().expect("fallback chat template");
+            let turns = vec![rlx_serve::engine::ChatTurn::new("user", "hello")];
+
+            let mut kw_off = serde_json::Map::new();
+            kw_off.insert("enable_thinking".into(), serde_json::json!(false));
+            let rendered_kw_off = render_chat_template(
+                Some(&tpl),
+                &turns,
+                &[],
+                &ChatTemplateOptions {
+                    enable_thinking: Some(false),
+                    reasoning_effort: None,
+                    extra: kw_off,
+                },
+                true,
+            )
+            .unwrap();
+            assert!(
+                rendered_kw_off.contains("Reasoning effort is set to off."),
+                "got:\n{rendered_kw_off}"
+            );
+            assert!(
+                rendered_kw_off.ends_with("<|im_start|>assistant\n<think></think>"),
+                "got:\n{rendered_kw_off}"
+            );
+
+            let rendered_effort_off = render_chat_template(
+                Some(&tpl),
+                &turns,
+                &[],
+                &ChatTemplateOptions {
+                    enable_thinking: None,
+                    reasoning_effort: Some("off".into()),
+                    extra: serde_json::Map::new(),
+                },
+                true,
+            )
+            .unwrap();
+            assert!(rendered_effort_off.contains("Reasoning effort is set to off."));
+            assert!(rendered_effort_off.ends_with("<think></think>"));
+
+            let rendered_effort_low = render_chat_template(
+                Some(&tpl),
+                &turns,
+                &[],
+                &ChatTemplateOptions {
+                    enable_thinking: None,
+                    reasoning_effort: Some("low".into()),
+                    extra: serde_json::Map::new(),
+                },
+                true,
+            )
+            .unwrap();
+            assert!(rendered_effort_low.contains("Reasoning effort is set to low."));
+            assert!(rendered_effort_low.ends_with("<|im_start|>assistant\n<think>"));
+
+            let rendered_default = render_chat_template(
+                Some(&tpl),
+                &turns,
+                &[],
+                &ChatTemplateOptions::default(),
+                true,
+            )
+            .unwrap();
+            assert!(rendered_default.contains("Reasoning effort is set to high."));
+            assert!(rendered_default.ends_with("<|im_start|>assistant\n<think>"));
+        }
+
+        #[test]
+        fn sha256_lru_cache_hits_and_evicts_at_cap_16() {
+            let mut cache: Sha256LruCache<usize> = Sha256LruCache::new(VISION_EMBED_CACHE_CAP);
+            for i in 0..16u8 {
+                cache.insert([i; 32], i as usize);
+            }
+            assert_eq!(cache.len(), 16);
+            // Touch key 0 so key 1 becomes the LRU victim.
+            assert_eq!(cache.get(&[0u8; 32]), Some(0));
+            cache.insert([99u8; 32], 99);
+            assert_eq!(cache.len(), 16);
+            assert_eq!(cache.get(&[1u8; 32]), None);
+            assert_eq!(cache.get(&[0u8; 32]), Some(0));
+            assert_eq!(cache.get(&[99u8; 32]), Some(99));
+        }
+
+        #[test]
+        fn qwen4_vision_pipeline_reuses_sha256_embedding_and_expands_pads() {
+            use rlx_qwen4exp::vit::{VisionConfig, vision_tensor_shapes};
+            let vcfg = VisionConfig {
+                patch_size: 4,
+                n_embd: 8,
+                n_head: 2,
+                n_layer: 1,
+                image_size: 8,
+                n_ff: 16,
+                n_merge: 2,
+                eps: 1e-6,
+                projector_type: "qwen3vl_merger".into(),
+                image_mean: [0.5, 0.5, 0.5],
+                image_std: [0.5, 0.5, 0.5],
+                llm_hidden_size: 16,
+                image_min_pixels: 8 * 8,
+                image_max_pixels: 8 * 8,
+                rope_theta: 10_000.0,
+                deepstack_layers: Vec::new(),
+            };
+            let mut vweights = std::collections::HashMap::new();
+            for (i, (name, shape)) in vision_tensor_shapes(&vcfg, 4).into_iter().enumerate() {
+                let n: usize = shape.iter().product();
+                vweights.insert(name, (synth::fill(n, 700 + i as u64), shape));
+            }
+            let encoder = VisionEncoder::from_tensors(vcfg, vweights, Device::Cpu);
+            let mut pipeline = Qwen4VisionPipeline::new(encoder);
+
+            let cfg = synth::tiny_config(256);
+            let raw_tok = rlx_text::tokenizer::RawTokenizer::from_bytes(
+                br#"{
+                  "version": "1.0",
+                  "added_tokens": [
+                    {"id": 3, "content": "<|vision_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                    {"id": 4, "content": "<|image_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                    {"id": 5, "content": "<|vision_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+                  ],
+                  "model": {
+                    "type": "WordLevel",
+                    "vocab": {"<unk>": 0, "hello": 1, "world": 2, "<|vision_start|>": 3, "<|image_pad|>": 4, "<|vision_end|>": 5},
+                    "unk_token": "<unk>"
+                  }
+                }"#,
+            )
+            .unwrap();
+            let tok = TokenizerHandle::from_raw(raw_tok);
+            let img = VisionImage::from_rgb(vec![42u8; 8 * 8 * 3], 8, 8).unwrap();
+            let prompt = "hello<|vision_start|><|image_pad|><|vision_end|>world";
+
+            let (ids1, enc1, starts1) =
+                prepare_multimodal_inputs(&tok, &cfg, prompt, std::slice::from_ref(&img), &mut pipeline)
+                    .unwrap();
+            assert_eq!(pipeline.cache_stats(), (0, 1, 1));
+            assert_eq!(enc1[0].n_tokens, 1);
+            assert!(starts1.len() == 1);
+            assert_eq!(ids1[starts1[0]], 4);
+
+            let (ids2, enc2, starts2) =
+                prepare_multimodal_inputs(&tok, &cfg, prompt, &[img], &mut pipeline).unwrap();
+            assert_eq!(pipeline.cache_stats(), (1, 1, 1));
+            assert_eq!(ids1, ids2);
+            assert_eq!(starts1, starts2);
+            assert_eq!(enc1[0].embeddings, enc2[0].embeddings);
         }
     }
 }

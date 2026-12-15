@@ -1414,6 +1414,8 @@ pub struct DecodeSnapshot {
     ple: Vec<Vec<f32>>,
     mask_prefix: Vec<f32>,
     history: Vec<u32>,
+    slot_mrope: Vec<usize>,
+    mrope_delta: usize,
 }
 
 /// Host-side recurrent and cache state across one decoding session.
@@ -1449,6 +1451,8 @@ pub struct DecodeSession {
     /// row a PLE layer needs, and the only one that is not a tensor.
     history: Vec<u32>,
     ngram_context: usize,
+    slot_mrope: Vec<usize>,
+    mrope_delta: usize,
 }
 
 impl DecodeSession {
@@ -1564,9 +1568,39 @@ impl DecodeSession {
             mask,
             history: Vec::new(),
             ngram_context: cfg.ple_ngram_size.saturating_sub(1),
+            slot_mrope: Vec::new(),
+            mrope_delta: 0,
             layout,
         }
     }
+
+    pub(crate) fn record_mrope_positions(&mut self, start_slot: usize, sections: &[[usize; 4]]) {
+        if self.slot_mrope.len() < start_slot {
+            let old_len = self.slot_mrope.len();
+            self.slot_mrope.reserve(start_slot - old_len + sections.len());
+            for slot in old_len..start_slot {
+                self.slot_mrope.push(slot.saturating_sub(self.mrope_delta));
+            }
+        }
+        self.slot_mrope.truncate(start_slot);
+        for sec in sections {
+            self.slot_mrope.push(sec[0]);
+        }
+    }
+
+    pub(crate) fn set_mrope_delta(&mut self, delta: usize) {
+        self.mrope_delta = delta;
+    }
+}
+
+fn mrope_pos_from(slot_mrope: &[usize], mrope_delta: usize, slot: usize) -> usize {
+    slot_mrope
+        .get(slot)
+        .copied()
+        .unwrap_or_else(|| slot.saturating_sub(mrope_delta))
+}
+
+impl DecodeSession {
 
     /// Bytes of state moved in+out per token — the portability tax of threading
     /// state through I/O instead of mutating it in place.
@@ -1904,6 +1938,8 @@ impl DecodeSession {
     pub fn prepare_qsa_gpu_ctrl(&mut self, cfg: &Qwen4ExpConfig) -> Result<()> {
         let real = self.real_len();
         self.qsa_ctrl = [self.pos as f32, real as f32, 0.0, 0.0];
+        let slot_mrope = &self.slot_mrope;
+        let mrope_delta = self.mrope_delta;
         if let Some(qb) = self.qsa_step.as_mut() {
             let r = self.qsa_ratio.max(1);
             let p_past = self.pos / r;
@@ -1915,7 +1951,8 @@ impl DecodeSession {
                 let block_last = tok0 + (r - 1);
                 let c_off = b * rope_w;
                 if block_last < self.pos + real {
-                    let (cb, sb) = mrope_row(cfg, text_section_pos(tok0), rope_w);
+                    let mrope_t = mrope_pos_from(slot_mrope, mrope_delta, tok0);
+                    let (cb, sb) = mrope_row(cfg, text_section_pos(mrope_t), rope_w);
                     qb.cos_blocks[c_off..c_off + rope_w].copy_from_slice(&cb);
                     qb.sin_blocks[c_off..c_off + rope_w].copy_from_slice(&sb);
                 } else {
@@ -1930,6 +1967,8 @@ impl DecodeSession {
     pub fn prepare_qsa_step(&mut self, cfg: &Qwen4ExpConfig) -> Result<()> {
         let real = self.real_len();
         let r = self.qsa_ratio.max(1);
+        let slot_mrope = &self.slot_mrope;
+        let mrope_delta = self.mrope_delta;
         let Some(qb) = self.qsa_step.as_mut() else {
             return Ok(());
         };
@@ -1964,7 +2003,8 @@ impl DecodeSession {
             let block_last = tok0 + (r - 1);
             let c_off = b * rope_w;
             if block_last < pos0 + real {
-                let (cb, sb) = mrope_row(cfg, text_section_pos(tok0), rope_w);
+                let mrope_t = mrope_pos_from(slot_mrope, mrope_delta, tok0);
+                let (cb, sb) = mrope_row(cfg, text_section_pos(mrope_t), rope_w);
                 qb.cos_blocks[c_off..c_off + rope_w].copy_from_slice(&cb);
                 qb.sin_blocks[c_off..c_off + rope_w].copy_from_slice(&sb);
                 for j in 0..r {
@@ -2342,6 +2382,8 @@ impl DecodeSession {
             ple: self.ple.clone(),
             mask_prefix: self.mask[..self.cap].to_vec(),
             history: self.history.clone(),
+            slot_mrope: self.slot_mrope.clone(),
+            mrope_delta: self.mrope_delta,
         })
     }
 
@@ -2379,6 +2421,8 @@ impl DecodeSession {
         self.pad.fill(1.0);
         self.shift = [0.0];
         self.history.clone_from(&snap.history);
+        self.slot_mrope.clone_from(&snap.slot_mrope);
+        self.mrope_delta = snap.mrope_delta;
     }
 
     /// Restore host-tracked KV slices, recurrent GDN/PLE states, mask, and

@@ -73,8 +73,9 @@ mod preprocess;
 
 pub use config::VisionConfig;
 pub use flow::{
-    build_qwen4exp_vision_flow, build_qwen4exp_vision_flow_with_source, emit_vision_tower,
-    vision_tensor_names, vision_tensor_shapes,
+    build_qwen4exp_vision_flow, build_qwen4exp_vision_flow_f16,
+    build_qwen4exp_vision_flow_with_options, build_qwen4exp_vision_flow_with_source,
+    emit_vision_tower, vision_tensor_names, vision_tensor_shapes,
 };
 pub use preprocess::{
     preprocess_rgb, resize_rgb_nearest, rgb_to_nchw_f32, smart_resize, spatial_merge_gather_idx,

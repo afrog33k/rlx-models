@@ -551,3 +551,166 @@ async fn dflash_spec_stats_in_usage_sse_and_metrics() {
         );
     }
 }
+
+struct VisionThinkingMock {
+    captured_prompt: std::sync::Mutex<String>,
+    captured_dims: std::sync::Mutex<Vec<(usize, usize, [u8; 32])>>,
+}
+
+impl Engine for VisionThinkingMock {
+    fn model_cards(&self) -> Vec<ModelCard> {
+        vec![ModelCard {
+            id: "qwen4-vl".into(),
+        }]
+    }
+    fn encode_chat(&self, turns: &[ChatTurn]) -> anyhow::Result<Vec<u32>> {
+        self.encode_chat_with_options(
+            turns,
+            &[],
+            &rlx_serve::ChatTemplateOptions::default(),
+        )
+    }
+    fn encode_chat_with_options(
+        &self,
+        turns: &[ChatTurn],
+        _tools: &[serde_json::Value],
+        opts: &rlx_serve::ChatTemplateOptions,
+    ) -> anyhow::Result<Vec<u32>> {
+        let prompt = self.render_chat_with_options(turns, &[], opts)?;
+        *self.captured_prompt.lock().unwrap() = prompt;
+        Ok(vec![1, 2, 3])
+    }
+    fn supports_thinking(&self) -> bool {
+        true
+    }
+    fn supports_vision(&self) -> bool {
+        true
+    }
+    fn render_chat_with_options(
+        &self,
+        turns: &[ChatTurn],
+        _tools: &[serde_json::Value],
+        opts: &rlx_serve::ChatTemplateOptions,
+    ) -> anyhow::Result<String> {
+        let off = opts.enable_thinking == Some(false)
+            || opts.reasoning_effort.as_deref() == Some("off");
+        let think_tag = if off { "<think></think>" } else { "<think>" };
+        let body: String = turns.iter().map(|t| t.content.clone()).collect();
+        Ok(format!("{body}{think_tag}"))
+    }
+    fn run_vision(
+        &self,
+        _req: &GenRequest,
+        prompt: &str,
+        images: &[rlx_serve::VisionImage],
+        emit: &mut dyn FnMut(StreamItem) -> bool,
+    ) -> anyhow::Result<()> {
+        *self.captured_prompt.lock().unwrap() = prompt.to_string();
+        let mut dims = self.captured_dims.lock().unwrap();
+        for img in images {
+            dims.push((img.width, img.height, img.sha256));
+        }
+        emit(StreamItem::Token {
+            id: 7,
+            text: "saw-image".into(),
+            logprob: None,
+        });
+        emit(StreamItem::Done {
+            finish_reason: FinishReason::Stop,
+            prompt_tokens: 12,
+            completion_tokens: 1,
+            spec_stats: None,
+        });
+        Ok(())
+    }
+    fn encode_text(&self, _t: &str) -> anyhow::Result<Vec<u32>> {
+        Ok(vec![1])
+    }
+    fn eos_ids(&self) -> Vec<u32> {
+        vec![]
+    }
+    fn decode_token(&self, id: u32) -> String {
+        format!("<{id}>")
+    }
+    fn run(&self, _req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
+        emit(StreamItem::Token {
+            id: 8,
+            text: "text-ok".into(),
+            logprob: None,
+        });
+        emit(StreamItem::Done {
+            finish_reason: FinishReason::Stop,
+            prompt_tokens: 3,
+            completion_tokens: 1,
+            spec_stats: None,
+        });
+    }
+}
+
+#[tokio::test]
+async fn chat_vision_and_thinking_off_over_http() {
+    use base64::Engine as _;
+    let eng = Arc::new(VisionThinkingMock {
+        captured_prompt: std::sync::Mutex::new(String::new()),
+        captured_dims: std::sync::Mutex::new(Vec::new()),
+    });
+    let app = build_router(eng.clone(), 8);
+
+    // Encode a minimal 2x2 PNG via stdlib+image crate or raw PNG bytes:
+    let mut png_bytes = Vec::new();
+    let img = image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]));
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let body = serde_json::json!({
+        "model": "qwen4-vl",
+        "chat_template_kwargs": {"enable_thinking": false},
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}},
+                {"type": "text", "text": "describe"}
+            ]
+        }]
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["choices"][0]["message"]["content"], "saw-image");
+    assert_eq!(v["usage"]["prompt_tokens"], 12);
+    assert_eq!(
+        *eng.captured_prompt.lock().unwrap(),
+        "<|vision_start|><|image_pad|><|vision_end|>describe<think></think>"
+    );
+    let dims = eng.captured_dims.lock().unwrap();
+    assert_eq!(dims.len(), 1);
+    assert_eq!((dims[0].0, dims[0].1), (2, 2));
+
+    // Also verify reasoning_effort="off" without images emits <think></think>.
+    let resp2 = app
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"qwen4-vl","reasoning_effort":"off","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(*eng.captured_prompt.lock().unwrap(), "hi<think></think>");
+}

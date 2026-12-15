@@ -23,8 +23,9 @@ pub use batch::{
     BatchRunner, BatchedEngine, ContinuousBatcher, FusedBatchRunner, RunnerBatchRunner,
 };
 pub use engine::{
-    ChatToolCall, Engine, GenRequest, SingleEngine, SpecDecodeStats, SpecMetricsSnapshot,
-    StreamItem, host_drivable,
+    ChatTemplateOptions, ChatToolCall, Engine, GenRequest, Sha256LruCache, SingleEngine,
+    SpecDecodeStats, SpecMetricsSnapshot, StreamItem, VisionImage, host_drivable,
+    render_chat_template,
 };
 
 use axum::http::StatusCode;

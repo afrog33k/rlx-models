@@ -125,6 +125,7 @@ fn resolve_scan(opts: &RunnerOptions) -> ScanState {
 pub struct RunnerSnapshot {
     session: crate::decode::DecodeSnapshot,
     consumed: usize,
+    mrope_pos: usize,
     tokens: Vec<u32>,
     last_hc: Option<Vec<f32>>,
 }
@@ -338,6 +339,7 @@ pub struct Qwen4ExpRunner {
     /// Optional host-resident token embedding table `[vocab_size, hidden_size]`.
     embed_host: Option<Vec<f32>>,
     consumed: usize,
+    mrope_pos: usize,
     tokens: Vec<u32>,
     scan: ScanState,
     /// Kept so [`Qwen4ExpRunner::reset`] can rebuild the session without
@@ -551,6 +553,13 @@ pub(crate) fn host_embeds_for(
         }
         out
     })
+}
+
+struct MultimodalPrefill<'a> {
+    inputs_embeds: &'a [f32],
+    ple_token_ids: &'a [u32],
+    section_positions: &'a [[usize; 4]],
+    next_mrope_pos: usize,
 }
 
 impl Qwen4ExpRunner {
@@ -915,6 +924,12 @@ impl Qwen4ExpRunner {
                 && opts.kv_quant == KvQuantMode::F32
                 && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device)
         };
+        let embed_host = if opts.host_embed {
+            let (emb, _) = weights.take("token_embd.weight", false)?;
+            Some(emb)
+        } else {
+            None
+        };
         let mut split = SplitMergedSource::new(&cfg, weights);
         let built = build_qwen4exp_step_flow_with_rocm_fused(
             &cfg,
@@ -924,7 +939,7 @@ impl Qwen4ExpRunner {
             OutputKind::Logits,
             scan,
             DecodeStepOpts {
-                host_embed: false,
+                host_embed: opts.host_embed,
                 resident_kv,
                 resident_conv: resident_kv,
                 verify_resident: false,
@@ -939,7 +954,9 @@ impl Qwen4ExpRunner {
             crate::common::qwen4_rocm_fused_ops_for(opts.device),
         )?;
         let scope = next_param_scope(Path::new("source"));
-        Self::assemble(cfg, &opts, cap, built, 1, &scope)
+        let mut runner = Self::assemble(cfg, &opts, cap, built, 1, &scope)?;
+        runner.embed_host = embed_host;
+        Ok(runner)
     }
 
     /// Like [`Self::from_source`], with a second source for the chunked
@@ -1054,6 +1071,15 @@ impl Qwen4ExpRunner {
         self.consumed
     }
 
+    /// Next M-RoPE `t` position (diverges from [`Self::position`] after images).
+    pub fn mrope_position(&self) -> usize {
+        self.mrope_pos
+    }
+
+    pub fn has_host_embed(&self) -> bool {
+        self.embed_host.is_some()
+    }
+
     /// How many positions this runner can hold.
     pub fn capacity(&self) -> usize {
         self.cap
@@ -1110,6 +1136,7 @@ impl Qwen4ExpRunner {
         }
         self.session = DecodeSession::new(&self.cfg, self.layout.clone(), self.cap);
         self.consumed = 0;
+        self.mrope_pos = 0;
         self.tokens.clear();
         self.ple_bytes_transferred = 0;
         self.kv_handles_dirty = true;
@@ -1124,6 +1151,7 @@ impl Qwen4ExpRunner {
         Ok(RunnerSnapshot {
             session: self.session.snapshot()?,
             consumed: self.consumed,
+            mrope_pos: self.mrope_pos,
             tokens: self.tokens.clone(),
             last_hc: self.last_hc.clone(),
         })
@@ -1133,6 +1161,7 @@ impl Qwen4ExpRunner {
     pub fn rollback(&mut self, snap: &RunnerSnapshot) {
         self.session.rollback(&snap.session);
         self.consumed = snap.consumed;
+        self.mrope_pos = snap.mrope_pos;
         self.tokens.clone_from(&snap.tokens);
         self.last_hc = snap.last_hc.clone();
         self.kv_handles_dirty = true;
@@ -1208,7 +1237,10 @@ impl Qwen4ExpRunner {
                 "ple.history".to_string(),
                 self.session.ngram_history().to_vec(),
             )],
-            scalars: vec![("consumed".to_string(), n as u64)],
+            scalars: vec![
+                ("consumed".to_string(), n as u64),
+                ("mrope_pos".to_string(), self.mrope_pos as u64),
+            ],
             last_logits: None,
         };
         Some(SessionSnapshot::with_extra(
@@ -1326,7 +1358,16 @@ impl Qwen4ExpRunner {
         if let Some(rows) = self.ple.as_mut() {
             rows.reset_prefetch();
         }
+        let mrope_pos = extra
+            .scalars
+            .iter()
+            .find(|(k, _)| k == "mrope_pos")
+            .map(|(_, v)| *v as usize)
+            .unwrap_or(n);
+        self.session
+            .set_mrope_delta(n.saturating_sub(mrope_pos));
         self.consumed = n;
+        self.mrope_pos = mrope_pos;
         self.tokens.clone_from(&snap.tokens);
         self.last_hc = last_hc;
         self.kv_handles_dirty = true;
@@ -1381,6 +1422,49 @@ impl Qwen4ExpRunner {
 
     /// Prefill `ids` and return the logits at the last position.
     pub fn prefill_logits(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.run_prefill_with(ids, None)
+    }
+
+    /// Prefill `ids` with image embeddings spliced at `images`, advancing
+    /// M-RoPE by `max(nx, ny)` per image and keeping subsequent decode steps
+    /// aligned to the resulting `mrope_pos`. Requires `RunnerOptions::host_embed(true)`.
+    #[cfg(feature = "vision")]
+    pub fn prefill_multimodal_logits(
+        &mut self,
+        ids: &[u32],
+        images: &[crate::vision::ImageSpan<'_>],
+    ) -> Result<Vec<f32>> {
+        if images.is_empty() {
+            return self.prefill_logits(ids);
+        }
+        let embed_table = self.embed_host.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "qwen4exp: multimodal prefill requires RunnerOptions::host_embed(true)"
+            )
+        })?;
+        let (batch, next_mrope) = crate::vision::assemble_multimodal_at(
+            &self.cfg,
+            ids,
+            embed_table,
+            images,
+            self.mrope_pos,
+        )?;
+        self.run_prefill_with(
+            ids,
+            Some(MultimodalPrefill {
+                inputs_embeds: &batch.inputs_embeds,
+                ple_token_ids: &batch.ple_token_ids,
+                section_positions: &batch.section_positions,
+                next_mrope_pos: next_mrope,
+            }),
+        )
+    }
+
+    fn run_prefill_with(
+        &mut self,
+        ids: &[u32],
+        multimodal: Option<MultimodalPrefill<'_>>,
+    ) -> Result<Vec<f32>> {
         if ids.is_empty() {
             bail!("qwen4exp: prefill needs at least one token");
         }
@@ -1399,7 +1483,7 @@ impl Qwen4ExpRunner {
                 .expect("a chunked prefill graph always carries its layout");
             self.session.set_chunk(layout, chunk)?;
         }
-        let out = self.prefill_chunks(ids, chunk);
+        let out = self.prefill_chunks_inner(ids, chunk, multimodal);
         if chunk > 1 {
             if out.is_ok() && self.scan == ScanState::InPlace {
                 for (i, [_, scan_name]) in self.names.gdn.iter().enumerate() {
@@ -1454,6 +1538,15 @@ impl Qwen4ExpRunner {
     }
 
     fn prefill_chunks(&mut self, ids: &[u32], chunk: usize) -> Result<Vec<f32>> {
+        self.prefill_chunks_inner(ids, chunk, None)
+    }
+
+    fn prefill_chunks_inner(
+        &mut self,
+        ids: &[u32],
+        chunk: usize,
+        multimodal: Option<MultimodalPrefill<'_>>,
+    ) -> Result<Vec<f32>> {
         let which = if chunk > 1 {
             StepGraph::Prefill
         } else {
@@ -1471,11 +1564,22 @@ impl Qwen4ExpRunner {
         } else {
             self.cfg.vocab_size
         };
+        let hidden = self.cfg.hidden_size;
         let mut last = Vec::new();
         let mut at = 0usize;
         while at < ids.len() {
             let real = (ids.len() - at).min(chunk);
-            let out = self.step_on(which, &ids[at..at + real])?;
+            let out = match multimodal.as_ref() {
+                Some(mm) => self.step_on_inner(
+                    which,
+                    &ids[at..at + real],
+                    Some(&mm.ple_token_ids[at..at + real]),
+                    Some(&mm.inputs_embeds[at * hidden..(at + real) * hidden]),
+                    Some(&mm.section_positions[at..at + real]),
+                    real,
+                )?,
+                None => self.step_on(which, &ids[at..at + real])?,
+            };
             // The chunk's own last real position.
             last = if last_row {
                 out
@@ -1483,6 +1587,11 @@ impl Qwen4ExpRunner {
                 out[(real - 1) * row_width..real * row_width].to_vec()
             };
             at += real;
+        }
+        if let Some(mm) = multimodal {
+            self.mrope_pos = mm.next_mrope_pos;
+            self.session
+                .set_mrope_delta(self.consumed.saturating_sub(self.mrope_pos));
         }
         Ok(last)
     }
@@ -1869,6 +1978,7 @@ impl Qwen4ExpRunner {
             ple_bytes_transferred: 0,
             embed_host: None,
             consumed: 0,
+            mrope_pos: 0,
             tokens: Vec::new(),
             scan,
             layout,
@@ -1884,6 +1994,18 @@ impl Qwen4ExpRunner {
 
     /// One `run()` on `which`: `real` tokens right-padded into `which`'s chunk.
     fn step_on(&mut self, which: StepGraph, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.step_on_inner(which, tokens, None, None, None, tokens.len())
+    }
+
+    fn step_on_inner(
+        &mut self,
+        which: StepGraph,
+        tokens: &[u32],
+        ple_tokens_override: Option<&[u32]>,
+        host_embeds_override: Option<&[f32]>,
+        positions_override: Option<&[[usize; 4]]>,
+        mrope_advance: usize,
+    ) -> Result<Vec<f32>> {
         let chunk = match which {
             StepGraph::Decode => self.decode.chunk,
             StepGraph::Prefill => {
@@ -1929,7 +2051,7 @@ impl Qwen4ExpRunner {
         let mut toks: Vec<u32> = Vec::with_capacity(chunk);
         for i in 0..chunk {
             let t = if i < real {
-                tokens[i]
+                ple_tokens_override.map_or(tokens[i], |p| p[i])
             } else {
                 self.cfg.ple_eos_token_id
             };
@@ -1937,9 +2059,24 @@ impl Qwen4ExpRunner {
             ids.push(t as f32);
         }
 
-        let positions: Vec<[usize; 4]> = (0..chunk)
-            .map(|i| text_section_pos(self.consumed + i))
-            .collect();
+        let positions: Vec<[usize; 4]> = match positions_override {
+            Some(pos_slice) => {
+                self.session.record_mrope_positions(self.consumed, &pos_slice[..real]);
+                let pad_base = pos_slice.last().map(|p| p[0] + 1).unwrap_or(self.mrope_pos);
+                (0..chunk)
+                    .map(|i| {
+                        if i < real {
+                            pos_slice[i]
+                        } else {
+                            text_section_pos(pad_base + (i - real))
+                        }
+                    })
+                    .collect()
+            }
+            None => (0..chunk)
+                .map(|i| text_section_pos(self.mrope_pos + i))
+                .collect(),
+        };
         let (cos, sin) = mrope_tables(&self.cfg, chunk, Some(&positions));
 
         // n-gram rows, hashed against the history as it stands *before* this
@@ -1961,12 +2098,20 @@ impl Qwen4ExpRunner {
             }
         }
 
-        let host_embeds = host_embeds_for(
-            self.embed_host.as_deref(),
-            self.cfg.vocab_size,
-            self.cfg.hidden_size,
-            &toks,
-        );
+        let host_embeds = match host_embeds_override {
+            Some(embs) => {
+                let hidden = self.cfg.hidden_size;
+                let mut buf = vec![0.0f32; chunk * hidden];
+                buf[..real * hidden].copy_from_slice(&embs[..real * hidden]);
+                Some(buf)
+            }
+            None => host_embeds_for(
+                self.embed_host.as_deref(),
+                self.cfg.vocab_size,
+                self.cfg.hidden_size,
+                &toks,
+            ),
+        };
 
         self.session.set_real_len(real)?;
         let is_gpu_qsa_prefill =
@@ -2169,8 +2314,9 @@ impl Qwen4ExpRunner {
         for &t in &toks[..real] {
             self.session.push_token(t);
         }
-        self.tokens.extend_from_slice(&toks[..real]);
+        self.tokens.extend_from_slice(&tokens[..real]);
         self.consumed += real;
+        self.mrope_pos += mrope_advance;
         Ok(out)
     }
 }

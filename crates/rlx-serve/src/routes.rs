@@ -220,9 +220,31 @@ pub async fn chat_completions(
         .resolve(&req.model)
         .ok_or_else(|| ApiError::bad_request(format!("unknown model: {}", req.model)))?;
     req.validate_tools().map_err(ApiError::bad_request)?;
-    let prompt_ids = engine
-        .encode_chat(&req.compacted_turns())
-        .map_err(|e| ApiError::bad_request(format!("encode chat: {e}")))?;
+    let json_schema = req
+        .validate_response_format()
+        .map_err(ApiError::bad_request)?;
+    let images = req
+        .extract_vision_images()
+        .map_err(ApiError::bad_request)?;
+    let turns = req.compacted_turns();
+    let tools = req.tools_values();
+    let tpl_opts = req.template_options();
+    let (prompt_ids, vision_prompt) = if images.is_empty() {
+        let ids = engine
+            .encode_chat_with_options(&turns, &tools, &tpl_opts)
+            .map_err(|e| ApiError::bad_request(format!("encode chat: {e}")))?;
+        (ids, None)
+    } else {
+        if !engine.supports_vision() {
+            return Err(ApiError::bad_request(
+                "this model has no vision tower loaded (start with --mmproj)",
+            ));
+        }
+        let rendered = engine
+            .render_chat_with_options(&turns, &tools, &tpl_opts)
+            .map_err(|e| ApiError::bad_request(format!("render chat: {e}")))?;
+        (Vec::new(), Some(rendered))
+    };
     let (opts, bias) = to_sample_opts(&req.sampling(), req.logit_bias.as_ref());
     let want_lp = req.want_logprobs();
     let genreq = GenRequest {
@@ -237,6 +259,7 @@ pub async fn chat_completions(
             .map(StopField::into_vec)
             .unwrap_or_default(),
         want_logprobs: want_lp,
+        json_schema,
     };
     let model = req.model.clone();
 
@@ -360,7 +383,13 @@ pub async fn chat_completions(
                     }
                 }
             };
-            eng.run(&genreq, &mut emit);
+            if let Some(ref vp) = vision_prompt {
+                if let Err(e) = eng.run_vision(&genreq, vp, &images, &mut emit) {
+                    emit(StreamItem::Error(e.to_string()));
+                }
+            } else {
+                eng.run(&genreq, &mut emit);
+            }
         });
         return Ok(Sse::new(ReceiverStream::new(rx)).into_response());
     }
@@ -369,10 +398,17 @@ pub async fn chat_completions(
     let eng = engine.clone();
     let items = tokio::task::spawn_blocking(move || {
         let mut v = Vec::new();
-        eng.run(&genreq, &mut |it| {
+        let mut emit = |it| {
             v.push(it);
             true
-        });
+        };
+        if let Some(ref vp) = vision_prompt {
+            if let Err(e) = eng.run_vision(&genreq, vp, &images, &mut emit) {
+                emit(StreamItem::Error(e.to_string()));
+            }
+        } else {
+            eng.run(&genreq, &mut emit);
+        }
         v
     })
     .await
@@ -478,6 +514,7 @@ pub async fn completions(
             .map(StopField::into_vec)
             .unwrap_or_default(),
         want_logprobs: None,
+        json_schema: None,
     };
     let model = req.model.clone();
 

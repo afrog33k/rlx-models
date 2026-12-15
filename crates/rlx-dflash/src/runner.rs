@@ -1671,16 +1671,25 @@ impl<T: DflashTarget> DflashLoop<T> {
         if prompt.is_empty() {
             bail!("dflash: cannot seed from an empty prompt");
         }
-        self.drafter.reset();
         let step = self.target.prefill(prompt)?;
+        self.seed_with_step(prompt, step)
+    }
+
+    /// Seed the drafter from a target prefill step already produced by the
+    /// caller (for example a multimodal prefill with spliced vision rows).
+    pub fn seed_with_step(&mut self, history_tokens: &[u32], step: TargetStep) -> Result<u32> {
+        if history_tokens.is_empty() {
+            bail!("dflash: cannot seed from an empty prompt");
+        }
+        self.drafter.reset();
 
         let tap_dim = self.target.tap_dim();
-        let want = prompt.len() * tap_dim;
+        let want = history_tokens.len() * tap_dim;
         if step.taps.len() != want {
             bail!(
                 "dflash: prefill returned {} tap values for a {}-token prompt (want {want})",
                 step.taps.len(),
-                prompt.len()
+                history_tokens.len()
             );
         }
         let last = step
@@ -1692,7 +1701,7 @@ impl<T: DflashTarget> DflashLoop<T> {
             .context("dflash: prefill's final distribution is empty")?;
 
         self.drafter.inject(&step.taps)?;
-        self.drafter.record_history(prompt);
+        self.drafter.record_history(history_tokens);
         self.drafter.record_history(&[anchor]);
         Ok(anchor)
     }

@@ -10800,6 +10800,7 @@ name = "rlx-qwen4exp"
 version = "0.2.20"
 dependencies = [
  "anyhow",
+ "half",
  "rlx-cli",
  "rlx-cpu",
  "rlx-dflash",
@@ -11015,8 +11016,10 @@ version = "0.2.20"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "http-body-util",
+ "image",
  "rlx-guardrails",
  "rlx-models-core",
  "rlx-qwen3",
@@ -11024,6 +11027,7 @@ dependencies = [
  "rlx-text",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokenizers",
  "tokio",
  "tokio-stream",

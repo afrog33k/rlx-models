@@ -35,6 +35,7 @@ pub struct EngineSpec {
     pub single_sequence: bool,
     pub prefill_chunk: Option<usize>,
     pub dflash: Option<PathBuf>,
+    pub mmproj: Option<PathBuf>,
     pub cap: Option<usize>,
     pub qsa_long_ctx: bool,
     pub tap_export_dir: Option<PathBuf>,
@@ -63,6 +64,7 @@ impl EngineSpec {
             single_sequence: false,
             prefill_chunk: None,
             dflash: None,
+            mmproj: None,
             cap: None,
             qsa_long_ctx: false,
             tap_export_dir: None,
@@ -264,6 +266,9 @@ fn reject_qwen4_only_flags(spec: &EngineSpec) -> Result<()> {
     }
     if spec.dflash.is_some() {
         bail!("--dflash is only supported for --engine qwen4exp");
+    }
+    if spec.mmproj.is_some() {
+        bail!("--mmproj is only supported for --engine qwen4exp");
     }
     if spec.cap.is_some() {
         bail!("--cap is only supported for --engine qwen4exp");
@@ -654,11 +659,13 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
     #[cfg(feature = "qwen4exp")]
     {
         use crate::adapters::qwen4exp::{
-            Qwen4DflashEngine, Qwen4ExpServeRunner, default_eos_ids_for_cfg, fallback_chat_template,
+            Qwen4DflashEngine, Qwen4ExpServeRunner, Qwen4ExpVisionEngine,
+            default_eos_ids_for_cfg, fallback_chat_template,
         };
         use rlx_qwen4exp::config::Qwen4ExpConfig;
         use rlx_qwen4exp::dflash::Qwen4DflashRunner;
         use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
+        use rlx_qwen4exp::vision::VisionEncoder;
 
         if spec.continuous || spec.fused {
             bail!(
@@ -675,7 +682,10 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         if spec.ple_ram {
             opts = opts.ple_ram_resident(true);
         }
-        if spec.host_embed {
+        if spec.host_embed || spec.mmproj.is_some() {
+            if spec.mmproj.is_some() && !spec.host_embed {
+                eprintln!("[rlx-openai] --mmproj enables --host-embed automatically");
+            }
             opts = opts.host_embed(true);
         }
         if spec.single_sequence {
@@ -746,16 +756,33 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             if eos_ids.is_empty() {
                 eos_ids = default_eos_ids_for_cfg(runner.config());
             }
-            return Ok(Arc::new(
-                Qwen4DflashEngine::new(
-                    runner,
-                    spec.model_id.clone(),
-                    eos_ids,
-                    tokenizer,
-                    chat_template,
+            let vision = if let Some(ref mmproj_path) = spec.mmproj {
+                let mp = mmproj_path.to_str().ok_or_else(|| {
+                    anyhow::anyhow!("non-UTF-8 --mmproj path: {}", mmproj_path.display())
+                })?;
+                eprintln!(
+                    "[rlx-openai] loading qwen4exp vision tower {} on {device:?}",
+                    mmproj_path.display()
+                );
+                Some(
+                    VisionEncoder::open(runner.config(), mp, device)
+                        .with_context(|| format!("opening mmproj {}", mmproj_path.display()))?,
                 )
-                .with_tap_export_dir(spec.tap_export_dir.clone()),
-            ));
+            } else {
+                None
+            };
+            let mut engine = Qwen4DflashEngine::new(
+                runner,
+                spec.model_id.clone(),
+                eos_ids,
+                tokenizer,
+                chat_template,
+            )
+            .with_tap_export_dir(spec.tap_export_dir.clone());
+            if let Some(v) = vision {
+                engine = engine.with_vision(v);
+            }
+            return Ok(Arc::new(engine));
         }
         if spec.tap_export_dir.is_some() {
             bail!("--tap-export-dir requires --dflash DIR on --engine qwen4exp");
@@ -776,13 +803,41 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         if eos_ids.is_empty() {
             eos_ids = default_eos_ids_for_cfg(runner.config());
         }
-        Ok(single_lm(
+        if let Some(ref mmproj_path) = spec.mmproj {
+            let mp = mmproj_path.to_str().ok_or_else(|| {
+                anyhow::anyhow!("non-UTF-8 --mmproj path: {}", mmproj_path.display())
+            })?;
+            eprintln!(
+                "[rlx-openai] loading qwen4exp vision tower {} on {device:?}",
+                mmproj_path.display()
+            );
+            let vision = VisionEncoder::open(runner.config(), mp, device)
+                .with_context(|| format!("opening mmproj {}", mmproj_path.display()))?;
+            return Ok(Arc::new(Qwen4ExpVisionEngine::new(
+                runner,
+                vision,
+                spec.model_id.clone(),
+                eos_ids,
+                tokenizer,
+                chat_template,
+            )));
+        }
+        let mut engine = SingleEngine::new(
             Box::new(Qwen4ExpServeRunner::new(runner)),
-            spec,
-            eos_ids,
             tokenizer,
             chat_template,
-        ))
+            eos_ids,
+            spec.model_id.clone(),
+        )
+        .with_default_thinking_none(true);
+        if spec.prompt_cache_mb > 0 {
+            engine = engine.with_prompt_cache(spec.prompt_cache_mb << 20);
+            eprintln!(
+                "[rlx-openai] {}: prompt cache {} MiB",
+                spec.model_id, spec.prompt_cache_mb
+            );
+        }
+        Ok(Arc::new(engine))
     }
 }
 

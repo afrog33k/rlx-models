@@ -20,6 +20,8 @@ use rlx_qwen3::sampling::{apply_logit_bias, sample_token_with_history, softmax_l
 use rlx_runtime::lm::{LmRunner, SessionExtraState, SessionSnapshot};
 use rlx_text::{ChatTemplate, StreamingDetokenizer, TokenizerHandle};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 
 /// A single generation request, already tokenized and mapped to rlx types.
@@ -34,6 +36,170 @@ pub struct GenRequest {
     /// `Some(k)` ⇒ include the chosen token's log-prob and the top-`k`
     /// alternatives.
     pub want_logprobs: Option<usize>,
+    /// Optional JSON / JSON-Schema decoding constraint (`response_format`).
+    pub json_schema: Option<rlx_runtime::model::json_schema::JsonSchema>,
+}
+
+/// Template kwargs forwarded to Jinja chat templates (`enable_thinking`,
+/// `reasoning_effort`, and arbitrary `chat_template_kwargs` entries).
+#[derive(Debug, Clone, Default)]
+pub struct ChatTemplateOptions {
+    pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<String>,
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Fixed-capacity LRU cache keyed by SHA-256 digests (`[u8; 32]`), used to
+/// skip redundant ViT encodes when the same screenshot is sent across turns.
+#[derive(Debug)]
+pub struct Sha256LruCache<V> {
+    cap: usize,
+    order: VecDeque<[u8; 32]>,
+    map: HashMap<[u8; 32], V>,
+    hits: u64,
+    misses: u64,
+}
+
+impl<V: Clone> Sha256LruCache<V> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            order: VecDeque::new(),
+            map: HashMap::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn get(&mut self, key: &[u8; 32]) -> Option<V> {
+        if let Some(val) = self.map.get(key).cloned() {
+            self.hits += 1;
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+                self.order.push_back(*key);
+            }
+            Some(val)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: [u8; 32], value: V) {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+            self.map.insert(key, value);
+            return;
+        }
+        if self.map.len() >= self.cap
+            && let Some(evict) = self.order.pop_front()
+        {
+            self.map.remove(&evict);
+        }
+        self.order.push_back(key);
+        self.map.insert(key, value);
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+}
+
+/// Render chat turns through an optional Jinja [`ChatTemplate`] with tool
+/// definitions, `enable_thinking`, `reasoning_effort`, and extra kwargs.
+pub fn render_chat_template(
+    template: Option<&ChatTemplate>,
+    turns: &[ChatTurn],
+    tools: &[serde_json::Value],
+    opts: &ChatTemplateOptions,
+    default_thinking_none: bool,
+) -> Result<String> {
+    let Some(t) = template else {
+        return Ok(turns
+            .iter()
+            .map(|m| format!("{}: {}\n", m.role, m.content))
+            .collect());
+    };
+    let msgs: Vec<serde_json::Value> = turns
+        .iter()
+        .map(|m| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("role".to_string(), serde_json::json!(m.role));
+            obj.insert("content".to_string(), serde_json::json!(m.content));
+            if let Some(name) = &m.tool_name {
+                obj.insert("name".to_string(), serde_json::json!(name));
+            }
+            if !m.tool_calls.is_empty() {
+                let calls: Vec<serde_json::Value> = m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| {
+                        serde_json::json!({
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments,
+                            }
+                        })
+                    })
+                    .collect();
+                obj.insert("tool_calls".to_string(), serde_json::Value::Array(calls));
+            }
+            serde_json::Value::Object(obj)
+        })
+        .collect();
+    let mut extra = opts.extra.clone();
+    if let Some(ref eff) = opts.reasoning_effort
+        && !extra.contains_key("reasoning_effort")
+    {
+        extra.insert(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String(eff.clone()),
+        );
+    }
+    if let Some(think) = opts.enable_thinking {
+        extra.insert("enable_thinking".to_string(), serde_json::Value::Bool(think));
+    } else if !extra.contains_key("enable_thinking")
+        && (default_thinking_none || extra.contains_key("reasoning_effort"))
+    {
+        // Leaving `enable_thinking` as `none` avoids Jinja conflicts with
+        // explicit `reasoning_effort` values (`low`/`high`/`xhigh`/`off`).
+        extra.insert("enable_thinking".to_string(), serde_json::Value::Null);
+    }
+    let fallback_enable_thinking = opts
+        .enable_thinking
+        .or_else(|| {
+            extra
+                .get("enable_thinking")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or_else(|| match opts.reasoning_effort.as_deref() {
+            Some("off") => false,
+            Some(_) => true,
+            None => default_thinking_none,
+        });
+    let render_opts = rlx_text::ChatRenderOptions {
+        add_generation_prompt: true,
+        tools: tools.to_vec(),
+        enable_thinking: fallback_enable_thinking,
+        extra: extra.into_iter().collect(),
+    };
+    t.render_json_with_options(&msgs, render_opts)
 }
 
 /// Why generation ended.
@@ -214,6 +380,56 @@ pub fn decode_loop(
     decode_loop_tracking(runner, req, logits, detok, emit, None)
 }
 
+fn constrain_logits_to_schema(
+    logits: &mut [f32],
+    prefix: &rlx_runtime::model::json_schema::SchemaPrefix,
+    stop_ids: &[u32],
+    detok: &mut dyn FnMut(u32) -> Result<String>,
+) -> Result<()> {
+    let complete = prefix.complete();
+    let mut order: Vec<usize> = (0..logits.len())
+        .filter(|&i| logits[i].is_finite())
+        .collect();
+    order.sort_unstable_by(|&a, &b| {
+        logits[b]
+            .partial_cmp(&logits[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut allowed = vec![false; logits.len()];
+    let mut any_allowed = false;
+    // Check top-128 first; fall back to the full vocabulary only if none fit.
+    for (rank, &idx) in order.iter().enumerate() {
+        if rank == 128 && any_allowed {
+            break;
+        }
+        let id = idx as u32;
+        if stop_ids.contains(&id) {
+            if complete {
+                allowed[idx] = true;
+                any_allowed = true;
+            }
+            continue;
+        }
+        if let Ok(piece) = detok(id)
+            && !piece.is_empty()
+        {
+            let mut probe = prefix.clone();
+            if probe.feed_str(&piece) {
+                allowed[idx] = true;
+                any_allowed = true;
+            }
+        }
+    }
+    if any_allowed {
+        for (i, val) in logits.iter_mut().enumerate() {
+            if !allowed[i] {
+                *val = f32::NEG_INFINITY;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode_loop_tracking(
     runner: &mut dyn LmRunner,
     req: &GenRequest,
@@ -227,9 +443,13 @@ fn decode_loop_tracking(
     let mut emitted = String::new();
     let mut completion = 0usize;
     let mut finish = FinishReason::Length;
+    let mut json_prefix = req.json_schema.as_ref().map(|s| s.prefix());
 
     for step in 0..req.max_tokens {
         apply_logit_bias(&mut logits, &req.bias);
+        if let Some(ref prefix) = json_prefix {
+            constrain_logits_to_schema(&mut logits, prefix, &req.stop_ids, detok)?;
+        }
         let tok = sample_token_with_history(&logits, &req.opts, &history, step as u64);
 
         // EOS id ends generation without emitting any text for the token.
@@ -240,6 +460,9 @@ fn decode_loop_tracking(
 
         let logprob = req.want_logprobs.map(|k| top_logprobs(&logits, tok, k));
         let delta = detok(tok)?;
+        if let Some(ref mut prefix) = json_prefix {
+            let _ = prefix.feed_str(&delta);
+        }
         completion += 1;
 
         // Stop strings are matched on decoded text and may span tokens.
@@ -294,9 +517,48 @@ pub struct VisionImage {
     pub rgb: Vec<u8>,
     pub width: usize,
     pub height: usize,
+    pub sha256: [u8; 32],
 }
 
 impl VisionImage {
+    /// Decode PNG/JPEG/etc. encoded image bytes, computing SHA-256 over the
+    /// raw compressed bytes for zero-decode cache hits.
+    pub fn from_encoded_bytes(bytes: &[u8]) -> Result<Self> {
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
+        let img = image::load_from_memory(bytes)
+            .map_err(|e| anyhow::anyhow!("decoding image: {e}"))?;
+        let rgb = img.to_rgb8();
+        Ok(Self {
+            width: rgb.width() as usize,
+            height: rgb.height() as usize,
+            rgb: rgb.into_raw(),
+            sha256,
+        })
+    }
+
+    /// Construct from raw RGB8 pixels, computing SHA-256 over dimensions + pixels.
+    pub fn from_rgb(rgb: Vec<u8>, width: usize, height: usize) -> Result<Self> {
+        let mut h = Sha256::new();
+        h.update((width as u64).to_le_bytes());
+        h.update((height as u64).to_le_bytes());
+        h.update(&rgb);
+        let img = Self {
+            rgb,
+            width,
+            height,
+            sha256: h.finalize().into(),
+        };
+        if !img.is_consistent() {
+            anyhow::bail!(
+                "inconsistent vision image buffer: {} bytes for {}x{}x3",
+                img.rgb.len(),
+                img.width,
+                img.height
+            );
+        }
+        Ok(img)
+    }
+
     /// Whether the buffer is the size the dimensions claim.
     ///
     /// Checked rather than trusted: a short buffer reaching a vision tower is
@@ -344,6 +606,28 @@ pub trait Engine: Send + Sync {
     ) -> Result<Vec<u32>> {
         let _ = think;
         self.encode_chat_with_tools(turns, tools)
+    }
+
+    /// Full template rendering & tokenization accepting `chat_template_kwargs`
+    /// and `reasoning_effort`.
+    fn encode_chat_with_options(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+        opts: &ChatTemplateOptions,
+    ) -> Result<Vec<u32>> {
+        self.encode_chat_full(turns, tools, opts.enable_thinking)
+    }
+
+    /// Full template text rendering accepting `chat_template_kwargs` and
+    /// `reasoning_effort` (for multimodal placeholder expansion before tokenizing).
+    fn render_chat_with_options(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+        opts: &ChatTemplateOptions,
+    ) -> Result<String> {
+        self.render_chat(turns, tools, opts.enable_thinking)
     }
 
     /// Whether this engine's chat template can be told about tools.
@@ -698,6 +982,7 @@ pub struct SingleEngine {
     cache: Option<Mutex<PromptCache>>,
     park: Mutex<SessionParkState>,
     pool: ParkBufferPool,
+    default_thinking_none: bool,
 }
 
 impl SingleEngine {
@@ -717,7 +1002,16 @@ impl SingleEngine {
             cache: None,
             park: Mutex::new(SessionParkState::default()),
             pool: ParkBufferPool::new(DEFAULT_PARK_POOL_BYTES),
+            default_thinking_none: false,
         }
+    }
+
+    /// When true, omits `enable_thinking=false` default so templates like Qwen4
+    /// retain their native default unless overridden via `chat_template_kwargs`
+    /// or `reasoning_effort`.
+    pub fn with_default_thinking_none(mut self, yes: bool) -> Self {
+        self.default_thinking_none = yes;
+        self
     }
 
     /// Enable the prompt-prefix KV cache, bounded to `cap_bytes` of KV data.
@@ -816,24 +1110,74 @@ impl Engine for SingleEngine {
     }
 
     fn encode_chat(&self, turns: &[ChatTurn]) -> Result<Vec<u32>> {
-        let text = match &self.chat_template {
-            Some(t) => {
-                let msgs: Vec<rlx_text::ChatMessage> = turns
-                    .iter()
-                    .map(|m| rlx_text::ChatMessage {
-                        role: m.role.clone(),
-                        content: m.content.clone(),
-                    })
-                    .collect();
-                t.render(&msgs, true)?
-            }
-            // No template: concatenate roles plainly.
-            None => turns
-                .iter()
-                .map(|m| format!("{}: {}\n", m.role, m.content))
-                .collect::<String>(),
+        self.encode_chat_with_options(turns, &[], &ChatTemplateOptions::default())
+    }
+
+    fn encode_chat_with_tools(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+    ) -> Result<Vec<u32>> {
+        self.encode_chat_with_options(turns, tools, &ChatTemplateOptions::default())
+    }
+
+    fn encode_chat_full(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+        think: Option<bool>,
+    ) -> Result<Vec<u32>> {
+        let opts = ChatTemplateOptions {
+            enable_thinking: think,
+            ..Default::default()
         };
+        self.encode_chat_with_options(turns, tools, &opts)
+    }
+
+    fn encode_chat_with_options(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+        opts: &ChatTemplateOptions,
+    ) -> Result<Vec<u32>> {
+        let text = self.render_chat_with_options(turns, tools, opts)?;
         self.encode_text(&text)
+    }
+
+    fn supports_tools(&self) -> bool {
+        self.chat_template.is_some()
+    }
+
+    fn supports_thinking(&self) -> bool {
+        self.chat_template.is_some()
+    }
+
+    fn render_chat(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+        think: Option<bool>,
+    ) -> Result<String> {
+        let opts = ChatTemplateOptions {
+            enable_thinking: think,
+            ..Default::default()
+        };
+        self.render_chat_with_options(turns, tools, &opts)
+    }
+
+    fn render_chat_with_options(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+        opts: &ChatTemplateOptions,
+    ) -> Result<String> {
+        render_chat_template(
+            self.chat_template.as_ref(),
+            turns,
+            tools,
+            opts,
+            self.default_thinking_none,
+        )
     }
 
     fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
@@ -1169,6 +1513,7 @@ mod tests {
             stop_ids: vec![],
             stop_strings: vec![],
             want_logprobs: None,
+            json_schema: None,
         }
     }
 
@@ -1504,6 +1849,7 @@ mod tests {
             stop_ids: vec![],
             stop_strings: vec![],
             want_logprobs: None,
+            json_schema: None,
         };
         let mut out = Vec::new();
         engine.run(&r, &mut |item| {
