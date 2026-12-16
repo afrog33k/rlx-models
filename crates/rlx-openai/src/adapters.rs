@@ -92,16 +92,34 @@ pub mod qwen4exp {
     use rlx_serve::engine::{
         ChatTemplateOptions, ChatTurn, Engine, FinishReason, GenRequest, ModelCard,
         SessionImportInfo, Sha256LruCache, SpecDecodeStats, SpecMetricsSnapshot, StreamItem,
-        VisionImage, decode_loop, render_chat_template, run_generation,
+        VisionImage, decode_loop, render_chat_template, run_generation, sha256_vision_prefix,
     };
     use rlx_serve::stop;
     use rlx_text::{ChatTemplate, StreamingDetokenizer, TokenizerHandle};
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     pub const VISION_EMBED_CACHE_CAP: usize = 16;
+    pub const VISION_KV_CACHE_CAP: usize = 4;
+
+    /// Token boundary right after `<|vision_end|>` (or last image span), when
+    /// at least one trailing suffix token remains to produce logits.
+    pub fn vision_prefix_split(
+        tokenizer: &TokenizerHandle,
+        prompt_ids: &[u32],
+        spans: &[ImageSpan<'_>],
+    ) -> Option<usize> {
+        let last_end = spans.iter().map(|s| s.start + s.n_tokens()).max()?;
+        let vision_end_id = tokenizer.raw().token_to_id("<|vision_end|>");
+        let split = if vision_end_id.is_some_and(|id| prompt_ids.get(last_end) == Some(&id)) {
+            last_end + 1
+        } else {
+            last_end
+        };
+        (split > 0 && split < prompt_ids.len()).then_some(split)
+    }
 
     const QWEN4_FALLBACK_TEMPLATE: &str = concat!(
         "{%- set enable_thinking = enable_thinking | default(none) -%}",
@@ -346,6 +364,7 @@ pub mod qwen4exp {
     pub struct Qwen4DflashEngine {
         runner: Mutex<Qwen4DflashRunner>,
         vision: Option<Mutex<Qwen4VisionPipeline>>,
+        prefix_kv: Mutex<Sha256LruCache<SessionSnapshot>>,
         model_id: String,
         eos_ids: Vec<u32>,
         tokenizer: TokenizerHandle,
@@ -370,6 +389,7 @@ pub mod qwen4exp {
             Self {
                 runner: Mutex::new(runner),
                 vision: None,
+                prefix_kv: Mutex::new(Sha256LruCache::new(VISION_KV_CACHE_CAP)),
                 model_id,
                 eos_ids,
                 tokenizer,
@@ -607,25 +627,82 @@ pub mod qwen4exp {
             let Some(ref vision_mtx) = self.vision else {
                 bail!("qwen4exp+dflash has no vision tower loaded (pass --mmproj PATH)");
             };
+            let t_total = Instant::now();
             let cfg = {
                 let runner = self.runner.lock().expect("dflash runner mutex poisoned");
                 runner.config().clone()
             };
-            let (prompt_ids, encoded, span_starts) = {
+            let t_vit = Instant::now();
+            let (vit_hits_before, (prompt_ids, encoded, span_starts), vit_hits_after) = {
                 let mut vision = vision_mtx.lock().expect("vision pipeline mutex poisoned");
-                prepare_multimodal_inputs(&self.tokenizer, &cfg, prompt, images, &mut vision)?
+                let h0 = vision.cache_stats().0;
+                let res = prepare_multimodal_inputs(&self.tokenizer, &cfg, prompt, images, &mut vision)?;
+                let h1 = vision.cache_stats().0;
+                (h0, res, h1)
             };
+            let vit_ms = t_vit.elapsed().as_secs_f64() * 1e3;
+            let vit_hit = vit_hits_after > vit_hits_before;
+            let img_tokens: usize = encoded.iter().map(|e| e.n_tokens).sum();
             let spans = build_image_spans(&encoded, &span_starts)?;
+            let split = vision_prefix_split(&self.tokenizer, &prompt_ids, &spans);
             let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
-            if runner.position() > 0 {
-                runner.reset()?;
-            }
             let n_prompt = prompt_ids.len();
+            let mut kv_hit = false;
+            let mut out_stats: Option<Qwen4DflashStats> = None;
             self.drive_dflash_stream(req, n_prompt, emit, |cb| {
-                let (toks, stats) =
-                    runner.generate_greedy_multimodal(&prompt_ids, &spans, req.max_tokens, cb)?;
+                let (toks, stats) = if let Some(split) = split {
+                    let prefix = &prompt_ids[..split];
+                    let suffix = &prompt_ids[split..];
+                    let key = sha256_vision_prefix(prefix, images);
+                    let cached = self
+                        .prefix_kv
+                        .lock()
+                        .expect("dflash prefix_kv mutex poisoned")
+                        .get(&key)
+                        .filter(|s| s.tokens.as_slice() == prefix);
+                    if let Some(snap) = cached
+                        && runner.restore_session(&snap)
+                    {
+                        kv_hit = true;
+                        runner.generate_greedy_continue(suffix, req.max_tokens, cb)?
+                    } else {
+                        if runner.position() > 0 {
+                            runner.reset()?;
+                        }
+                        runner.prefill_multimodal_only(prefix, &spans)?;
+                        if let Some(snap) = runner.export_session() {
+                            self.prefix_kv
+                                .lock()
+                                .expect("dflash prefix_kv mutex poisoned")
+                                .insert(key, snap);
+                        }
+                        runner.generate_greedy_continue(suffix, req.max_tokens, cb)?
+                    }
+                } else {
+                    if runner.position() > 0 {
+                        runner.reset()?;
+                    }
+                    runner.generate_greedy_multimodal(&prompt_ids, &spans, req.max_tokens, cb)?
+                };
+                out_stats = Some(stats.clone());
                 Ok((toks, stats, None))
             });
+            if let Some(st) = out_stats {
+                eprintln!(
+                    "[rlx-qwen4-vision] engine=dflash prompt_tok={} prefix_tok={} img_tok={} vit_ms={:.2} vit_hit={} kv_hit={} prefill_ms={:.2} draft_ms={:.2} verify_ms={:.2} al={:.2} total_ms={:.2}",
+                    n_prompt,
+                    split.unwrap_or(0),
+                    img_tokens,
+                    vit_ms,
+                    vit_hit,
+                    kv_hit,
+                    st.prefill_ms,
+                    st.draft_ms,
+                    st.verify_ms,
+                    st.al,
+                    t_total.elapsed().as_secs_f64() * 1e3,
+                );
+            }
             Ok(())
         }
 
@@ -697,6 +774,7 @@ pub mod qwen4exp {
     pub struct Qwen4ExpVisionEngine {
         runner: Mutex<Qwen4ExpRunner>,
         vision: Mutex<Qwen4VisionPipeline>,
+        prefix_kv: Mutex<Sha256LruCache<SessionSnapshot>>,
         model_id: String,
         eos_ids: Vec<u32>,
         tokenizer: TokenizerHandle,
@@ -715,11 +793,18 @@ pub mod qwen4exp {
             Self {
                 runner: Mutex::new(runner),
                 vision: Mutex::new(Qwen4VisionPipeline::new(vision)),
+                prefix_kv: Mutex::new(Sha256LruCache::new(VISION_KV_CACHE_CAP)),
                 model_id,
                 eos_ids,
                 tokenizer,
                 chat_template,
             }
+        }
+
+        #[cfg(test)]
+        pub fn prefix_kv_stats(&self) -> (u64, u64, usize) {
+            let g = self.prefix_kv.lock().expect("prefix_kv mutex poisoned");
+            (g.hits(), g.misses(), g.len())
         }
     }
 
@@ -839,25 +924,83 @@ pub mod qwen4exp {
             images: &[VisionImage],
             emit: &mut dyn FnMut(StreamItem) -> bool,
         ) -> Result<()> {
+            let t_total = Instant::now();
             let cfg = {
                 let runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
                 runner.config().clone()
             };
-            let (prompt_ids, encoded, span_starts) = {
+            let t_vit = Instant::now();
+            let (vit_hits_before, (prompt_ids, encoded, span_starts), vit_hits_after) = {
                 let mut vision = self.vision.lock().expect("vision pipeline mutex poisoned");
-                prepare_multimodal_inputs(&self.tokenizer, &cfg, prompt, images, &mut vision)?
+                let h0 = vision.cache_stats().0;
+                let res = prepare_multimodal_inputs(&self.tokenizer, &cfg, prompt, images, &mut vision)?;
+                let h1 = vision.cache_stats().0;
+                (h0, res, h1)
             };
+            let vit_ms = t_vit.elapsed().as_secs_f64() * 1e3;
+            let vit_hit = vit_hits_after > vit_hits_before;
+            let img_tokens: usize = encoded.iter().map(|e| e.n_tokens).sum();
             let spans = build_image_spans(&encoded, &span_starts)?;
+            let split = vision_prefix_split(&self.tokenizer, &prompt_ids, &spans);
             let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
-            if runner.position() > 0 {
-                runner.reset()?;
-            }
-            let logits = runner.prefill_multimodal_logits(&prompt_ids, &spans)?;
+            let t_pre = Instant::now();
+            let mut kv_hit = false;
+            let logits = if let Some(split) = split {
+                let prefix = &prompt_ids[..split];
+                let suffix = &prompt_ids[split..];
+                let key = sha256_vision_prefix(prefix, images);
+                let cached = self
+                    .prefix_kv
+                    .lock()
+                    .expect("prefix_kv mutex poisoned")
+                    .get(&key)
+                    .filter(|s| s.tokens.as_slice() == prefix);
+                if let Some(snap) = cached
+                    && runner.restore_session(&snap)
+                {
+                    kv_hit = true;
+                    runner.prefill_logits(suffix)?
+                } else {
+                    if runner.position() > 0 {
+                        runner.reset()?;
+                    }
+                    let _ = runner.prefill_multimodal_logits(prefix, &spans)?;
+                    if let Some(snap) = runner.export_session() {
+                        self.prefix_kv
+                            .lock()
+                            .expect("prefix_kv mutex poisoned")
+                            .insert(key, snap);
+                    }
+                    runner.prefill_logits(suffix)?
+                }
+            } else {
+                if runner.position() > 0 {
+                    runner.reset()?;
+                }
+                runner.prefill_multimodal_logits(&prompt_ids, &spans)?
+            };
+            let prefill_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+            let t_dec = Instant::now();
+            let n_prompt = prompt_ids.len();
             let mut vision_req = req.clone();
             vision_req.prompt_ids = prompt_ids;
             let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
             let mut detok_fn = |id: u32| detok.push(id);
-            decode_loop(&mut *runner, &vision_req, logits, &mut detok_fn, emit)
+            let res = decode_loop(&mut *runner, &vision_req, logits, &mut detok_fn, emit);
+            let decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[rlx-qwen4-vision] engine=ar prompt_tok={} prefix_tok={} img_tok={} vit_ms={:.2} vit_hit={} kv_hit={} prefill_ms={:.2} decode_ms={:.2} total_ms={:.2}",
+                n_prompt,
+                split.unwrap_or(0),
+                img_tokens,
+                vit_ms,
+                vit_hit,
+                kv_hit,
+                prefill_ms,
+                decode_ms,
+                t_total.elapsed().as_secs_f64() * 1e3,
+            );
+            res
         }
 
         fn export_session_wire(&self) -> Result<Vec<u8>> {
@@ -1173,6 +1316,137 @@ pub mod qwen4exp {
             assert_eq!(ids1, ids2);
             assert_eq!(starts1, starts2);
             assert_eq!(enc1[0].embeddings, enc2[0].embeddings);
+        }
+
+        #[test]
+        fn qwen4_vision_engine_post_image_prefix_kv_cache_hits_and_matches_uncached() {
+            use rlx_qwen4exp::vit::{VisionConfig, vision_tensor_shapes};
+
+            let cfg = synth::tiny_config(256);
+            let make_vision = |vcfg: &VisionConfig| {
+                let mut vweights = std::collections::HashMap::new();
+                for (i, (name, shape)) in vision_tensor_shapes(vcfg, 4).into_iter().enumerate() {
+                    let n: usize = shape.iter().product();
+                    vweights.insert(name, (synth::fill(n, 700 + i as u64), shape));
+                }
+                VisionEncoder::from_tensors(vcfg.clone(), vweights, Device::Cpu)
+            };
+            let vcfg = VisionConfig {
+                patch_size: 4,
+                n_embd: 8,
+                n_head: 2,
+                n_layer: 1,
+                image_size: 8,
+                n_ff: 16,
+                n_merge: 2,
+                eps: 1e-6,
+                projector_type: "qwen3vl_merger".into(),
+                image_mean: [0.5, 0.5, 0.5],
+                image_std: [0.5, 0.5, 0.5],
+                llm_hidden_size: cfg.hidden_size,
+                image_min_pixels: 8 * 8,
+                image_max_pixels: 8 * 8,
+                rope_theta: 10_000.0,
+                deepstack_layers: Vec::new(),
+            };
+            let make_host_runner = || {
+                let mut tensors = synth::synth_tensors(&cfg, 19);
+                tensors.remove("per_layer_token_embd.weight");
+                let mut wm = WeightMap::from_tensors(tensors.clone());
+                let mut wm_pre = WeightMap::from_tensors(tensors);
+                let rows = PleHash::derive(&cfg, 0).padded_rows as usize;
+                let hd = cfg.ple_head_dim;
+                let ple = DensePleTable {
+                    data: (0..rows * hd)
+                        .map(|i| ((i % 83) as f32 - 41.0) * 0.003)
+                        .collect(),
+                    rows,
+                    head_dim: hd,
+                };
+                let mut opts = RunnerOptions::new(Device::Cpu);
+                opts.cap = 64;
+                opts.prefill_chunk = 4;
+                opts.host_embed = true;
+                opts.scan = Some(ScanState::Portable);
+                Qwen4ExpRunner::from_sources(
+                    cfg.clone(),
+                    &mut WeightMapSource(&mut wm),
+                    &mut WeightMapSource(&mut wm_pre),
+                    opts,
+                )
+                .expect("build tiny host-embed qwen4exp runner")
+                .with_ple_rows(Box::new(ple))
+            };
+            let make_tok = || {
+                let raw_tok = rlx_text::tokenizer::RawTokenizer::from_bytes(
+                    br#"{
+                  "version": "1.0",
+                  "added_tokens": [
+                    {"id": 3, "content": "<|vision_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                    {"id": 4, "content": "<|image_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                    {"id": 5, "content": "<|vision_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+                  ],
+                  "model": {
+                    "type": "WordLevel",
+                    "vocab": {"<unk>": 0, "hello": 1, "world": 2, "<|vision_start|>": 3, "<|image_pad|>": 4, "<|vision_end|>": 5, "there": 6},
+                    "unk_token": "<unk>"
+                  }
+                }"#,
+                )
+                .unwrap();
+                TokenizerHandle::from_raw(raw_tok)
+            };
+            let eng = Qwen4ExpVisionEngine::new(
+                make_host_runner(),
+                make_vision(&vcfg),
+                "qwen4-test".into(),
+                vec![],
+                make_tok(),
+                None,
+            );
+            let oracle = Qwen4ExpVisionEngine::new(
+                make_host_runner(),
+                make_vision(&vcfg),
+                "qwen4-oracle".into(),
+                vec![],
+                make_tok(),
+                None,
+            );
+            let img = VisionImage::from_rgb(vec![42u8; 8 * 8 * 3], 8, 8).unwrap();
+            let run_vis = |engine: &Qwen4ExpVisionEngine, prompt: &str| -> Vec<u32> {
+                let req = GenRequest {
+                    prompt_ids: vec![],
+                    opts: SampleOpts::greedy(),
+                    bias: vec![],
+                    max_tokens: 4,
+                    stop_ids: vec![],
+                    stop_strings: vec![],
+                    want_logprobs: None,
+                    json_schema: None,
+                };
+                let mut ids = Vec::new();
+                engine
+                    .run_vision(&req, prompt, std::slice::from_ref(&img), &mut |item| {
+                        match item {
+                            StreamItem::Token { id, .. } => ids.push(id),
+                            StreamItem::Error(e) => panic!("vision error: {e}"),
+                            _ => {}
+                        }
+                        true
+                    })
+                    .unwrap();
+                ids
+            };
+
+            let p1 = "hello<|vision_start|><|image_pad|><|vision_end|>world";
+            let p2 = "hello<|vision_start|><|image_pad|><|vision_end|>there";
+            let _ = run_vis(&eng, p1);
+            assert_eq!(eng.prefix_kv_stats(), (0, 1, 1));
+
+            let got_cached = run_vis(&eng, p2);
+            assert_eq!(eng.prefix_kv_stats(), (1, 1, 1));
+            let want_uncached = run_vis(&oracle, p2);
+            assert_eq!(got_cached, want_uncached);
         }
     }
 }

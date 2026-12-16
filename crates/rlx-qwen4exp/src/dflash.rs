@@ -632,9 +632,10 @@ impl Qwen4DflashTarget {
         if prompt.is_empty() {
             bail!("qwen4exp(dflash): prefill requires non-empty prompt");
         }
-        if prompt.len() > self.cap {
+        if self.consumed + prompt.len() > self.cap {
             bail!(
-                "qwen4exp(dflash): prompt length {} exceeds capacity {}",
+                "qwen4exp(dflash): {} + {} positions exceeds capacity {}",
+                self.consumed,
                 prompt.len(),
                 self.cap
             );
@@ -687,6 +688,29 @@ impl Qwen4DflashTarget {
                     }
                 }
                 self.prefill_handles_prepared = true;
+            }
+            self.session.set_chunk(prefill_layout.clone(), chunk)?;
+            if gpu_qsa_kv && self.consumed > 0 {
+                let mut hnames: Vec<&str> = Vec::new();
+                for ai in 0..self.names.attn.len() {
+                    if prefill_layout.kv_quant == KvQuantMode::Int8 {
+                        hnames.push(self.names.attn_q[ai][0].as_str());
+                        hnames.push(self.names.attn_q[ai][1].as_str());
+                        hnames.push(self.names.attn_scale[ai][0].as_str());
+                        hnames.push(self.names.attn_scale[ai][1].as_str());
+                    } else {
+                        hnames.push(self.names.attn[ai][0].as_str());
+                        hnames.push(self.names.attn[ai][1].as_str());
+                    }
+                    if prefill_layout.qsa_long_ctx {
+                        hnames.push(self.names.idx_pooled[ai].as_str());
+                        hnames.push(self.names.idx_tail[ai].as_str());
+                    }
+                }
+                if !hnames.is_empty() && !prefill_graph.copy_gpu_handles_from(&self.verify, &hnames) {
+                    self.prefill = Some((prefill_graph, prefill_layout, chunk));
+                    bail!("qwen4exp(dflash): D2D sync verify -> prefill QSA/KV handles failed");
+                }
             }
             let res: Result<()> = (|| {
                 let mut at = 0usize;
@@ -842,6 +866,7 @@ impl Qwen4DflashTarget {
             res?;
             self.session
                 .set_chunk(self.verify_layout.clone(), self.block_size)?;
+            self.handles_bound = false;
             self.bind_resident_handles()?;
             first_tok = argmax_u32(&last_logits);
         } else {
@@ -1886,7 +1911,77 @@ impl Qwen4DflashRunner {
         Qwen4DflashStats,
         Option<crate::tap_export::ExportedTaps>,
     )> {
-        self.generate_greedy_with_taps_inner(prompt_ids, None, n_new, capture_taps, on_token)
+        self.generate_greedy_with_taps_inner(prompt_ids, None, n_new, capture_taps, false, on_token)
+    }
+
+    /// Prefill `prefix_ids` with `images` into both target and drafter without
+    /// emitting a first token, so `export_session()` captures the post-image
+    /// state for prefix caching.
+    #[cfg(feature = "vision")]
+    pub fn prefill_multimodal_only(
+        &mut self,
+        prefix_ids: &[u32],
+        images: &[crate::vision::ImageSpan<'_>],
+    ) -> Result<()> {
+        if images.is_empty() {
+            bail!("qwen4exp(dflash): prefill_multimodal_only requires at least one image");
+        }
+        if self.position() > 0 {
+            self.reset()?;
+        }
+        let embed_table = self.target.embed_host.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "qwen4exp(dflash): multimodal prefill requires RunnerOptions::host_embed(true)"
+            )
+        })?;
+        let (batch, next_mrope) = crate::vision::assemble_multimodal_at(
+            &self.target.cfg,
+            prefix_ids,
+            embed_table.as_slice(),
+            images,
+            self.target.mrope_pos,
+        )?;
+        self.drafter.reset();
+        let (pre, skipped_taps) = self.target.prefill_batch_impl(
+            prefix_ids,
+            Some(&batch.inputs_embeds),
+            Some(&batch.ple_token_ids),
+            Some(&batch.section_positions),
+            Some(next_mrope),
+            self.target.dflash_window,
+        )?;
+        if skipped_taps > 0 {
+            self.drafter.skip_past(skipped_taps);
+        }
+        self.drafter.inject(&pre.taps)?;
+        let mut verbatim_ids = prefix_ids.to_vec();
+        for span in images {
+            let start = span.start;
+            let end = (start + span.n_tokens()).min(verbatim_ids.len());
+            verbatim_ids[start..end].fill(u32::MAX);
+        }
+        self.drafter.record_history(&verbatim_ids);
+        Ok(())
+    }
+
+    /// Continue greedy DFlash2 generation from an already-prefilled or
+    /// restored session (`self.position() > 0`), prefilling `suffix_ids`
+    /// without resetting the drafter.
+    pub fn generate_greedy_continue(
+        &mut self,
+        suffix_ids: &[u32],
+        n_new: usize,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, Qwen4DflashStats)> {
+        let (out, stats, _) = self.generate_greedy_with_taps_inner(
+            suffix_ids,
+            None,
+            n_new,
+            false,
+            true,
+            on_token,
+        )?;
+        Ok((out, stats))
     }
 
     /// Generate up to `n_new` tokens greedily from a multimodal prompt using
@@ -1905,7 +2000,7 @@ impl Qwen4DflashRunner {
         }
         if n_new == 0 {
             let (out, stats, _) =
-                self.generate_greedy_with_taps_inner(prompt_ids, None, 0, false, on_token)?;
+                self.generate_greedy_with_taps_inner(prompt_ids, None, 0, false, false, on_token)?;
             return Ok((out, stats));
         }
         let embed_table = self.target.embed_host.as_deref().ok_or_else(|| {
@@ -1932,6 +2027,7 @@ impl Qwen4DflashRunner {
             }),
             n_new,
             false,
+            false,
             on_token,
         )?;
         Ok((out, stats))
@@ -1943,6 +2039,7 @@ impl Qwen4DflashRunner {
         multimodal: Option<DflashMultimodalPrefill<'_>>,
         n_new: usize,
         capture_taps: bool,
+        continue_from_live: bool,
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<(
         Vec<u32>,
@@ -1972,7 +2069,9 @@ impl Qwen4DflashRunner {
             ));
         }
 
-        self.drafter.reset();
+        if !continue_from_live {
+            self.drafter.reset();
+        }
         let keep_rows = if capture_taps {
             None
         } else {

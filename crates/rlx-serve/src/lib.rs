@@ -25,7 +25,7 @@ pub use batch::{
 pub use engine::{
     ChatTemplateOptions, ChatToolCall, Engine, GenRequest, Sha256LruCache, SingleEngine,
     SpecDecodeStats, SpecMetricsSnapshot, StreamItem, VisionImage, host_drivable,
-    render_chat_template,
+    render_chat_template, sha256_vision_prefix,
 };
 
 use axum::http::StatusCode;

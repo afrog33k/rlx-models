@@ -120,6 +120,21 @@ impl<V: Clone> Sha256LruCache<V> {
     }
 }
 
+/// Compute a collision-free SHA-256 cache key over a tokenized prompt prefix and
+/// the SHA-256 digests of its attached images.
+pub fn sha256_vision_prefix(prefix_ids: &[u32], images: &[VisionImage]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update((prefix_ids.len() as u64).to_le_bytes());
+    for &id in prefix_ids {
+        h.update(id.to_le_bytes());
+    }
+    h.update((images.len() as u64).to_le_bytes());
+    for img in images {
+        h.update(img.sha256);
+    }
+    h.finalize().into()
+}
+
 /// Render chat turns through an optional Jinja [`ChatTemplate`] with tool
 /// definitions, `enable_thinking`, `reasoning_effort`, and extra kwargs.
 pub fn render_chat_template(

@@ -994,6 +994,12 @@ impl Qwen4ExpRunner {
                 && opts.kv_quant == KvQuantMode::F32
                 && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device)
         };
+        let embed_host = if opts.host_embed {
+            let (emb, _) = decode_weights.take("token_embd.weight", false)?;
+            Some(emb)
+        } else {
+            None
+        };
         let mut split_dec = SplitMergedSource::new(&cfg, decode_weights);
         let fused_gpu_ops = crate::common::qwen4_fused_ops_for(opts.device);
         let rocm_fused_ops = crate::common::qwen4_rocm_fused_ops_for(opts.device);
@@ -1005,7 +1011,7 @@ impl Qwen4ExpRunner {
             OutputKind::Logits,
             scan,
             DecodeStepOpts {
-                host_embed: false,
+                host_embed: opts.host_embed,
                 resident_kv,
                 resident_conv: resident_kv,
                 verify_resident: false,
@@ -1028,7 +1034,7 @@ impl Qwen4ExpRunner {
             OutputKind::Logits,
             ScanState::Portable,
             DecodeStepOpts {
-                host_embed: false,
+                host_embed: opts.host_embed,
                 resident_kv: false,
                 resident_conv: false,
                 verify_resident: false,
@@ -1044,6 +1050,7 @@ impl Qwen4ExpRunner {
         )?;
         let scope = next_param_scope(Path::new("sources"));
         let mut me = Self::assemble(cfg, &opts, cap, decode, 1, &scope)?;
+        me.embed_host = embed_host;
         let compiled = rlx_runtime::with_param_sharing_scope(&me.scope, || {
             compile_built(pmodel, opts.device)
         })?;
