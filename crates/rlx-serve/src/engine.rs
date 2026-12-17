@@ -382,6 +382,20 @@ pub fn run_generation(
     decode_loop(runner, req, logits, detok, emit)
 }
 
+/// Variant of [`run_generation`] taking a stateless single-token `piece`
+/// decoder for `json_schema` candidate probing so schema filtering never
+/// mutates a stateful [`StreamingDetokenizer`].
+pub fn run_generation_with_piece(
+    runner: &mut dyn LmRunner,
+    req: &GenRequest,
+    detok: &mut dyn FnMut(u32) -> Result<String>,
+    piece: &mut dyn FnMut(u32) -> Result<String>,
+    emit: &mut dyn FnMut(StreamItem) -> bool,
+) -> Result<()> {
+    let logits = runner.prefill_logits(&req.prompt_ids)?;
+    decode_loop_with_piece(runner, req, logits, detok, piece, emit)
+}
+
 /// The decode half of [`run_generation`]: sample from a pre-computed prefill
 /// `logits`, then loop. Split out so the engine can prefill with prompt-cache
 /// reuse and snapshot the prompt KV before decoding.
@@ -392,7 +406,21 @@ pub fn decode_loop(
     detok: &mut dyn FnMut(u32) -> Result<String>,
     emit: &mut dyn FnMut(StreamItem) -> bool,
 ) -> Result<()> {
-    decode_loop_tracking(runner, req, logits, detok, emit, None)
+    decode_loop_tracking(runner, req, logits, detok, None, emit, None)
+}
+
+/// Variant of [`decode_loop`] taking a stateless single-token `piece`
+/// decoder for `json_schema` candidate probing so schema filtering never
+/// mutates a stateful [`StreamingDetokenizer`].
+pub fn decode_loop_with_piece(
+    runner: &mut dyn LmRunner,
+    req: &GenRequest,
+    logits: Vec<f32>,
+    detok: &mut dyn FnMut(u32) -> Result<String>,
+    piece: &mut dyn FnMut(u32) -> Result<String>,
+    emit: &mut dyn FnMut(StreamItem) -> bool,
+) -> Result<()> {
+    decode_loop_tracking(runner, req, logits, detok, Some(piece), emit, None)
 }
 
 fn constrain_logits_to_schema(
@@ -450,6 +478,7 @@ fn decode_loop_tracking(
     req: &GenRequest,
     mut logits: Vec<f32>,
     detok: &mut dyn FnMut(u32) -> Result<String>,
+    mut piece: Option<&mut dyn FnMut(u32) -> Result<String>>,
     emit: &mut dyn FnMut(StreamItem) -> bool,
     mut live_tokens: Option<&mut Vec<u32>>,
 ) -> Result<()> {
@@ -463,7 +492,11 @@ fn decode_loop_tracking(
     for step in 0..req.max_tokens {
         apply_logit_bias(&mut logits, &req.bias);
         if let Some(ref prefix) = json_prefix {
-            constrain_logits_to_schema(&mut logits, prefix, &req.stop_ids, detok)?;
+            let probe_detok: &mut dyn FnMut(u32) -> Result<String> = match piece.as_deref_mut() {
+                Some(p) => p,
+                None => detok,
+            };
+            constrain_logits_to_schema(&mut logits, prefix, &req.stop_ids, probe_detok)?;
         }
         let tok = sample_token_with_history(&logits, &req.opts, &history, step as u64);
 
@@ -1400,12 +1433,14 @@ impl Engine for SingleEngine {
 
         let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
         let mut detok_fn = |tok: u32| detok.push(tok);
+        let mut piece_fn = |tok: u32| self.tokenizer.decode(&[tok], true);
         let mut current_tokens = req.prompt_ids.clone();
         match decode_loop_tracking(
             runner.as_mut(),
             req,
             logits,
             &mut detok_fn,
+            Some(&mut piece_fn),
             emit,
             Some(&mut current_tokens),
         ) {
@@ -1667,6 +1702,63 @@ mod tests {
         assert!(lp.logprob <= 0.0);
         assert_eq!(lp.top.len(), 3);
         assert_eq!(lp.top[0].0, 5); // argmax is the one-hot token
+    }
+
+    #[test]
+    fn decode_loop_with_piece_schema_probing_does_not_mutate_streaming_detok() {
+        // Vocab: 0 = "bad", 1 = "{", 2 = "}", 3 = EOS.
+        // Without filtering, runner prefers token 0 ("bad") first, then 1, 2, 3.
+        struct SchemaMockRunner;
+        impl LmRunner for SchemaMockRunner {
+            fn family(&self) -> &'static str {
+                "schema-mock"
+            }
+            fn vocab_size(&self) -> usize {
+                4
+            }
+            fn predict_logits(&mut self, _p: &[u32]) -> Result<Vec<f32>> {
+                Ok(vec![0.0; 4])
+            }
+            fn prefill_logits(&mut self, _p: &[u32]) -> Result<Vec<f32>> {
+                Ok(vec![10.0, 5.0, 1.0, -5.0])
+            }
+            fn decode_logits(&mut self, tok: u32) -> Result<Vec<f32>> {
+                Ok(match tok {
+                    1 => vec![10.0, 1.0, 5.0, 2.0],
+                    _ => vec![10.0, 1.0, 1.0, 5.0],
+                })
+            }
+        }
+        let mut r = req(8);
+        r.stop_ids = vec![3];
+        r.json_schema = Some(rlx_runtime::model::json_schema::JsonSchema::any());
+        let vocab = ["bad", "{", "}", "<eos>"];
+        let mut detok_calls: Vec<u32> = Vec::new();
+        let mut detok_state = String::new();
+        let mut detok = |tok: u32| {
+            detok_calls.push(tok);
+            let s = vocab[tok as usize];
+            detok_state.push_str(s);
+            Ok(s.to_string())
+        };
+        let mut piece_calls = 0usize;
+        let mut piece = |tok: u32| {
+            piece_calls += 1;
+            Ok(vocab[tok as usize].to_string())
+        };
+        let mut emitted_text = String::new();
+        let mut runner = SchemaMockRunner;
+        run_generation_with_piece(&mut runner, &r, &mut detok, &mut piece, &mut |item| {
+            if let StreamItem::Token { text, .. } = item {
+                emitted_text.push_str(&text);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(emitted_text, "{}");
+        assert_eq!(detok_calls, vec![1, 2]);
+        assert_eq!(detok_state, "{}");
+        assert!(piece_calls > 2);
     }
 
     /// Stateful mock runner whose next-token logits depend deterministically on

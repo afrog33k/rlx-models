@@ -90,7 +90,8 @@ pub mod qwen4exp {
     use rlx_serve::engine::{
         ChatTemplateOptions, ChatTurn, Engine, FinishReason, GenRequest, ModelCard,
         SessionImportInfo, Sha256LruCache, SpecDecodeStats, SpecMetricsSnapshot, StreamItem,
-        VisionImage, decode_loop, render_chat_template, run_generation, sha256_vision_prefix,
+        VisionImage, decode_loop_with_piece, render_chat_template, run_generation_with_piece,
+        sha256_vision_prefix,
     };
     use rlx_serve::stop;
     use rlx_text::{ChatTemplate, StreamingDetokenizer, TokenizerHandle};
@@ -1071,11 +1072,18 @@ pub mod qwen4exp {
                 .store(false, std::sync::atomic::Ordering::Release);
             let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
             let mut detok_fn = |id: u32| detok.push(id);
+            let mut piece_fn = |id: u32| self.tokenizer.decode(&[id], true);
             if can_continue {
                 match runner.prefill_logits(&req.prompt_ids[n..]) {
                     Ok(logits) => {
-                        if let Err(e) = decode_loop(&mut *runner, req, logits, &mut detok_fn, emit)
-                        {
+                        if let Err(e) = decode_loop_with_piece(
+                            &mut *runner,
+                            req,
+                            logits,
+                            &mut detok_fn,
+                            &mut piece_fn,
+                            emit,
+                        ) {
                             emit(StreamItem::Error(e.to_string()));
                         }
                     }
@@ -1091,7 +1099,9 @@ pub mod qwen4exp {
                 emit(StreamItem::Error(e.to_string()));
                 return;
             }
-            if let Err(e) = run_generation(&mut *runner, req, &mut detok_fn, emit) {
+            if let Err(e) =
+                run_generation_with_piece(&mut *runner, req, &mut detok_fn, &mut piece_fn, emit)
+            {
                 emit(StreamItem::Error(e.to_string()));
             }
         }
@@ -1135,7 +1145,15 @@ pub mod qwen4exp {
                     let t_dec = Instant::now();
                     let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
                     let mut detok_fn = |id: u32| detok.push(id);
-                    let res = decode_loop(&mut *runner, &vision_req, logits, &mut detok_fn, emit);
+                    let mut piece_fn = |id: u32| self.tokenizer.decode(&[id], true);
+                    let res = decode_loop_with_piece(
+                        &mut *runner,
+                        &vision_req,
+                        logits,
+                        &mut detok_fn,
+                        &mut piece_fn,
+                        emit,
+                    );
                     let decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
                     eprintln!(
                         "[rlx-qwen4-vision] engine=ar prompt_tok={} prefix_tok={} img_tok={} vit_ms=0.00 vit_hit=true kv_hit=true prefill_ms={:.2} decode_ms={:.2} total_ms={:.2}",
@@ -1209,7 +1227,15 @@ pub mod qwen4exp {
             vision_req.prompt_ids = prompt_ids;
             let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
             let mut detok_fn = |id: u32| detok.push(id);
-            let res = decode_loop(&mut *runner, &vision_req, logits, &mut detok_fn, emit);
+            let mut piece_fn = |id: u32| self.tokenizer.decode(&[id], true);
+            let res = decode_loop_with_piece(
+                &mut *runner,
+                &vision_req,
+                logits,
+                &mut detok_fn,
+                &mut piece_fn,
+                emit,
+            );
             let decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
             eprintln!(
                 "[rlx-qwen4-vision] engine=ar prompt_tok={} prefix_tok={} img_tok={} vit_ms={:.2} vit_hit={} kv_hit={} prefill_ms={:.2} decode_ms={:.2} total_ms={:.2}",
