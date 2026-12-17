@@ -1961,8 +1961,8 @@ impl Qwen4DflashRunner {
         self.drafter.inject(&pre.taps)?;
         let mut verbatim_ids = prefix_ids.to_vec();
         for span in images {
-            let start = span.start;
-            let end = (start + span.n_tokens()).min(verbatim_ids.len());
+            let start = span.start.min(verbatim_ids.len());
+            let end = start.saturating_add(span.n_tokens()).min(verbatim_ids.len());
             verbatim_ids[start..end].fill(u32::MAX);
         }
         self.drafter.record_history(&verbatim_ids);
