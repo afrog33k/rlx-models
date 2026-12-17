@@ -1400,6 +1400,11 @@ impl Qwen4DflashRunner {
         self.target.consumed
     }
 
+    /// Token ids accumulated in the live target session (`tokens.len() == position()`).
+    pub fn tokens(&self) -> &[u32] {
+        &self.target.tokens
+    }
+
     pub fn mrope_position(&self) -> usize {
         self.target.mrope_pos
     }

@@ -241,6 +241,60 @@ pub mod qwen4exp {
             .collect()
     }
 
+    /// Fast path for disaggregated P/D: after `/v1/internal/session/import`,
+    /// check whether `prompt` expands cleanly using the already-imported `<|image_pad|>`
+    /// span in `runner_tokens`, skipping local ViT encode when the prefix matches.
+    fn try_imported_vision_suffix(
+        tokenizer: &TokenizerHandle,
+        cfg: &Qwen4ExpConfig,
+        prompt: &str,
+        images: &[VisionImage],
+        runner_tokens: &[u32],
+    ) -> Option<(Vec<u32>, usize)> {
+        if runner_tokens.is_empty() || images.len() != 1 {
+            return None;
+        }
+        const IMAGE_PAD: &str = "<|image_pad|>";
+        let parts: Vec<&str> = prompt.split(IMAGE_PAD).collect();
+        if parts.len() != 2 {
+            return None;
+        }
+        let img_tok = tokenizer
+            .encode(IMAGE_PAD, false)
+            .ok()
+            .filter(|v| v.len() == 1)
+            .map(|v| v[0])
+            .unwrap_or_else(|| ple_vision_token(cfg));
+        let mut best_run = 0usize;
+        let mut cur_run = 0usize;
+        for &t in runner_tokens {
+            if t == img_tok {
+                cur_run += 1;
+                best_run = best_run.max(cur_run);
+            } else {
+                cur_run = 0;
+            }
+        }
+        if best_run == 0 {
+            return None;
+        }
+        let mut prompt_ids = Vec::with_capacity(runner_tokens.len() + 64);
+        if !parts[0].is_empty() {
+            prompt_ids.extend_from_slice(&tokenizer.encode(parts[0], true).ok()?);
+        }
+        prompt_ids.extend(std::iter::repeat_n(img_tok, best_run));
+        if !parts[1].is_empty() {
+            prompt_ids.extend_from_slice(&tokenizer.encode(parts[1], false).ok()?);
+        }
+        if prompt_ids.len() > runner_tokens.len()
+            && prompt_ids[..runner_tokens.len()] == *runner_tokens
+        {
+            Some((prompt_ids, best_run))
+        } else {
+            None
+        }
+    }
+
     pub fn fallback_chat_template() -> Option<ChatTemplate> {
         ChatTemplate::from_source(QWEN4_FALLBACK_TEMPLATE).ok()
     }
@@ -372,6 +426,7 @@ pub mod qwen4exp {
         metrics: Mutex<SpecMetricsSnapshot>,
         tap_export_dir: Option<PathBuf>,
         tap_seq: AtomicU64,
+        imported_session: std::sync::atomic::AtomicBool,
     }
 
     impl Qwen4DflashEngine {
@@ -397,6 +452,7 @@ pub mod qwen4exp {
                 metrics: Mutex::new(metrics),
                 tap_export_dir: None,
                 tap_seq: AtomicU64::new(0),
+                imported_session: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -632,6 +688,37 @@ pub mod qwen4exp {
                 let runner = self.runner.lock().expect("dflash runner mutex poisoned");
                 runner.config().clone()
             };
+            if self.imported_session.load(std::sync::atomic::Ordering::Acquire) {
+                let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
+                let rpos = runner.position();
+                if rpos > 0
+                    && let Some((prompt_ids, img_tokens)) = try_imported_vision_suffix(
+                        &self.tokenizer,
+                        &cfg,
+                        prompt,
+                        images,
+                        runner.tokens(),
+                    )
+                {
+                    let suffix = &prompt_ids[rpos..];
+                    let n_prompt = prompt_ids.len();
+                    let mut out_stats: Option<Qwen4DflashStats> = None;
+                    self.imported_session.store(false, std::sync::atomic::Ordering::Release);
+                    self.drive_dflash_stream(req, n_prompt, emit, |cb| {
+                        let (toks, stats) = runner.generate_greedy_continue(suffix, req.max_tokens, cb)?;
+                        out_stats = Some(stats.clone());
+                        Ok((toks, stats, None))
+                    });
+                    if let Some(st) = out_stats {
+                        eprintln!(
+                            "[rlx-qwen4-vision] engine=dflash prompt_tok={} prefix_tok={} img_tok={} vit_ms=0.00 vit_hit=true kv_hit=true prefill_ms={:.2} draft_ms={:.2} verify_ms={:.2} al={:.2} total_ms={:.2}",
+                            n_prompt, rpos, img_tokens, st.prefill_ms, st.draft_ms, st.verify_ms, st.al, t_total.elapsed().as_secs_f64() * 1e3,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+            self.imported_session.store(false, std::sync::atomic::Ordering::Release);
             let t_vit = Instant::now();
             let (vit_hits_before, (prompt_ids, encoded, span_starts), vit_hits_after) = {
                 let mut vision = vision_mtx.lock().expect("vision pipeline mutex poisoned");
@@ -720,13 +807,28 @@ pub mod qwen4exp {
 
         fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
             let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
-            if runner.position() > 0
+            let n = runner.position();
+            let can_continue = n > 0
+                && self.imported_session.load(std::sync::atomic::Ordering::Acquire)
+                && req.prompt_ids.len() > n
+                && runner.tokens() == &req.prompt_ids[..n];
+            self.imported_session.store(false, std::sync::atomic::Ordering::Release);
+            let prompt_tokens = req.prompt_ids.len();
+            if can_continue {
+                let suffix = &req.prompt_ids[n..];
+                self.drive_dflash_stream(req, prompt_tokens, emit, |cb| {
+                    runner
+                        .generate_greedy_continue(suffix, req.max_tokens, cb)
+                        .map(|(t, s)| (t, s, None))
+                });
+                return;
+            }
+            if n > 0
                 && let Err(e) = runner.reset()
             {
                 emit(StreamItem::Error(e.to_string()));
                 return;
             }
-            let prompt_tokens = req.prompt_ids.len();
             let capture_taps = self.tap_export_dir.is_some();
             self.drive_dflash_stream(req, prompt_tokens, emit, |cb| {
                 runner.generate_greedy_with_taps(&req.prompt_ids, req.max_tokens, capture_taps, cb)
@@ -751,6 +853,7 @@ pub mod qwen4exp {
             if !runner.restore_session(&snap) {
                 anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
             }
+            self.imported_session.store(true, std::sync::atomic::Ordering::Release);
             Ok(SessionImportInfo {
                 model: self.model_id.clone(),
                 tokens: tokens_len,
@@ -779,6 +882,7 @@ pub mod qwen4exp {
         eos_ids: Vec<u32>,
         tokenizer: TokenizerHandle,
         chat_template: Option<ChatTemplate>,
+        imported_session: std::sync::atomic::AtomicBool,
     }
 
     impl Qwen4ExpVisionEngine {
@@ -798,6 +902,7 @@ pub mod qwen4exp {
                 eos_ids,
                 tokenizer,
                 chat_template,
+                imported_session: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -904,14 +1009,33 @@ pub mod qwen4exp {
 
         fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
             let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
-            if runner.position() > 0
+            let n = runner.position();
+            let can_continue = n > 0
+                && self.imported_session.load(std::sync::atomic::Ordering::Acquire)
+                && req.prompt_ids.len() > n
+                && runner.tokens() == &req.prompt_ids[..n];
+            self.imported_session.store(false, std::sync::atomic::Ordering::Release);
+            let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
+            let mut detok_fn = |id: u32| detok.push(id);
+            if can_continue {
+                match runner.prefill_logits(&req.prompt_ids[n..]) {
+                    Ok(logits) => {
+                        if let Err(e) = decode_loop(&mut *runner, req, logits, &mut detok_fn, emit) {
+                            emit(StreamItem::Error(e.to_string()));
+                        }
+                    }
+                    Err(e) => {
+                        emit(StreamItem::Error(e.to_string()));
+                    }
+                }
+                return;
+            }
+            if n > 0
                 && let Err(e) = runner.reset()
             {
                 emit(StreamItem::Error(e.to_string()));
                 return;
             }
-            let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
-            let mut detok_fn = |id: u32| detok.push(id);
             if let Err(e) = run_generation(&mut *runner, req, &mut detok_fn, emit) {
                 emit(StreamItem::Error(e.to_string()));
             }
@@ -929,6 +1053,39 @@ pub mod qwen4exp {
                 let runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
                 runner.config().clone()
             };
+            if self.imported_session.load(std::sync::atomic::Ordering::Acquire) {
+                let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
+                let rpos = runner.position();
+                if rpos > 0
+                    && let Some((prompt_ids, img_tokens)) = try_imported_vision_suffix(
+                        &self.tokenizer,
+                        &cfg,
+                        prompt,
+                        images,
+                        runner.tokens(),
+                    )
+                {
+                    self.imported_session.store(false, std::sync::atomic::Ordering::Release);
+                    let mut vision_req = req.clone();
+                    let suffix = &prompt_ids[rpos..];
+                    let n_prompt = prompt_ids.len();
+                    let t_pre = Instant::now();
+                    let logits = runner.prefill_logits(suffix)?;
+                    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+                    vision_req.prompt_ids = prompt_ids;
+                    let t_dec = Instant::now();
+                    let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
+                    let mut detok_fn = |id: u32| detok.push(id);
+                    let res = decode_loop(&mut *runner, &vision_req, logits, &mut detok_fn, emit);
+                    let decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+                    eprintln!(
+                        "[rlx-qwen4-vision] engine=ar prompt_tok={} prefix_tok={} img_tok={} vit_ms=0.00 vit_hit=true kv_hit=true prefill_ms={:.2} decode_ms={:.2} total_ms={:.2}",
+                        n_prompt, rpos, img_tokens, prefill_ms, decode_ms, t_total.elapsed().as_secs_f64() * 1e3,
+                    );
+                    return res;
+                }
+            }
+            self.imported_session.store(false, std::sync::atomic::Ordering::Release);
             let t_vit = Instant::now();
             let (vit_hits_before, (prompt_ids, encoded, span_starts), vit_hits_after) = {
                 let mut vision = self.vision.lock().expect("vision pipeline mutex poisoned");
@@ -1019,6 +1176,7 @@ pub mod qwen4exp {
             if !runner.restore_session(&snap) {
                 anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
             }
+            self.imported_session.store(true, std::sync::atomic::Ordering::Release);
             Ok(SessionImportInfo {
                 model: self.model_id.clone(),
                 tokens: tokens_len,

@@ -1078,6 +1078,11 @@ impl Qwen4ExpRunner {
         self.consumed
     }
 
+    /// Token ids accumulated in the live session (`tokens.len() == position()`).
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
     /// Next M-RoPE `t` position (diverges from [`Self::position`] after images).
     pub fn mrope_position(&self) -> usize {
         self.mrope_pos
