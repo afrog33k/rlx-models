@@ -1267,6 +1267,11 @@ impl Qwen4ExpRunner {
         ))
     }
 
+    /// Whether [`Self::export_session`] / [`Self::restore_session`] can snapshot state.
+    pub fn supports_session_snapshot(&self) -> bool {
+        self.scan == ScanState::Portable && !self.layout.resident_kv && !self.layout.resident_conv
+    }
+
     /// Export this runner's full session state into a [`SessionSnapshot`].
     pub fn export_session(&self) -> Option<SessionSnapshot> {
         let mut empty = Vec::new();
@@ -1376,8 +1381,7 @@ impl Qwen4ExpRunner {
             .find(|(k, _)| k == "mrope_pos")
             .map(|(_, v)| *v as usize)
             .unwrap_or(n);
-        self.session
-            .set_mrope_delta(n.saturating_sub(mrope_pos));
+        self.session.set_mrope_delta(n.saturating_sub(mrope_pos));
         self.consumed = n;
         self.mrope_pos = mrope_pos;
         self.tokens.clone_from(&snap.tokens);
@@ -1450,9 +1454,7 @@ impl Qwen4ExpRunner {
             return self.prefill_logits(ids);
         }
         let embed_table = self.embed_host.as_deref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "qwen4exp: multimodal prefill requires RunnerOptions::host_embed(true)"
-            )
+            anyhow::anyhow!("qwen4exp: multimodal prefill requires RunnerOptions::host_embed(true)")
         })?;
         let (batch, next_mrope) = crate::vision::assemble_multimodal_at(
             &self.cfg,
@@ -1480,15 +1482,13 @@ impl Qwen4ExpRunner {
         if ids.is_empty() {
             bail!("qwen4exp: prefill needs at least one token");
         }
-        let chunk = self.prefill.as_ref().map(|g| g.chunk).unwrap_or(1);
+        let mut chunk = self.prefill.as_ref().map(|g| g.chunk).unwrap_or(1);
+        if chunk > 1 && self.scan == ScanState::InPlace && self.consumed > 0 {
+            // Resident in-place GDN/KV state only carries the chunk-1 decode path
+            // once tokens have already been consumed into the sequence.
+            chunk = 1;
+        }
         if chunk > 1 {
-            if self.scan == ScanState::InPlace && self.consumed > 0 {
-                bail!(
-                    "qwen4exp: chunked prefill after consumed tokens ({}) is unsupported \
-                     under ScanState::InPlace — call reset() first",
-                    self.consumed
-                );
-            }
             let layout = self
                 .prefill_layout
                 .clone()
@@ -2073,7 +2073,8 @@ impl Qwen4ExpRunner {
 
         let positions: Vec<[usize; 4]> = match positions_override {
             Some(pos_slice) => {
-                self.session.record_mrope_positions(self.consumed, &pos_slice[..real]);
+                self.session
+                    .record_mrope_positions(self.consumed, &pos_slice[..real]);
                 let pad_base = pos_slice.last().map(|p| p[0] + 1).unwrap_or(self.mrope_pos);
                 (0..chunk)
                     .map(|i| {

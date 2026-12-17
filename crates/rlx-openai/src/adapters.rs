@@ -1186,7 +1186,7 @@ pub mod qwen4exp {
             let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
             let t_pre = Instant::now();
             let mut kv_hit = false;
-            let logits = if let Some(split) = split {
+            let logits = if let Some(split) = split && runner.supports_session_snapshot() {
                 let prefix = &prompt_ids[..split];
                 let suffix = &prompt_ids[split..];
                 let key = sha256_vision_prefix(prefix, images);
