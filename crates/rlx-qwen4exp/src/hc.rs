@@ -59,7 +59,7 @@ use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
 use crate::common::{
     OP_HC_COMBINE, OP_HC_LO_SILU, OP_HC_MIX_COLLAPSE, ensure_qwen4_fused_ops_registered,
-    grouped_rms_norm_with, linear, scalar, sigmoid,
+    grouped_rms_norm_with, linear, sigmoid,
 };
 use crate::config::Qwen4ExpConfig;
 
@@ -180,75 +180,76 @@ pub fn emit_hc_mix_with(
         fused_gpu_ops,
     )?;
 
-    // low-rank input mixer (+ optional fused inject projection): hc·D → lowrank (+ hc) → hc·D
-    let fused_di_key = format!("{prefix}_down_inject.weight");
-    let (lo, inject_raw_fused) = if with_inject && emit.weights.stored_dtype(&fused_di_key).is_some()
-    {
-        let di = linear(emit, &fused_di_key, xn)?;
-        let mut gb = HirMut::new(emit.hir());
-        let lo = gb.narrow_(di, 1, 0, d.lowrank);
-        let inj = gb.narrow_(di, 1, d.lowrank, h);
-        (lo, Some(inj))
-    } else {
-        (linear(emit, &format!("{prefix}_down.weight"), xn)?, None)
-    };
-    if fused_gpu_ops {
-        let lo = {
+    let (lo, inject_raw) = {
+        let fused_di_key = format!("{prefix}_down_inject.weight");
+        let (lo, inject_raw_fused) =
+            if with_inject && emit.weights.stored_dtype(&fused_di_key).is_some() {
+                let di = linear(emit, &fused_di_key, xn)?;
+                let mut gb = HirMut::new(emit.hir());
+                let lo = gb.narrow_(di, 1, 0, d.lowrank);
+                let inj = gb.narrow_(di, 1, d.lowrank, h);
+                (lo, Some(inj))
+            } else {
+                (linear(emit, &format!("{prefix}_down.weight"), xn)?, None)
+            };
+        if fused_gpu_ops {
+            let lo = {
+                let mut gb = HirMut::new(emit.hir());
+                gb.add_node(
+                    rlx_ir::op::Op::Custom {
+                        name: OP_HC_LO_SILU.to_string(),
+                        num_inputs: 1,
+                        attrs: (1.0 / h as f32).to_le_bytes().to_vec(),
+                    },
+                    vec![lo],
+                    Shape::new(&[s, d.lowrank], f),
+                )
+            };
+            let gate = linear(emit, &format!("{prefix}_up.weight"), lo)?;
+            let inject = if !with_inject {
+                None
+            } else if let Some(inj) = inject_raw_fused {
+                Some(inj)
+            } else {
+                Some(linear(emit, &format!("{prefix}_inject.weight"), xn)?)
+            };
+            let mut attrs = Vec::with_capacity(12);
+            attrs.extend_from_slice(&(s as u32).to_le_bytes());
+            attrs.extend_from_slice(&(h as u32).to_le_bytes());
+            attrs.extend_from_slice(&(d.hidden as u32).to_le_bytes());
             let mut gb = HirMut::new(emit.hir());
-            gb.add_node(
+            let mixed = gb.add_node(
                 rlx_ir::op::Op::Custom {
-                    name: OP_HC_LO_SILU.to_string(),
-                    num_inputs: 1,
-                    attrs: (1.0 / h as f32).to_le_bytes().to_vec(),
+                    name: OP_HC_MIX_COLLAPSE.to_string(),
+                    num_inputs: 2,
+                    attrs,
                 },
-                vec![lo],
-                Shape::new(&[s, d.lowrank], f),
-            )
-        };
-        let gate = linear(emit, &format!("{prefix}_up.weight"), lo)?;
-        let inject = if !with_inject {
+                vec![xn, gate],
+                Shape::new(&[1, s, d.hidden], f),
+            );
+            return Ok(HcGates { mixed, inject });
+        }
+        // The injection weights read the SAME normed input as `lo`, so project
+        // them consecutively before `xn` is consumed by the collapse below.
+        let inject_raw = if !with_inject {
             None
         } else if let Some(inj) = inject_raw_fused {
             Some(inj)
         } else {
             Some(linear(emit, &format!("{prefix}_inject.weight"), xn)?)
         };
-        let mut attrs = Vec::with_capacity(12);
-        attrs.extend_from_slice(&(s as u32).to_le_bytes());
-        attrs.extend_from_slice(&(h as u32).to_le_bytes());
-        attrs.extend_from_slice(&(d.hidden as u32).to_le_bytes());
-        let mut gb = HirMut::new(emit.hir());
-        let mixed = gb.add_node(
-            rlx_ir::op::Op::Custom {
-                name: OP_HC_MIX_COLLAPSE.to_string(),
-                num_inputs: 2,
-                attrs,
-            },
-            vec![xn, gate],
-            Shape::new(&[1, s, d.hidden], f),
-        );
-        return Ok(HcGates { mixed, inject });
-    }
+        (lo, inject_raw)
+    };
 
-    let inv_hc = scalar(emit, &format!("{prefix}.inv_hc"), 1.0 / h as f32);
-    let two = scalar(emit, &format!("{prefix}.two"), 2.0);
-
-    let lo = {
+    let (inv_hc, two, lo) = {
         let mut gb = HirMut::new(emit.hir());
+        let inv_hc = const_f32(&mut gb, 1.0 / h as f32);
+        let two = const_f32(&mut gb, 2.0);
         let scaled = gb.mul(lo, inv_hc);
-        gb.silu(scaled)
+        let lo = gb.silu(scaled);
+        (inv_hc, two, lo)
     };
     let gate = linear(emit, &format!("{prefix}_up.weight"), lo)?;
-
-    // The injection weights read the SAME normed input as the mixer, so they
-    // must be projected before `xn` is consumed by the collapse below.
-    let inject_raw = if !with_inject {
-        None
-    } else if let Some(inj) = inject_raw_fused {
-        Some(inj)
-    } else {
-        Some(linear(emit, &format!("{prefix}_inject.weight"), xn)?)
-    };
 
     let mut gb = HirMut::new(emit.hir());
 
@@ -272,6 +273,16 @@ pub fn emit_hc_mix_with(
     });
 
     Ok(HcGates { mixed, inject })
+}
+
+fn const_f32(gb: &mut HirMut<'_>, v: f32) -> HirNodeId {
+    gb.add_node(
+        rlx_ir::op::Op::Constant {
+            data: v.to_le_bytes().to_vec(),
+        },
+        vec![],
+        Shape::new(&[1], DType::F32),
+    )
 }
 
 /// Scatter a sublayer output back over the residual streams:
