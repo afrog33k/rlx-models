@@ -2108,6 +2108,58 @@ impl Qwen4DflashRunner {
         Ok(())
     }
 
+    /// Prefill `suffix_ids` with `images` onto an already-live session
+    /// (`self.position() > 0`) without resetting target or drafter state.
+    #[cfg(feature = "vision")]
+    pub fn prefill_multimodal_continue(
+        &mut self,
+        suffix_ids: &[u32],
+        images: &[crate::vision::ImageSpan<'_>],
+    ) -> Result<()> {
+        if images.is_empty() {
+            bail!("qwen4exp(dflash): prefill_multimodal_continue requires at least one image");
+        }
+        if self.position() == 0 {
+            bail!(
+                "qwen4exp(dflash): prefill_multimodal_continue requires an active session (position > 0)"
+            );
+        }
+        let embed_table = self.target.embed_host.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "qwen4exp(dflash): multimodal prefill requires RunnerOptions::host_embed(true)"
+            )
+        })?;
+        let (batch, next_mrope) = crate::vision::assemble_multimodal_at(
+            &self.target.cfg,
+            suffix_ids,
+            embed_table.as_slice(),
+            images,
+            self.target.mrope_pos,
+        )?;
+        let (pre, skipped_taps, _) = self.target.prefill_batch_impl(
+            suffix_ids,
+            Some(&batch.inputs_embeds),
+            Some(&batch.ple_token_ids),
+            Some(&batch.section_positions),
+            Some(next_mrope),
+            self.target.dflash_window,
+        )?;
+        if skipped_taps > 0 {
+            self.drafter.skip_past(skipped_taps);
+        }
+        self.drafter.inject(&pre.taps)?;
+        let mut verbatim_ids = suffix_ids.to_vec();
+        for span in images {
+            let start = span.start.min(verbatim_ids.len());
+            let end = start
+                .saturating_add(span.n_tokens())
+                .min(verbatim_ids.len());
+            verbatim_ids[start..end].fill(u32::MAX);
+        }
+        self.drafter.record_history(&verbatim_ids);
+        Ok(())
+    }
+
     /// Continue greedy DFlash2 generation from an already-prefilled or
     /// restored session (`self.position() > 0`), prefilling `suffix_ids`
     /// without resetting the drafter.
@@ -2156,15 +2208,52 @@ impl Qwen4DflashRunner {
         schema: Option<&mut DflashSchemaConstraint<'_>>,
         on_token: impl FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, Qwen4DflashStats)> {
+        self.generate_greedy_multimodal_inner(prompt_ids, images, n_new, false, schema, on_token)
+    }
+
+    #[cfg(feature = "vision")]
+    pub fn generate_greedy_multimodal_continue_constrained(
+        &mut self,
+        suffix_ids: &[u32],
+        images: &[crate::vision::ImageSpan<'_>],
+        n_new: usize,
+        schema: Option<&mut DflashSchemaConstraint<'_>>,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, Qwen4DflashStats)> {
+        self.generate_greedy_multimodal_inner(suffix_ids, images, n_new, true, schema, on_token)
+    }
+
+    #[cfg(feature = "vision")]
+    fn generate_greedy_multimodal_inner(
+        &mut self,
+        prompt_ids: &[u32],
+        images: &[crate::vision::ImageSpan<'_>],
+        n_new: usize,
+        continue_from_live: bool,
+        schema: Option<&mut DflashSchemaConstraint<'_>>,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, Qwen4DflashStats)> {
         if images.is_empty() {
             let (out, stats, _) = self.generate_greedy_with_taps_inner(
-                prompt_ids, None, n_new, false, false, schema, on_token,
+                prompt_ids,
+                None,
+                n_new,
+                false,
+                continue_from_live,
+                schema,
+                on_token,
             )?;
             return Ok((out, stats));
         }
         if n_new == 0 {
             let (out, stats, _) = self.generate_greedy_with_taps_inner(
-                prompt_ids, None, 0, false, false, schema, on_token,
+                prompt_ids,
+                None,
+                0,
+                false,
+                continue_from_live,
+                schema,
+                on_token,
             )?;
             return Ok((out, stats));
         }
@@ -2192,7 +2281,7 @@ impl Qwen4DflashRunner {
             }),
             n_new,
             false,
-            false,
+            continue_from_live,
             schema,
             on_token,
         )?;
