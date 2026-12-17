@@ -322,8 +322,17 @@ pub fn emit_gdn_with_state_lazy_opts(
 
     let qkv = linear(emit, &format!("{prefix}.attn_qkv.weight"), x2d)?;
     let z = linear(emit, &format!("{prefix}.attn_gate.weight"), x2d)?;
-    let beta_pre = linear(emit, &format!("{prefix}.ssm_beta.weight"), x2d)?;
-    let alpha = linear(emit, &format!("{prefix}.ssm_alpha.weight"), x2d)?;
+    let merged_ba_key = format!("{prefix}.ssm_beta_alpha.weight");
+    let (beta_pre, alpha) = if emit.weights.stored_dtype(&merged_ba_key).is_some() {
+        let ba = linear(emit, &merged_ba_key, x2d)?;
+        let mut gb = HirMut::new(emit.hir());
+        (gb.narrow_(ba, 1, 0, nv), gb.narrow_(ba, 1, nv, nv))
+    } else {
+        (
+            linear(emit, &format!("{prefix}.ssm_beta.weight"), x2d)?,
+            linear(emit, &format!("{prefix}.ssm_alpha.weight"), x2d)?,
+        )
+    };
 
     // `ssm_a` is the negative decay coefficient the converter precomputed as
     // `-exp(A_log)`; `ssm_dt.bias` is the reference's `dt_bias`. Both are

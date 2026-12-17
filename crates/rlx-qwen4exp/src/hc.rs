@@ -180,8 +180,18 @@ pub fn emit_hc_mix_with(
         fused_gpu_ops,
     )?;
 
-    // low-rank input mixer: hc·D → lowrank → hc·D
-    let lo = linear(emit, &format!("{prefix}_down.weight"), xn)?;
+    // low-rank input mixer (+ optional fused inject projection): hc·D → lowrank (+ hc) → hc·D
+    let fused_di_key = format!("{prefix}_down_inject.weight");
+    let (lo, inject_raw_fused) = if with_inject && emit.weights.stored_dtype(&fused_di_key).is_some()
+    {
+        let di = linear(emit, &fused_di_key, xn)?;
+        let mut gb = HirMut::new(emit.hir());
+        let lo = gb.narrow_(di, 1, 0, d.lowrank);
+        let inj = gb.narrow_(di, 1, d.lowrank, h);
+        (lo, Some(inj))
+    } else {
+        (linear(emit, &format!("{prefix}_down.weight"), xn)?, None)
+    };
     if fused_gpu_ops {
         let lo = {
             let mut gb = HirMut::new(emit.hir());
@@ -196,10 +206,12 @@ pub fn emit_hc_mix_with(
             )
         };
         let gate = linear(emit, &format!("{prefix}_up.weight"), lo)?;
-        let inject = if with_inject {
-            Some(linear(emit, &format!("{prefix}_inject.weight"), xn)?)
-        } else {
+        let inject = if !with_inject {
             None
+        } else if let Some(inj) = inject_raw_fused {
+            Some(inj)
+        } else {
+            Some(linear(emit, &format!("{prefix}_inject.weight"), xn)?)
         };
         let mut attrs = Vec::with_capacity(12);
         attrs.extend_from_slice(&(s as u32).to_le_bytes());
@@ -230,10 +242,12 @@ pub fn emit_hc_mix_with(
 
     // The injection weights read the SAME normed input as the mixer, so they
     // must be projected before `xn` is consumed by the collapse below.
-    let inject_raw = if with_inject {
-        Some(linear(emit, &format!("{prefix}_inject.weight"), xn)?)
-    } else {
+    let inject_raw = if !with_inject {
         None
+    } else if let Some(inj) = inject_raw_fused {
+        Some(inj)
+    } else {
+        Some(linear(emit, &format!("{prefix}_inject.weight"), xn)?)
     };
 
     let mut gb = HirMut::new(emit.hir());
