@@ -360,6 +360,7 @@ pub mod qwen4exp {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn prepare_multimodal_inputs(
         tokenizer: &TokenizerHandle,
         cfg: &Qwen4ExpConfig,
