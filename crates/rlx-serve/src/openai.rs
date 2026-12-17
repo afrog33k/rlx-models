@@ -6,8 +6,11 @@
 //! OpenAI-compatible request/response wire types for `/v1/chat/completions`,
 //! `/v1/completions`, and `/v1/models`.
 
-use crate::engine::{ChatTurn, TokenLogprob};
+use crate::engine::{
+    ChatTemplateOptions, ChatTurn, SpecDecodeStats, TokenLogprob, VisionImage,
+};
 use crate::sampling_map::SamplingParams;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -29,9 +32,146 @@ impl StopField {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ImageUrlValue {
+    Url(String),
+    Obj {
+        url: String,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+}
+
+impl ImageUrlValue {
+    pub fn as_url(&self) -> &str {
+        match self {
+            ImageUrlValue::Url(s) => s,
+            ImageUrlValue::Obj { url, .. } => url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatContentPart {
+    Text {
+        #[serde(default)]
+        text: String,
+    },
+    ImageUrl {
+        image_url: ImageUrlValue,
+    },
+    Image {
+        #[serde(default)]
+        image_url: Option<ImageUrlValue>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        image: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ChatMessageContent {
+    Text(String),
+    Parts(Vec<ChatContentPart>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ChatMessageIn {
     pub role: String,
-    pub content: String,
+    #[serde(default)]
+    pub content: Option<ChatMessageContent>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl ChatMessageIn {
+    pub fn rendered_text(&self) -> String {
+        match &self.content {
+            None => String::new(),
+            Some(ChatMessageContent::Text(s)) => s.clone(),
+            Some(ChatMessageContent::Parts(parts)) => {
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        ChatContentPart::Text { text } => out.push_str(text),
+                        ChatContentPart::ImageUrl { .. } | ChatContentPart::Image { .. } => {
+                            out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    pub fn has_images(&self) -> bool {
+        match &self.content {
+            Some(ChatMessageContent::Parts(parts)) => parts.iter().any(|p| {
+                matches!(
+                    p,
+                    ChatContentPart::ImageUrl { .. } | ChatContentPart::Image { .. }
+                )
+            }),
+            _ => false,
+        }
+    }
+
+    pub fn extract_images(&self, out: &mut Vec<VisionImage>) -> Result<(), String> {
+        let Some(ChatMessageContent::Parts(parts)) = &self.content else {
+            return Ok(());
+        };
+        for part in parts {
+            let url = match part {
+                ChatContentPart::Text { .. } => continue,
+                ChatContentPart::ImageUrl { image_url } => image_url.as_url(),
+                ChatContentPart::Image {
+                    image_url,
+                    url,
+                    image,
+                } => {
+                    if let Some(iu) = image_url {
+                        iu.as_url()
+                    } else if let Some(u) = url {
+                        u.as_str()
+                    } else if let Some(img) = image {
+                        img.as_str()
+                    } else {
+                        return Err("image content part has no url or image field".to_string());
+                    }
+                }
+            };
+            out.push(decode_data_url_image(url)?);
+        }
+        Ok(())
+    }
+}
+
+fn decode_data_url_image(url: &str) -> Result<VisionImage, String> {
+    let trimmed = url.trim();
+    let lower_prefix = trimmed.get(..11).unwrap_or("");
+    if !lower_prefix.eq_ignore_ascii_case("data:image/") {
+        return Err(
+            "image_url only supports inline `data:image/<fmt>;base64,...` data URLs".to_string(),
+        );
+    }
+    let rest = &trimmed[11..];
+    let (meta, payload) = rest
+        .split_once(',')
+        .ok_or_else(|| "invalid image data URL: missing ',' separator".to_string())?;
+    let is_base64 = meta
+        .split(';')
+        .any(|param| param.trim().eq_ignore_ascii_case("base64"));
+    if !is_base64 {
+        return Err("image data URL must specify `;base64,` encoding".to_string());
+    }
+    let clean: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(clean.as_bytes())
+        .map_err(|e| format!("invalid base64 image payload: {e}"))?;
+    VisionImage::from_encoded_bytes(&raw).map_err(|e| format!("decode image failed: {e:#}"))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +219,18 @@ pub struct ChatCompletionRequest {
     /// are dropped (via rlx-guardrails compaction) to fit before templating.
     #[serde(default)]
     pub max_context_tokens: Option<usize>,
+    /// vLLM / HuggingFace template kwargs (e.g. `{"enable_thinking": false}`).
+    #[serde(default)]
+    pub chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
+    /// OpenAI / Qwen4 reasoning effort (`"off"`, `"low"`, `"high"`, `"xhigh"`).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Direct top-level `enable_thinking` flag if supplied outside `chat_template_kwargs`.
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+    /// OpenAI structured output / JSON constraint (`"json_object"`, `"json_schema"`).
+    #[serde(default)]
+    pub response_format: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -129,7 +281,11 @@ impl ChatCompletionRequest {
     pub fn turns(&self) -> Vec<ChatTurn> {
         self.messages
             .iter()
-            .map(|m| ChatTurn::new(m.role.clone(), m.content.clone()))
+            .map(|m| {
+                let mut turn = ChatTurn::new(m.role.clone(), m.rendered_text());
+                turn.tool_name = m.name.clone();
+                turn
+            })
             .collect()
     }
 
@@ -144,16 +300,109 @@ impl ChatCompletionRequest {
         Ok(())
     }
 
+    pub fn tools_values(&self) -> Vec<serde_json::Value> {
+        self.tools
+            .as_ref()
+            .map(|ts| {
+                ts.iter()
+                    .filter_map(|t| serde_json::to_value(t).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn has_images(&self) -> bool {
+        self.messages.iter().any(ChatMessageIn::has_images)
+    }
+
+    pub fn extract_vision_images(&self) -> Result<Vec<VisionImage>, String> {
+        let mut out = Vec::new();
+        for msg in &self.messages {
+            msg.extract_images(&mut out)?;
+        }
+        Ok(out)
+    }
+
+    pub fn template_options(&self) -> ChatTemplateOptions {
+        let mut extra = self.chat_template_kwargs.clone().unwrap_or_default();
+        let kw_think = extra
+            .get("enable_thinking")
+            .and_then(serde_json::Value::as_bool);
+        let eff = self
+            .reasoning_effort
+            .as_deref()
+            .or_else(|| {
+                extra
+                    .get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(|s| s.trim().to_ascii_lowercase());
+        if let Some(ref e) = eff {
+            extra.insert(
+                "reasoning_effort".to_string(),
+                serde_json::Value::String(e.clone()),
+            );
+        }
+        let mut enable_thinking = self.enable_thinking.or(kw_think);
+        if enable_thinking.is_none() && eff.as_deref() == Some("off") {
+            enable_thinking = Some(false);
+        }
+        ChatTemplateOptions {
+            enable_thinking,
+            reasoning_effort: eff,
+            extra,
+        }
+    }
+
+    pub fn validate_response_format(
+        &self,
+    ) -> Result<Option<rlx_runtime::model::json_schema::JsonSchema>, String> {
+        let Some(ref rf) = self.response_format else {
+            return Ok(None);
+        };
+        let kind = match rf {
+            serde_json::Value::String(s) => s.as_str(),
+            serde_json::Value::Object(o) => o
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("text"),
+            _ => return Err("response_format must be a string or object".to_string()),
+        };
+        match kind {
+            "text" => Ok(None),
+            "json" | "json_object" => Ok(Some(rlx_runtime::model::json_schema::JsonSchema::any())),
+            "json_schema" => {
+                let schema = rf
+                    .as_object()
+                    .and_then(|o| {
+                        o.get("json_schema")
+                            .and_then(|j| j.get("schema"))
+                            .or_else(|| o.get("schema"))
+                    })
+                    .ok_or_else(|| {
+                        "response_format type `json_schema` missing `schema`".to_string()
+                    })?;
+                let compiled = rlx_runtime::model::json_schema::JsonSchema::compile(schema)
+                    .map_err(|e| format!("invalid response_format schema: {e}"))?;
+                Ok(Some(compiled))
+            }
+            other => Err(format!("unsupported response_format type `{other}`")),
+        }
+    }
+
     /// Messages as [`ChatTurn`]s, compacted to `max_context_tokens` when set:
     /// oldest non-system turns are dropped (tool results first) to fit the
     /// budget. Without a budget this is exactly [`turns`](Self::turns).
     pub fn compacted_turns(&self) -> Vec<ChatTurn> {
+        if self.has_images() {
+            return self.turns();
+        }
         match self.max_context_tokens {
             Some(budget) => {
                 let msgs: Vec<rlx_guardrails::Message> = self
                     .messages
                     .iter()
-                    .map(|m| rlx_guardrails::Message::new(m.role.clone(), m.content.clone()))
+                    .map(|m| rlx_guardrails::Message::new(m.role.clone(), m.rendered_text()))
                     .collect();
                 rlx_guardrails::compact_messages(msgs, budget)
                     .into_iter()
@@ -194,6 +443,50 @@ pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_steps: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance_length: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drafted_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance_rate: Option<f64>,
+}
+
+impl Usage {
+    pub fn basic(prompt_tokens: usize, completion_tokens: usize) -> Self {
+        Self::with_spec(prompt_tokens, completion_tokens, None)
+    }
+
+    pub fn with_spec(
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        spec_stats: Option<SpecDecodeStats>,
+    ) -> Self {
+        let (accepted_tokens, verify_steps, acceptance_length, drafted_tokens, acceptance_rate) =
+            match spec_stats {
+                Some(s) => (
+                    Some(s.accepted_tokens),
+                    Some(s.verify_steps),
+                    Some(s.acceptance_length),
+                    Some(s.drafted_tokens),
+                    Some(s.acceptance_rate),
+                ),
+                None => (None, None, None, None, None),
+            };
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+            accepted_tokens,
+            verify_steps,
+            acceptance_length,
+            drafted_tokens,
+            acceptance_rate,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -335,6 +628,8 @@ pub struct ChatCompletionChunk {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChatChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 // completions (legacy)
@@ -457,5 +752,86 @@ mod tests {
             ],
         }));
         assert_eq!(req.compacted_turns().len(), 2);
+    }
+
+    #[test]
+    fn parses_multimodal_image_url_and_extracts_rgb() {
+        let mut png_bytes = Vec::new();
+        let rgba = image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 100, 50, 255]));
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let data_url = format!("data:image/png;base64,{b64}");
+
+        let req = chat(serde_json::json!({
+            "model": "qwen4",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                    {"type": "text", "text": "What color is this?"}
+                ]
+            }]
+        }));
+        assert!(req.has_images());
+        let turns = req.compacted_turns();
+        assert_eq!(
+            turns[0].content,
+            "<|vision_start|><|image_pad|><|vision_end|>What color is this?"
+        );
+        let imgs1 = req.extract_vision_images().unwrap();
+        let imgs2 = req.extract_vision_images().unwrap();
+        assert_eq!(imgs1.len(), 1);
+        assert_eq!((imgs1[0].width, imgs1[0].height), (4, 4));
+        assert_eq!(imgs1[0].rgb.len(), 4 * 4 * 3);
+        assert_eq!(&imgs1[0].rgb[..3], &[200, 100, 50]);
+        assert_eq!(imgs1[0].sha256, imgs2[0].sha256);
+    }
+
+    #[test]
+    fn rejects_non_data_image_url() {
+        let req = chat(serde_json::json!({
+            "model": "qwen4",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+                ]
+            }]
+        }));
+        let err = req.extract_vision_images().unwrap_err();
+        assert!(err.contains("data:image/"), "got: {err}");
+    }
+
+    #[test]
+    fn parses_chat_template_kwargs_reasoning_effort_and_response_format() {
+        let req = chat(serde_json::json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": false},
+            "reasoning_effort": "off",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {"answer": {"type": "string"}},
+                        "required": ["answer"]
+                    }
+                }
+            }
+        }));
+        let opts = req.template_options();
+        assert_eq!(opts.enable_thinking, Some(false));
+        assert_eq!(opts.reasoning_effort.as_deref(), Some("off"));
+        assert!(req.validate_response_format().unwrap().is_some());
+
+        let bad_rf = chat(serde_json::json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "string", "pattern": "^x"}}}
+        }));
+        assert!(bad_rf.validate_response_format().is_err());
     }
 }

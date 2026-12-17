@@ -72,7 +72,7 @@ use crate::config::Qwen4ExpConfig;
 use crate::rope::text_section_pos;
 use crate::vit::{
     IMAGE_INPUT, VISION_ROPE_COS_INPUT, VISION_ROPE_SIN_INPUT, VisionConfig,
-    build_qwen4exp_vision_flow, preprocess_rgb, vision_position_hw, vision_rope_tables,
+    build_qwen4exp_vision_flow_f16, preprocess_rgb, vision_position_hw, vision_rope_tables,
 };
 
 /// The projector the published `mmproj` declares.
@@ -203,7 +203,10 @@ impl VisionEncoder {
             // Each build consumes the weights it reads, so the map is cloned
             // per size rather than drained.
             let mut weights = WeightMap::from_tensors(self.tensors.clone());
-            let built = build_qwen4exp_vision_flow(&self.cfg, &mut weights, tw, th)?;
+            let f16_linears = matches!(self.device, Device::Metal)
+                && std::env::var("RLX_QWEN4EXP_VISION_F32").as_deref() != Ok("1");
+            let built =
+                build_qwen4exp_vision_flow_f16(&self.cfg, &mut weights, tw, th, f16_linears)?;
             let compiled = compile_built(built, self.device)?;
             self.cache.insert((tw, th), compiled);
         }
@@ -324,6 +327,18 @@ pub fn assemble_multimodal(
     embed_table: &[f32],
     images: &[ImageSpan<'_>],
 ) -> Result<MultimodalBatch> {
+    Ok(assemble_multimodal_at(cfg, token_ids, embed_table, images, 0)?.0)
+}
+
+/// Assemble a multimodal prefill batch starting at M-RoPE position `start_pos`,
+/// returning the batch and the next M-RoPE position after all spans.
+pub fn assemble_multimodal_at(
+    cfg: &Qwen4ExpConfig,
+    token_ids: &[u32],
+    embed_table: &[f32],
+    images: &[ImageSpan<'_>],
+    start_pos: usize,
+) -> Result<(MultimodalBatch, usize)> {
     let hidden = cfg.hidden_size;
     let seq = token_ids.len();
     if embed_table.len() < cfg.vocab_size * hidden {
@@ -384,7 +399,7 @@ pub fn assemble_multimodal(
     // Text advances by one. An image's tokens get `[t, t + row, t + col, 0]`
     // and the whole image advances `t` by `max(nx, ny)`.
     let mut section_positions = Vec::with_capacity(seq);
-    let mut pos = 0usize;
+    let mut pos = start_pos;
     let mut t = 0usize;
     let mut it = images.iter().peekable();
     while t < seq {
@@ -408,12 +423,15 @@ pub fn assemble_multimodal(
     }
     debug_assert_eq!(section_positions.len(), seq);
 
-    Ok(MultimodalBatch {
-        inputs_embeds,
-        ple_token_ids,
-        section_positions,
-        seq,
-    })
+    Ok((
+        MultimodalBatch {
+            inputs_embeds,
+            ple_token_ids,
+            section_positions,
+            seq,
+        },
+        pos,
+    ))
 }
 
 #[cfg(test)]

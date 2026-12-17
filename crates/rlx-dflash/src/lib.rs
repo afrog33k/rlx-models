@@ -95,12 +95,17 @@ pub mod selector;
 pub mod speculate;
 
 pub use builder::{
-    DecoderOutputs, build_decoder_graph, build_encoder_graph, build_kv_inject_graph, rope_tables,
+    DecoderOutputs, build_decoder_graph, build_decoder_graph_with_opts, build_encoder_graph,
+    build_kv_inject_graph, rope_tables,
 };
 pub use config::{Dflash2Config, DflashConfig, hf_to_dflash_name};
 pub use conv::{ConvSide, emit_dyn_conv};
 pub use runner::{
-    CallbackTarget, DflashDrafter, DflashLoop, DflashTarget, DrafterOptions, ReplayLoader,
-    TargetStep,
+    CallbackTarget, DflashDrafter, DflashLoop, DflashTarget, DrafterOptions, HfDflashLoader,
+    ReplayLoader, TargetStep,
 };
-pub use selector::{SelectorLattice, emit_selector_lattice, walk_lattice};
+pub use selector::{
+    OnlineAcceptCalibrator, RatePruneConfig, RatePruneDecision, SelectorLattice, VerifyCostModel,
+    emit_selector_lattice, verify_bucket_for_width, walk_lattice, walk_lattice_rate_prune,
+    walk_lattice_rate_prune_calibrated,
+};

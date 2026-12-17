@@ -49,8 +49,8 @@ use rlx_ir::infer::GraphExt;
 use rlx_ir::{DType, Graph, NodeId, Op, Shape};
 
 use crate::config::{Dflash2Config, DflashConfig};
-use crate::conv::{ConvSide, emit_dyn_conv};
-use crate::selector::emit_selector_lattice;
+use crate::conv::{ConvSide, emit_dyn_conv_rocm_opts, emit_per_head_rms_rope, emit_swiglu_split};
+use crate::selector::emit_selector_lattice_with_remap;
 
 type Packed = HashMap<String, (rlx_ir::quant::QuantScheme, Vec<usize>)>;
 type Params = HashMap<String, Vec<f32>>;
@@ -253,6 +253,124 @@ fn zero_beta(g: &mut Graph, params: &mut Params, name: &str, n: usize) -> NodeId
     id
 }
 
+pub(crate) fn packed_byte_len(scheme: rlx_ir::quant::QuantScheme, elems: usize) -> Option<usize> {
+    let bs = scheme.gguf_block_size() as usize;
+    let bb = scheme.gguf_block_bytes() as usize;
+    (scheme.is_gguf() && bs > 0 && bb > 0 && elems.is_multiple_of(bs)).then(|| (elems / bs) * bb)
+}
+
+/// Two-slice LM-head shortlist plan (`98304` common tokens + `[248032..248096)`
+/// control tokens = `98368` rows) for Qwen4 checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortlistPlan {
+    pub common_end: usize,
+    pub ctrl_start: usize,
+    pub ctrl_end: usize,
+    pub mask_tokens: [usize; 2],
+}
+
+impl ShortlistPlan {
+    /// Qwen4-35B-A3B Ciru v6.0 98K shortlist layout (`98304` + `[248032..248096)`).
+    pub const fn qwen4() -> Self {
+        Self {
+            common_end: 98_304,
+            ctrl_start: 248_032,
+            ctrl_end: 248_096,
+            mask_tokens: [248_058, 248_077],
+        }
+    }
+
+    #[inline]
+    pub const fn total_rows(&self) -> usize {
+        self.common_end + (self.ctrl_end - self.ctrl_start)
+    }
+
+    #[inline]
+    pub const fn ctrl_delta(&self) -> usize {
+        self.ctrl_start - self.common_end
+    }
+
+    #[inline]
+    pub const fn remap_id(&self, col: u32) -> u32 {
+        if (col as usize) >= self.common_end {
+            col + self.ctrl_delta() as u32
+        } else {
+            col
+        }
+    }
+
+    /// Map a target vocab token id into shortlist column space if covered.
+    #[inline]
+    pub const fn col_of_token(&self, tok: usize) -> Option<usize> {
+        if tok < self.common_end {
+            Some(tok)
+        } else if tok >= self.ctrl_start && tok < self.ctrl_end {
+            Some(self.common_end + (tok - self.ctrl_start))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VocabHeadPlan {
+    Prefix(usize),
+    Shortlist(ShortlistPlan),
+}
+
+/// Effective vocabulary plan for the drafter's LM head.
+/// - `RLX_DFLASH_VOCAB_LIMIT=0`: keep the full vocabulary.
+/// - `RLX_DFLASH_VOCAB_LIMIT=shortlist|98k|98368`: 98K shortlist (when `vocab >= 248096`).
+/// - `RLX_DFLASH_VOCAB_LIMIT=<N>` (`N >= 256`): prefix truncate to `((N/256)*256).min(vocab)`.
+/// - Default (unset): 98K shortlist when `vocab >= 248096`, else `65536.min(vocab)`.
+fn dflash_vocab_plan(vocab_size: usize) -> Option<VocabHeadPlan> {
+    let sl = ShortlistPlan::qwen4();
+    match std::env::var("RLX_DFLASH_VOCAB_LIMIT") {
+        Ok(v) => {
+            let t = v.trim();
+            if t == "0" {
+                None
+            } else if t.eq_ignore_ascii_case("shortlist")
+                || t.eq_ignore_ascii_case("98k")
+                || t == "98368"
+            {
+                if vocab_size >= sl.ctrl_end {
+                    Some(VocabHeadPlan::Shortlist(sl))
+                } else {
+                    Some(VocabHeadPlan::Prefix(65_536usize.min(vocab_size)))
+                }
+            } else if let Some(n) = t.parse::<usize>().ok().filter(|&n| n >= 256) {
+                let lim = ((n / 256) * 256).min(vocab_size);
+                (lim < vocab_size).then_some(VocabHeadPlan::Prefix(lim))
+            } else if vocab_size >= sl.ctrl_end {
+                Some(VocabHeadPlan::Shortlist(sl))
+            } else if vocab_size > 65_536 {
+                Some(VocabHeadPlan::Prefix(65_536))
+            } else {
+                None
+            }
+        }
+        Err(_) => {
+            if vocab_size >= sl.ctrl_end {
+                Some(VocabHeadPlan::Shortlist(sl))
+            } else if vocab_size > 65_536 {
+                Some(VocabHeadPlan::Prefix(65_536))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn dflash_vocab_limit(vocab_size: usize) -> usize {
+    match dflash_vocab_plan(vocab_size) {
+        Some(VocabHeadPlan::Prefix(n)) => n,
+        Some(VocabHeadPlan::Shortlist(s)) => s.total_rows(),
+        None => vocab_size,
+    }
+}
+
 /// A DFlash checkpoint with a reduced draft vocabulary needs `d2t` to map its
 /// rows back to target token ids. Not supported yet, and drafting target ids
 /// straight out of a reduced-vocab head would emit wrong tokens rather than
@@ -327,6 +445,18 @@ pub fn build_kv_inject_graph(
     seq: usize,
     packed: &mut Packed,
 ) -> Result<(Graph, Params)> {
+    build_kv_inject_graph_with_rocm_opts(cfg, weights, batch, seq, false, packed)
+}
+
+/// [`build_kv_inject_graph`] with optional native ROCm custom-op fusion.
+pub fn build_kv_inject_graph_with_rocm_opts(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    seq: usize,
+    rocm_fused: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params)> {
     let mut g = Graph::new("dflash_kv_inject");
     let mut params: Params = HashMap::new();
     let f = DType::F32;
@@ -338,6 +468,11 @@ pub fn build_kv_inject_graph(
     let fused = g.input("dflash_fused", Shape::new(&[batch, seq, h], f));
     let cos = g.input("rope_cos", Shape::new(&[seq, half], f));
     let sin = g.input("rope_sin", Shape::new(&[seq, half], f));
+    let fuse_qk = rocm_fused
+        && batch == 1
+        && cfg.rope_style == rlx_ir::RopeStyle::NeoX
+        && dh <= 256
+        && dh.is_multiple_of(2);
 
     let mut outs = Vec::with_capacity(cfg.num_hidden_layers * 2);
     for il in 0..cfg.num_hidden_layers {
@@ -367,8 +502,12 @@ pub fn build_kv_inject_graph(
             weights,
             &format!("{p}.attn_k_norm.weight"),
         )?;
-        let k = per_head_rms(&mut g, k, kn, zero_dh, batch, seq, nkv, dh, eps);
-        let k = g.rope_styled(k, cos, sin, dh, cfg.rope_style);
+        let k = if fuse_qk {
+            emit_per_head_rms_rope(&mut g, k, kn, cos, sin, seq, nkv, dh, eps)
+        } else {
+            let k = per_head_rms(&mut g, k, kn, zero_dh, batch, seq, nkv, dh, eps);
+            g.rope_styled(k, cos, sin, dh, cfg.rope_style)
+        };
 
         outs.push(k);
         outs.push(v);
@@ -396,6 +535,11 @@ pub struct DecoderOutputs {
     /// `scores [batch, block-1, top_k, top_k]`. Feed to
     /// [`crate::selector::walk_lattice`].
     pub selector: Option<(usize, usize)>,
+    /// DFlash2 + `host_embed`: indices of `cand [batch, block, top_k]`,
+    /// `unary [batch, block, top_k]`, and `hgate [batch, block, selector_rank]`
+    /// so the bilinear codebook scoring runs on host without storing
+    /// `selector_predecessor.weight` / `selector_successor.weight` on device.
+    pub host_selector: Option<(usize, usize, usize)>,
     /// Index of the first `block_k_0`; layer `i`'s K/V are at
     /// `kv_base + 2*i` and `kv_base + 2*i + 1`.
     pub kv_base: usize,
@@ -408,6 +552,9 @@ pub struct DecoderOutputs {
     /// Every released DFlash/DFlash2 checkpoint hits this — they are
     /// Eagle-style heads with no embedding and no LM head of their own.
     pub shared_params: Vec<String>,
+    /// Active 98K two-slice shortlist layout when `output.weight` was packed as
+    /// `[0..common_end) ++ [ctrl_start..ctrl_end)`.
+    pub shortlist: Option<ShortlistPlan>,
 }
 
 /// The noise-block decoder.
@@ -441,6 +588,85 @@ pub fn build_decoder_graph(
     past_seq: usize,
     packed: &mut Packed,
 ) -> Result<(Graph, Params, DecoderOutputs)> {
+    build_decoder_graph_with_opts(cfg, weights, batch, block, past_seq, false, packed)
+}
+
+/// [`build_decoder_graph`] with optional host-side embedding lookup (`noise_embeds`
+/// input instead of on-device `token_embd.weight` gather).
+pub fn build_decoder_graph_with_opts(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    block: usize,
+    past_seq: usize,
+    host_embed: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params, DecoderOutputs)> {
+    build_decoder_graph_with_rocm_opts(
+        cfg, weights, batch, block, past_seq, host_embed, false, packed,
+    )
+}
+
+/// [`build_decoder_graph_with_opts`] with optional native ROCm custom-op fusion.
+#[allow(clippy::too_many_arguments)]
+pub fn build_decoder_graph_with_rocm_opts(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    block: usize,
+    past_seq: usize,
+    host_embed: bool,
+    rocm_fused: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params, DecoderOutputs)> {
+    build_decoder_graph_with_rocm_flags(
+        cfg, weights, batch, block, past_seq, host_embed, rocm_fused, rocm_fused, false, packed,
+    )
+}
+
+/// Like [`build_decoder_graph_with_rocm_opts`], optionally expecting a 4D
+/// `[batch, 1, block, past_seq + block]` additive sliding-window attention bias
+/// in `attn_mask` so a fixed-size modular ring cache can serve arbitrary
+/// `n_past > sliding_window` without growing `past_seq`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_decoder_graph_with_rocm_windowed(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    block: usize,
+    past_seq: usize,
+    host_embed: bool,
+    rocm_fused: bool,
+    rolling_window: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params, DecoderOutputs)> {
+    build_decoder_graph_with_rocm_flags(
+        cfg,
+        weights,
+        batch,
+        block,
+        past_seq,
+        host_embed,
+        rocm_fused,
+        rocm_fused,
+        rolling_window,
+        packed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_decoder_graph_with_rocm_flags(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    block: usize,
+    past_seq: usize,
+    host_embed: bool,
+    rocm_conv: bool,
+    rocm_swiglu: bool,
+    rolling_window: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params, DecoderOutputs)> {
     reject_d2t(weights)?;
 
     let mut g = Graph::new("dflash_decoder");
@@ -460,10 +686,27 @@ pub fn build_decoder_graph(
     let zero_h = zero_beta(&mut g, &mut params, "dflash.zero_beta.hidden", h);
     let zero_dh = zero_beta(&mut g, &mut params, "dflash.zero_beta.head_dim", dh);
 
-    let tokens = g.input("noise_tokens", Shape::new(&[batch, block], f));
     let cos = g.input("rope_cos", Shape::new(&[block, half], f));
     let sin = g.input("rope_sin", Shape::new(&[block, half], f));
-    let attn_mask = g.input("attn_mask", Shape::new(&[batch, total], f));
+    let attn_mask = g.input(
+        "attn_mask",
+        if rolling_window {
+            Shape::new(&[batch, 1, block, total], f)
+        } else {
+            Shape::new(&[batch, total], f)
+        },
+    );
+    let attn_bias = if rolling_window {
+        Some(g.add_node(
+            Op::Expand {
+                target_shape: vec![batch as i64, nh as i64, block as i64, total as i64],
+            },
+            vec![attn_mask],
+            Shape::new(&[batch, nh, block, total], f),
+        ))
+    } else {
+        None
+    };
     let past: Vec<(NodeId, NodeId)> = (0..cfg.num_hidden_layers)
         .map(|i| {
             let s = Shape::new(&[batch, past_seq, cfg.kv_proj_dim()], f);
@@ -479,17 +722,22 @@ pub fn build_decoder_graph(
     // `[vocab, hidden]`. (`output.weight` below is the opposite: `mm` wants
     // `[hidden, vocab]`, so that one does get transposed.)
     let mut shared_params: Vec<String> = Vec::new();
-    let tok_embd = load_shared_raw(
-        &mut g,
-        &mut params,
-        weights,
-        "token_embd.weight",
-        Shape::new(&[v_sz, h], f),
-        &mut shared_params,
-    );
-    let flat_tokens = g.reshape_(tokens, vec![(batch * block) as i64]);
-    let embedded = g.gather_(tok_embd, flat_tokens, 0);
-    let mut x = g.reshape_(embedded, vec![batch as i64, block as i64, h as i64]);
+    let mut x = if host_embed {
+        g.input("noise_embeds", Shape::new(&[batch, block, h], f))
+    } else {
+        let tokens = g.input("noise_tokens", Shape::new(&[batch, block], f));
+        let tok_embd = load_shared_raw(
+            &mut g,
+            &mut params,
+            weights,
+            "token_embd.weight",
+            Shape::new(&[v_sz, h], f),
+            &mut shared_params,
+        );
+        let flat_tokens = g.reshape_(tokens, vec![(batch * block) as i64]);
+        let embedded = g.gather_(tok_embd, flat_tokens, 0);
+        g.reshape_(embedded, vec![batch as i64, block as i64, h as i64])
+    };
     if let Some(scale) = cfg.embedding_scale {
         let s = g.constant(scale as f64, f);
         x = g.mul(x, s);
@@ -529,7 +777,7 @@ pub fn build_decoder_graph(
                     s,
                     Shape::new(&[batch, block, c.dynamic_dim(h)], f),
                 );
-                xn = emit_dyn_conv(&mut g, xn, d, base, ConvSide::Pre, &c);
+                xn = emit_dyn_conv_rocm_opts(&mut g, xn, d, base, ConvSide::Pre, &c, rocm_conv);
                 Some((d, base, c))
             }
         };
@@ -590,25 +838,70 @@ pub fn build_decoder_graph(
             weights,
             &format!("{p}.attn_k_norm.weight"),
         )?;
-        let q = per_head_rms(&mut g, q, qn, zero_dh, batch, block, nh, dh, eps);
-        let k = per_head_rms(&mut g, k, kn, zero_dh, batch, block, nkv, dh, eps);
-
-        // Pairing flavor comes from the checkpoint format (see
-        // `DflashConfig::rope_style`), not from the architecture.
-        let q = g.rope_styled(q, cos, sin, dh, cfg.rope_style);
-        let k = g.rope_styled(k, cos, sin, dh, cfg.rope_style);
+        let (q, k) = if rocm_conv
+            && batch == 1
+            && cfg.rope_style == rlx_ir::RopeStyle::NeoX
+            && dh <= 256
+            && dh.is_multiple_of(2)
+        {
+            (
+                emit_per_head_rms_rope(&mut g, q, qn, cos, sin, block, nh, dh, eps),
+                emit_per_head_rms_rope(&mut g, k, kn, cos, sin, block, nkv, dh, eps),
+            )
+        } else {
+            let q = per_head_rms(&mut g, q, qn, zero_dh, batch, block, nh, dh, eps);
+            let k = per_head_rms(&mut g, k, kn, zero_dh, batch, block, nkv, dh, eps);
+            (
+                g.rope_styled(q, cos, sin, dh, cfg.rope_style),
+                g.rope_styled(k, cos, sin, dh, cfg.rope_style),
+            )
+        };
 
         // Hand the runner this block's K/V before they are GQA-expanded.
         block_kv.push(k);
         block_kv.push(v);
 
-        let k_all = g.concat_(vec![past[il].0, k], 1);
-        let v_all = g.concat_(vec![past[il].1, v], 1);
-        let k_rep = repeat_kv(&mut g, k_all, batch, total, nkv, dh, group);
-        let v_rep = repeat_kv(&mut g, v_all, batch, total, nkv, dh, group);
-
         let attn_shape = Shape::new(&[batch, block, cfg.q_proj_dim()], f);
-        let attn = g.attention(q, k_rep, v_rep, attn_mask, nh, dh, attn_shape);
+        let attn = if !rolling_window
+            && rocm_conv
+            && !rlx_ir::env::flag("RLX_DFLASH_NO_GQA_ATTN")
+            && cfg.q_proj_dim() == nh * dh
+        {
+            let split_k: i32 = if total >= 1024 {
+                8
+            } else if total >= 256 {
+                4
+            } else {
+                1
+            };
+            let mut attrs = Vec::with_capacity(28);
+            attrs.extend_from_slice(&(batch as i32).to_le_bytes());
+            attrs.extend_from_slice(&(block as i32).to_le_bytes());
+            attrs.extend_from_slice(&(past_seq as i32).to_le_bytes());
+            attrs.extend_from_slice(&(nh as i32).to_le_bytes());
+            attrs.extend_from_slice(&(nkv as i32).to_le_bytes());
+            attrs.extend_from_slice(&(dh as i32).to_le_bytes());
+            attrs.extend_from_slice(&split_k.to_le_bytes());
+            g.add_node(
+                Op::Custom {
+                    name: "dflash.gqa_attn".into(),
+                    num_inputs: 6,
+                    attrs,
+                },
+                vec![q, past[il].0, past[il].1, k, v, attn_mask],
+                attn_shape,
+            )
+        } else {
+            let k_all = g.concat_(vec![past[il].0, k], 1);
+            let v_all = g.concat_(vec![past[il].1, v], 1);
+            let k_rep = repeat_kv(&mut g, k_all, batch, total, nkv, dh, group);
+            let v_rep = repeat_kv(&mut g, v_all, batch, total, nkv, dh, group);
+            if let Some(bias) = attn_bias {
+                g.attention_bias(q, k_rep, v_rep, bias, nh, dh, attn_shape)
+            } else {
+                g.attention(q, k_rep, v_rep, attn_mask, nh, dh, attn_shape)
+            }
+        };
 
         let (ow, os) = load_proj(
             &mut g,
@@ -619,7 +912,8 @@ pub fn build_decoder_graph(
         )?;
         let mut attn_out = emit_proj(&mut g, attn, ow, os, Shape::new(&[batch, block, h], f));
         if let Some((d, base, c)) = attn_delta {
-            attn_out = emit_dyn_conv(&mut g, attn_out, d, base, ConvSide::Post, &c);
+            attn_out =
+                emit_dyn_conv_rocm_opts(&mut g, attn_out, d, base, ConvSide::Post, &c, rocm_conv);
         }
         let ffn_inp = g.add(res, attn_out);
 
@@ -649,41 +943,80 @@ pub fn build_decoder_graph(
                     s,
                     Shape::new(&[batch, block, c.dynamic_dim(h)], f),
                 );
-                normed = emit_dyn_conv(&mut g, normed, d, base, ConvSide::Pre, &c);
+                normed =
+                    emit_dyn_conv_rocm_opts(&mut g, normed, d, base, ConvSide::Pre, &c, rocm_conv);
                 Some((d, base, c))
             }
         };
 
         let inter = cfg.intermediate_size;
-        let (gw, gs) = load_proj(
-            &mut g,
-            &mut params,
-            packed,
-            weights,
-            &format!("{p}.ffn_gate.weight"),
-        )?;
-        let (uw, us) = load_proj(
-            &mut g,
-            &mut params,
-            packed,
-            weights,
-            &format!("{p}.ffn_up.weight"),
-        )?;
-        let gate = emit_proj(
-            &mut g,
-            normed,
-            gw,
-            gs,
-            Shape::new(&[batch, block, inter], f),
-        );
-        let up = emit_proj(
-            &mut g,
-            normed,
-            uw,
-            us,
-            Shape::new(&[batch, block, inter], f),
-        );
-        let act = {
+        let gate_key = format!("{p}.ffn_gate.weight");
+        let up_key = format!("{p}.ffn_up.weight");
+        let act = if !packed_meta_both_present(&*weights, &gate_key, &up_key) {
+            let (g_data, g_shape) = weights
+                .take_transposed(&gate_key)
+                .map_err(|e| anyhow!("dflash: missing weight {gate_key}: {e}"))?;
+            let (u_data, u_shape) = weights
+                .take_transposed(&up_key)
+                .map_err(|e| anyhow!("dflash: missing weight {up_key}: {e}"))?;
+            if g_shape != [h, inter] || u_shape != [h, inter] {
+                bail!(
+                    "dflash: unexpected gate/up transposed shapes {g_shape:?}/{u_shape:?} (want [{h}, {inter}])"
+                );
+            }
+            let mut gu_data = Vec::with_capacity(h * 2 * inter);
+            for r in 0..h {
+                gu_data.extend_from_slice(&g_data[r * inter..(r + 1) * inter]);
+                gu_data.extend_from_slice(&u_data[r * inter..(r + 1) * inter]);
+            }
+            let gu_name = format!("{p}.ffn_gate_up.weight");
+            let gu_w = g.param(&gu_name, Shape::new(&[h, 2 * inter], DType::F32));
+            params.insert(gu_name, gu_data);
+            let gu = g.mm(normed, gu_w);
+            if rocm_swiglu {
+                emit_swiglu_split(&mut g, gu, batch * block, inter)
+            } else {
+                let slice_shape = Shape::new(&[batch, block, inter], f);
+                let gate = g.add_node(
+                    Op::Slice {
+                        axis: 2,
+                        start: 0,
+                        len: inter,
+                        step: 1,
+                    },
+                    vec![gu],
+                    slice_shape.clone(),
+                );
+                let up = g.add_node(
+                    Op::Slice {
+                        axis: 2,
+                        start: inter,
+                        len: inter,
+                        step: 1,
+                    },
+                    vec![gu],
+                    slice_shape,
+                );
+                let s = g.silu(gate);
+                g.mul(s, up)
+            }
+        } else {
+            let (gw, gs) = load_proj(&mut g, &mut params, packed, weights, &gate_key)?;
+            let (uw, us) = load_proj(&mut g, &mut params, packed, weights, &up_key)?;
+            let gate = emit_proj(
+                &mut g,
+                normed,
+                gw,
+                gs,
+                Shape::new(&[batch, block, inter], f),
+            );
+            let up = emit_proj(
+                &mut g,
+                normed,
+                uw,
+                us,
+                Shape::new(&[batch, block, inter], f),
+            );
             let s = g.silu(gate);
             g.mul(s, up)
         };
@@ -696,7 +1029,8 @@ pub fn build_decoder_graph(
         )?;
         let mut ffn_out = emit_proj(&mut g, act, dw, ds, Shape::new(&[batch, block, h], f));
         if let Some((d, base, c)) = ffn_delta {
-            ffn_out = emit_dyn_conv(&mut g, ffn_out, d, base, ConvSide::Post, &c);
+            ffn_out =
+                emit_dyn_conv_rocm_opts(&mut g, ffn_out, d, base, ConvSide::Post, &c, rocm_conv);
         }
         x = g.add(ffn_inp, ffn_out);
     }
@@ -705,21 +1039,60 @@ pub fn build_decoder_graph(
     let hidden = g.rms_norm(x, on, zero_h, eps);
 
     // LM head: shared with the target when the drafter omits its own.
-    let (lm_w, lm_s) = load_shared_proj(
-        &mut g,
-        &mut params,
-        packed,
-        weights,
-        "output.weight",
-        Shape::new(&[h, v_sz], f),
-        &mut shared_params,
-    );
+    // When packed and no `d2t` remapping is active, truncate or shortlist
+    // (`RLX_DFLASH_VOCAB_LIMIT`) to cut draft LM-head bandwidth.
+    let plan = dflash_vocab_plan(v_sz);
+    let (v_lm, shortlist_plan) = match plan {
+        Some(VocabHeadPlan::Shortlist(sl)) => (sl.total_rows(), Some(sl)),
+        Some(VocabHeadPlan::Prefix(n)) => (n, None),
+        None => (v_sz, None),
+    };
+    let (lm_w, lm_s, v_logits, active_shortlist) = if v_lm < v_sz
+        && let Some((scheme, shape)) = weights.packed_meta("output.weight")
+        && shape.len() == 2
+        && shape[0] == v_sz
+        && shape[1] == h
+        && let Some(cut_bytes) = packed_byte_len(scheme, v_lm * h)
+        && let Some(full_want) = packed_byte_len(scheme, v_sz * h)
+    {
+        let full_bytes = weights
+            .tensor_bytes_borrowed("output.weight")
+            .map(|b| b.len())
+            .unwrap_or(0);
+        if full_bytes >= full_want || (shortlist_plan.is_none() && full_bytes >= cut_bytes) {
+            let id = g.param("output.weight", Shape::new(&[cut_bytes], DType::U8));
+            packed.insert("output.weight".to_string(), (scheme, vec![v_lm, h]));
+            (id, Some(scheme), v_lm, shortlist_plan)
+        } else {
+            let (w, s) = load_shared_proj(
+                &mut g,
+                &mut params,
+                packed,
+                weights,
+                "output.weight",
+                Shape::new(&[h, v_sz], f),
+                &mut shared_params,
+            );
+            (w, s, v_sz, None)
+        }
+    } else {
+        let (w, s) = load_shared_proj(
+            &mut g,
+            &mut params,
+            packed,
+            weights,
+            "output.weight",
+            Shape::new(&[h, v_sz], f),
+            &mut shared_params,
+        );
+        (w, s, v_sz, None)
+    };
     let mut logits = emit_proj(
         &mut g,
         hidden,
         lm_w,
         lm_s,
-        Shape::new(&[batch, block, v_sz], f),
+        Shape::new(&[batch, block, v_logits], f),
     );
     if let Some(scale) = cfg.logit_scale {
         let s = g.constant(scale as f64, f);
@@ -732,6 +1105,24 @@ pub fn build_decoder_graph(
         let t = g.tanh(t);
         logits = g.mul(t, c);
     }
+    if let Some(sl) = active_shortlist {
+        let mut mask_vals = vec![0.0f32; v_logits];
+        for tok in sl.mask_tokens {
+            if let Some(col) = sl.col_of_token(tok) {
+                mask_vals[col] = -1.0e9;
+            }
+        }
+        let mask_p = g.param("dflash.shortlist_mask", Shape::new(&[1, 1, v_logits], f));
+        params.insert("dflash.shortlist_mask".to_string(), mask_vals);
+        let mask_exp = g.add_node(
+            Op::Expand {
+                target_shape: vec![batch as i64, block as i64, v_logits as i64],
+            },
+            vec![mask_p],
+            Shape::new(&[batch, block, v_logits], f),
+        );
+        logits = g.add(logits, mask_exp);
+    }
 
     // Output list. DFlash2 keeps the logits on-device and ships the lattice.
     let mut outs: Vec<NodeId> = Vec::new();
@@ -739,11 +1130,43 @@ pub fn build_decoder_graph(
         logits: None,
         hidden: 0,
         selector: None,
+        host_selector: None,
         kv_base: 0,
         shared_params,
+        shortlist: active_shortlist,
     };
     match d2 {
+        Some(c) if host_embed => {
+            let (hw, hs) = load_proj(
+                &mut g,
+                &mut params,
+                packed,
+                weights,
+                "selector_hidden.weight",
+            )?;
+            let hgate = emit_proj(
+                &mut g,
+                hidden,
+                hw,
+                hs,
+                Shape::new(&[batch, block, c.selector_rank], f),
+            );
+            let k = c.selector_top_k;
+            let cand = g.add_node(
+                Op::TopK { k },
+                vec![logits],
+                Shape::new(&[batch, block, k], f),
+            );
+            let unary = g.gather_elements(logits, cand, 2);
+            outs.push(cand);
+            outs.push(unary);
+            outs.push(hgate);
+            meta.host_selector = Some((0, 1, 2));
+            meta.hidden = 3;
+            outs.push(hidden);
+        }
         Some(c) => {
+            let remap = active_shortlist.map(|sl| (sl.common_end, sl.ctrl_delta()));
             let (cand, scores) = emit_selector_weights(
                 &mut g,
                 &mut params,
@@ -753,6 +1176,7 @@ pub fn build_decoder_graph(
                 logits,
                 hidden,
                 &c,
+                remap,
             )?;
             outs.push(cand);
             outs.push(scores);
@@ -774,6 +1198,10 @@ pub fn build_decoder_graph(
     Ok((g, params, meta))
 }
 
+fn packed_meta_both_present(w: &dyn WeightLoader, gate_key: &str, up_key: &str) -> bool {
+    w.packed_meta(gate_key).is_some() || w.packed_meta(up_key).is_some()
+}
+
 /// Load the three selector tensors and emit the lattice.
 #[allow(clippy::too_many_arguments)]
 fn emit_selector_weights(
@@ -785,6 +1213,7 @@ fn emit_selector_weights(
     logits: NodeId,
     hidden: NodeId,
     d2: &Dflash2Config,
+    shortlist_remap: Option<(usize, usize)>,
 ) -> Result<(NodeId, NodeId)> {
     let f = DType::F32;
     let ls = g.shape(logits).clone();
@@ -806,7 +1235,16 @@ fn emit_selector_weights(
         Shape::new(&[batch, block, d2.selector_rank], f),
     );
     let _ = cfg;
-    Ok(emit_selector_lattice(g, logits, hgate, anchor, a, b, d2))
+    Ok(emit_selector_lattice_with_remap(
+        g,
+        logits,
+        hgate,
+        anchor,
+        a,
+        b,
+        d2,
+        shortlist_remap,
+    ))
 }
 
 #[cfg(test)]
@@ -1128,5 +1566,204 @@ pub(crate) mod tests {
         let mut packed = HashMap::new();
         let err = build_decoder_graph(&c, &mut w, 1, 4, 2, &mut packed).unwrap_err();
         assert!(format!("{err}").contains("d2t"), "got: {err}");
+    }
+
+    #[test]
+    fn packed_lm_head_is_truncated_to_vocab_limit() {
+        let mut c = cfg(Some(Dflash2Config {
+            conv_kernel_size: 2,
+            conv_group_size: 2,
+            selector_rank: 3,
+            selector_top_k: 2,
+        }));
+        // Use synthetic weights for H=8, but declare packed output.weight with
+        // H=32 (matching a Q8_0 block multiple) or keep H=8? Q8_0 block=32!
+        // Override packed_meta with V_FULL=66048, H=8 -> 66048*8 elements.
+        let v_full = 66_048usize;
+        let scheme = rlx_ir::quant::QuantScheme::from_gpu_dequant_scheme_id(20).unwrap();
+        let full_bytes = packed_byte_len(scheme, v_full * H).unwrap();
+        let mut inner = synth(&c);
+        // Remove dense output.weight so packed_meta is used.
+        inner.0.remove("output.weight");
+        c.vocab_size = v_full;
+
+        struct PackedLm {
+            inner: SynthLoader,
+            scheme: rlx_ir::quant::QuantScheme,
+            v_full: usize,
+            bytes: Vec<u8>,
+        }
+        impl WeightLoader for PackedLm {
+            fn len(&self) -> usize {
+                self.inner.len() + 1
+            }
+            fn take(&mut self, k: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+                self.inner.take(k)
+            }
+            fn take_transposed(&mut self, k: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+                self.inner.take_transposed(k)
+            }
+            fn remaining_keys(&self) -> Vec<String> {
+                let mut keys = self.inner.remaining_keys();
+                keys.push("output.weight".to_string());
+                keys
+            }
+            fn packed_meta(&self, k: &str) -> Option<(rlx_ir::quant::QuantScheme, Vec<usize>)> {
+                (k == "output.weight").then(|| (self.scheme, vec![self.v_full, H]))
+            }
+            fn tensor_bytes_borrowed(&self, k: &str) -> Option<&[u8]> {
+                (k == "output.weight").then_some(self.bytes.as_slice())
+            }
+        }
+
+        let mut w = PackedLm {
+            inner,
+            scheme,
+            v_full,
+            bytes: vec![0u8; full_bytes],
+        };
+        let mut packed = HashMap::new();
+        let (g, _, meta) =
+            build_decoder_graph_with_rocm_opts(&c, &mut w, 1, 4, 2, true, false, &mut packed)
+                .unwrap();
+        assert!(meta.shared_params.is_empty());
+        let (got_scheme, got_shape) = packed.get("output.weight").unwrap();
+        assert_eq!(*got_scheme, scheme);
+        assert_eq!(got_shape, &vec![65_536usize, H]);
+        let lm_node = g
+            .nodes()
+            .iter()
+            .find(|n| matches!(n.op, rlx_ir::op::Op::DequantMatMul { .. }))
+            .unwrap();
+        assert_eq!(lm_node.shape, Shape::new(&[1, 4, 65_536], DType::F32));
+    }
+
+    #[test]
+    fn rocm_fused_dflash2_decoder_matches_cpu() {
+        if std::env::var("RLX_REQUIRE_DEVICE").as_deref() != Ok("1") {
+            return;
+        }
+        let d2 = Dflash2Config {
+            conv_kernel_size: 2,
+            conv_group_size: 2,
+            selector_rank: 3,
+            selector_top_k: 2,
+        };
+        let c = cfg(Some(d2));
+        let past_seq = 2usize;
+        let block = 4usize;
+        let tokens = [3.0f32, 11.0, 11.0, 11.0];
+        let positions: Vec<usize> = (past_seq..past_seq + block).collect();
+        let (cos, sin) = rope_tables(&positions, c.head_dim, c.rope_theta);
+        let past = vec![0.05f32; past_seq * c.kv_proj_dim()];
+        let mask = vec![1.0f32; past_seq + block];
+        let anchor = [tokens[0]];
+
+        let mut w_cpu = synth(&c);
+        let mut p_cpu = HashMap::new();
+        let (g_cpu, params_cpu, meta_cpu) = build_decoder_graph_with_rocm_opts(
+            &c, &mut w_cpu, 1, block, past_seq, false, false, &mut p_cpu,
+        )
+        .unwrap();
+        let mut s_cpu = Session::new(Device::Cpu).compile(g_cpu);
+        for (k, v) in &params_cpu {
+            s_cpu.set_param(k, v);
+        }
+
+        let run_rocm = |rc: bool, rs: bool| -> Vec<Vec<f32>> {
+            let mut w_g = synth(&c);
+            let mut p_g = HashMap::new();
+            let (g_g, params_g, _meta_g) = build_decoder_graph_with_rocm_flags(
+                &c, &mut w_g, 1, block, past_seq, false, rc, rs, false, &mut p_g,
+            )
+            .unwrap();
+            let mut s_g = Session::new(Device::Rocm).compile(g_g);
+            for (k, v) in &params_g {
+                s_g.set_param(k, v);
+            }
+            let names: Vec<String> = (0..c.num_hidden_layers)
+                .flat_map(|i| [format!("past_k_{i}"), format!("past_v_{i}")])
+                .collect();
+            let mut inputs: Vec<(String, &[f32])> = vec![
+                ("noise_tokens".into(), &tokens),
+                ("rope_cos".into(), cos.as_slice()),
+                ("rope_sin".into(), sin.as_slice()),
+                ("attn_mask".into(), mask.as_slice()),
+                ("anchor_ids".into(), &anchor),
+            ];
+            for n in &names {
+                inputs.push((n.clone(), past.as_slice()));
+            }
+            let refs: Vec<(&str, &[f32])> = inputs.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+            s_g.run(&refs)
+        };
+
+        let mut inputs_cpu: Vec<(String, &[f32])> = vec![
+            ("noise_tokens".into(), &tokens),
+            ("rope_cos".into(), cos.as_slice()),
+            ("rope_sin".into(), sin.as_slice()),
+            ("attn_mask".into(), mask.as_slice()),
+            ("anchor_ids".into(), &anchor),
+        ];
+        let names_cpu: Vec<String> = (0..c.num_hidden_layers)
+            .flat_map(|i| [format!("past_k_{i}"), format!("past_v_{i}")])
+            .collect();
+        for n in &names_cpu {
+            inputs_cpu.push((n.clone(), past.as_slice()));
+        }
+        let refs_cpu: Vec<(&str, &[f32])> =
+            inputs_cpu.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+        let outs_cpu = s_cpu.run(&refs_cpu);
+        let diff_vec = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let outs_u = run_rocm(false, false);
+        let outs_c = run_rocm(true, false);
+        let outs_s = run_rocm(false, true);
+        let outs_b = run_rocm(true, true);
+        let d_unfused = diff_vec(&outs_cpu[meta_cpu.hidden], &outs_u[meta_cpu.hidden]);
+        let d_conv = diff_vec(&outs_cpu[meta_cpu.hidden], &outs_c[meta_cpu.hidden]);
+        let d_swiglu = diff_vec(&outs_cpu[meta_cpu.hidden], &outs_s[meta_cpu.hidden]);
+        let d_both = diff_vec(&outs_cpu[meta_cpu.hidden], &outs_b[meta_cpu.hidden]);
+        let kv0_c = diff_vec(&outs_cpu[meta_cpu.kv_base], &outs_c[meta_cpu.kv_base]);
+        let kv1_c = diff_vec(
+            &outs_cpu[meta_cpu.kv_base + 2],
+            &outs_c[meta_cpu.kv_base + 2],
+        );
+        eprintln!(
+            "diffs: unfused={d_unfused:.6} conv_only={d_conv:.6} (kv0={kv0_c:.6} kv1={kv1_c:.6}) swiglu_only={d_swiglu:.6} both={d_both:.6}"
+        );
+        assert!(d_unfused < 1e-4 && d_conv < 1e-4 && d_swiglu < 1e-4 && d_both < 1e-4);
+    }
+
+    #[test]
+    fn shortlist_98k_plan_and_custom_gqa_attn_emit_cleanly() {
+        let sl = ShortlistPlan::qwen4();
+        assert_eq!(sl.total_rows(), 98_368);
+        assert_eq!(sl.remap_id(98_303), 98_303);
+        assert_eq!(sl.remap_id(98_304), 248_032);
+        assert_eq!(sl.col_of_token(248_058), Some(98_330));
+        assert_eq!(sl.col_of_token(248_077), Some(98_349));
+        assert_eq!(sl.remap_id(98_330), 248_058);
+
+        let c = cfg(Some(Dflash2Config {
+            conv_kernel_size: 2,
+            conv_group_size: 2,
+            selector_rank: 3,
+            selector_top_k: 2,
+        }));
+        let mut w = synth(&c);
+        let mut p = HashMap::new();
+        let (g, _, _) =
+            build_decoder_graph_with_rocm_opts(&c, &mut w, 1, 4, 8, false, true, &mut p).unwrap();
+        let custom_gqa = g
+            .nodes()
+            .iter()
+            .filter(|n| matches!(&n.op, Op::Custom { name, .. } if name == "dflash.gqa_attn"))
+            .count();
+        assert_eq!(custom_gqa, c.num_hidden_layers);
     }
 }

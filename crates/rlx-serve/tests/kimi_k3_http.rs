@@ -61,6 +61,7 @@ impl Engine for KimiMock {
             finish_reason: FinishReason::Stop,
             prompt_tokens: 4,
             completion_tokens: chars.len().div_ceil(5),
+            spec_stats: None,
         });
     }
 }

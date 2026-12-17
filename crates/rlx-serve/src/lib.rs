@@ -22,7 +22,11 @@ pub use backend::{ModelBackend, RegistryBackend, SingleBackend};
 pub use batch::{
     BatchRunner, BatchedEngine, ContinuousBatcher, FusedBatchRunner, RunnerBatchRunner,
 };
-pub use engine::{ChatToolCall, Engine, GenRequest, SingleEngine, StreamItem, host_drivable};
+pub use engine::{
+    ChatTemplateOptions, ChatToolCall, Engine, GenRequest, Sha256LruCache, SingleEngine,
+    SpecDecodeStats, SpecMetricsSnapshot, StreamItem, VisionImage, host_drivable,
+    render_chat_template, sha256_vision_prefix,
+};
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -31,6 +35,29 @@ use axum::{Json, Router};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tower_http::cors::CorsLayer;
+
+/// Server configuration for [`build_router_with_config`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServeConfig {
+    pub default_max_tokens: usize,
+    /// Opt-in internal P/D session transfer endpoints
+    /// (`/v1/internal/session/export` and `/v1/internal/session/import`).
+    pub internal_session_routes: bool,
+}
+
+impl ServeConfig {
+    pub fn new(default_max_tokens: usize) -> Self {
+        Self {
+            default_max_tokens,
+            internal_session_routes: false,
+        }
+    }
+
+    pub fn with_internal_session_routes(mut self, enabled: bool) -> Self {
+        self.internal_session_routes = enabled;
+        self
+    }
+}
 
 /// Shared server state handed to every route. Holds a [`ModelBackend`] so one
 /// server can route requests across several models by their `model` field.
@@ -49,17 +76,34 @@ pub fn build_router(engine: Arc<dyn Engine>, default_max_tokens: usize) -> Route
 /// Build the axum router over a [`ModelBackend`] (multi-model routing). Each
 /// request's `model` field selects the engine via [`ModelBackend::resolve`].
 pub fn build_router_backend(backend: Arc<dyn ModelBackend>, default_max_tokens: usize) -> Router {
+    build_router_with_config(backend, ServeConfig::new(default_max_tokens))
+}
+
+/// Build the axum router with explicit [`ServeConfig`] (e.g. opt-in internal
+/// P/D session transfer routes).
+pub fn build_router_with_config(backend: Arc<dyn ModelBackend>, cfg: ServeConfig) -> Router {
     let state = AppState {
         backend,
-        default_max_tokens,
+        default_max_tokens: cfg.default_max_tokens,
     };
-    Router::new()
+    let mut router = Router::new()
         .route("/health", get(routes::health))
+        .route("/metrics", get(routes::metrics))
         .route("/v1/models", get(routes::models))
         .route("/v1/chat/completions", post(routes::chat_completions))
-        .route("/v1/completions", post(routes::completions))
-        .layer(CorsLayer::permissive())
-        .with_state(state)
+        .route("/v1/completions", post(routes::completions));
+    if cfg.internal_session_routes {
+        router = router
+            .route(
+                "/v1/internal/session/export",
+                get(routes::session_export).post(routes::session_export),
+            )
+            .route(
+                "/v1/internal/session/import",
+                post(routes::session_import).layer(axum::extract::DefaultBodyLimit::disable()),
+            );
+    }
+    router.layer(CorsLayer::permissive()).with_state(state)
 }
 
 /// Seconds since the Unix epoch (0 if the clock is before it).
@@ -82,7 +126,7 @@ pub async fn serve_http(app: Router, host: &str, port: u16) -> anyhow::Result<()
         .await
         .map_err(|e| anyhow::anyhow!("binding {addr}: {e}"))?;
     eprintln!("rlx-serve listening on http://{addr}");
-    eprintln!("  GET  /health  /v1/models");
+    eprintln!("  GET  /health  /metrics  /v1/models");
     eprintln!("  POST /v1/chat/completions  /v1/completions");
     axum::serve(listener, app)
         .await

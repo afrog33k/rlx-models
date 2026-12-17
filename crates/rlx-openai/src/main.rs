@@ -6,18 +6,19 @@
 //! Canonical OpenAI HTTP server for RLX chat LMs (`RegistryBackend`).
 //!
 //! ```sh
-//! cargo run -p rlx-openai --release --features laguna,macos-gpu -- \
-//!   --host 127.0.0.1 --port 8080 \
-//!   --engine qwen3 --weights /path/qwen3 --model-id qwen3 --device metal \
-//!   --engine laguna --weights /path/Laguna.gguf --tokenizer-dir /path/tok \
-//!     --model-id laguna --device metal
+//! cargo run -p rlx-openai --release --features inkling2,qwen4exp,rocm -- \
+//!   --host 100.96.27.32 --port 8301 \
+//!   --engine inkling2 --weights /path/Inkling-2-Mini.gguf --model-id inkling2 --device rocm \
+//!   --engine qwen4exp --weights /path/Qwen4-35B-A3B-00001-of-00002.gguf \
+//!     --model-id qwen4exp --device rocm --ple-ram --host-embed
 //! ```
 
+mod adapters;
 mod load;
 
 use anyhow::{Context, Result, bail};
 use load::{EngineSpec, enabled_engine_kinds, load_engine};
-use rlx_serve::{ModelBackend, RegistryBackend, build_router_backend, serve_http};
+use rlx_serve::{ModelBackend, RegistryBackend, ServeConfig, build_router_with_config, serve_http};
 use std::sync::Arc;
 
 fn print_help() {
@@ -27,9 +28,11 @@ fn print_help() {
 Usage:
   rlx-openai [--host HOST] [--port N] [--max-tokens N] [--number-format FMT] \\
     --engine KIND --weights PATH [--tokenizer-dir DIR] [--model-id ID] \\
-      [--device cpu|metal|mlx|…] [--eos IDS] \\
+      [--device cpu|cuda|rocm|metal|mlx|…] [--eos IDS] \\
       [--continuous-batching] [--fused] [--max-batch N] [--batch-tokens N] [--kv-bits N] \\
-      [--prompt-cache-mb N] \\
+      [--prompt-cache-mb N] [--prefill-chunk N] \\
+      [--ple-table PATH] [--ple-ram] [--host-embed] [--single-sequence] \\
+      [--mmproj PATH] [--dflash DIR] [--tap-export-dir DIR] [--cap N] [--qsa-long-ctx] \\
     [--engine KIND …]
 
 Kinds enabled in this build: {}
@@ -37,8 +40,26 @@ Kinds enabled in this build: {}
 --number-format FMT (f32, f16, bf16, f8, f6, f4, fNeXmY, …) applies to every
 engine in the process.
 
-Shared flags may appear anywhere. Per-engine flags apply to the preceding
-`--engine` until the next `--engine`.
+Per-engine flags apply to the preceding `--engine` until the next `--engine`:
+  --prefill-chunk N   Prefill positions per step (inkling2, qwen4exp).
+  --ple-table PATH    Explicit n-gram table GGUF shard (qwen4exp).
+  --ple-ram           Keep per_layer_token_embd.weight in host RAM (qwen4exp).
+  --host-embed        Keep token_embd.weight in host RAM (qwen4exp).
+  --single-sequence   Keep GatedDeltaNet scan state in-place on CPU/Metal/wgpu;
+                      forbids reset() after the first request (qwen4exp).
+  --dflash DIR        Enable DFlash2 speculative decoding using drafter dir/GGUF (qwen4exp).
+  --mmproj PATH       Vision projector GGUF path (qwen4exp multimodal; implies --host-embed).
+  --tap-export-dir DIR
+                      Opt-in: write prefill + accepted verify-step taps per request
+                      to DIR/<req_id>.safetensors (requires --dflash).
+  --cap N             KV/sequence capacity override for qwen4exp (e.g. 2040, 16384, 32768).
+  --qsa-long-ctx      Force position-ordered long-context QSA cache for cap > 2048 (qwen4exp;
+                      also enabled automatically when --cap exceeds the QSA budget).
+  --internal-session-routes
+                      Enable opt-in P/D session transfer routes
+                      (/v1/internal/session/export, /v1/internal/session/import).
+
+Shared flags may appear anywhere.
 
 Prefer this binary over per-crate `--serve` / the Qwen3-only `rlx-serve` bin.
 ",
@@ -46,10 +67,11 @@ Prefer this binary over per-crate `--serve` / the Qwen3-only `rlx-serve` bin.
     );
 }
 
-fn parse_args(args: &[String]) -> Result<(String, u16, usize, Vec<EngineSpec>)> {
+fn parse_args(args: &[String]) -> Result<(String, u16, usize, bool, Vec<EngineSpec>)> {
     let mut host = "127.0.0.1".to_string();
     let mut port = 8080u16;
     let mut max_tokens = 256usize;
+    let mut internal_session_routes = false;
     let mut engines: Vec<EngineSpec> = Vec::new();
     let mut cur: Option<EngineSpec> = None;
 
@@ -209,6 +231,98 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, Vec<EngineSpec>)> 
                     .ok_or_else(|| anyhow::anyhow!("--kv-bits must follow --engine KIND"))?;
                 spec.kv_bits = n;
             }
+            "--ple-table" => {
+                i += 1;
+                let path = args.get(i).cloned().context("--ple-table requires PATH")?;
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--ple-table must follow --engine KIND"))?;
+                spec.ple_table = Some(path.into());
+            }
+            "--ple-ram" => {
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--ple-ram must follow --engine KIND"))?;
+                spec.ple_ram = true;
+            }
+            "--host-embed" => {
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--host-embed must follow --engine KIND"))?;
+                spec.host_embed = true;
+            }
+            "--single-sequence" => {
+                let spec = cur.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("--single-sequence must follow --engine KIND")
+                })?;
+                spec.single_sequence = true;
+            }
+            "--dflash" => {
+                i += 1;
+                let path = args.get(i).cloned().context("--dflash requires DIR")?;
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--dflash must follow --engine KIND"))?;
+                spec.dflash = Some(path.into());
+            }
+            "--mmproj" => {
+                i += 1;
+                let path = args.get(i).cloned().context("--mmproj requires PATH")?;
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--mmproj must follow --engine KIND"))?;
+                spec.mmproj = Some(path.into());
+            }
+            "--tap-export-dir" => {
+                i += 1;
+                let path = args
+                    .get(i)
+                    .cloned()
+                    .context("--tap-export-dir requires DIR")?;
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--tap-export-dir must follow --engine KIND"))?;
+                spec.tap_export_dir = Some(path.into());
+            }
+            "--cap" => {
+                i += 1;
+                let n: usize = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--cap requires a value"))?
+                    .parse()
+                    .context("--cap")?;
+                if n == 0 {
+                    bail!("--cap must be >= 1");
+                }
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--cap must follow --engine KIND"))?;
+                spec.cap = Some(n);
+            }
+            "--qsa-long-ctx" => {
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--qsa-long-ctx must follow --engine KIND"))?;
+                spec.qsa_long_ctx = true;
+            }
+            "--prefill-chunk" => {
+                i += 1;
+                let n: usize = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--prefill-chunk requires a value"))?
+                    .parse()
+                    .context("--prefill-chunk")?;
+                if n == 0 {
+                    bail!("--prefill-chunk must be >= 1");
+                }
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--prefill-chunk must follow --engine KIND"))?;
+                spec.prefill_chunk = Some(n);
+            }
+            "--internal-session-routes" => {
+                internal_session_routes = true;
+            }
             other => bail!("unknown arg {other} (see --help)"),
         }
         i += 1;
@@ -218,17 +332,25 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, Vec<EngineSpec>)> 
     if engines.is_empty() {
         bail!("pass at least one `--engine KIND --weights PATH` (see --help)");
     }
-    Ok((host, port, max_tokens, engines))
+    Ok((host, port, max_tokens, internal_session_routes, engines))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(16 * 1024 * 1024)
+        .build()
+        .context("building Tokio runtime")?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         print_help();
         std::process::exit(2);
     }
-    let (host, port, max_tokens, specs) = parse_args(&args)?;
+    let (host, port, max_tokens, internal_session_routes, specs) = parse_args(&args)?;
 
     let mut registry = RegistryBackend::new();
     for spec in &specs {
@@ -246,6 +368,73 @@ async fn main() -> Result<()> {
             .join(", ")
     );
 
-    let app = build_router_backend(Arc::new(registry), max_tokens);
+    let app = build_router_with_config(
+        Arc::new(registry),
+        ServeConfig::new(max_tokens).with_internal_session_routes(internal_session_routes),
+    );
     serve_http(app, &host, port).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn parse_args_wires_dflash_and_cap_per_engine() {
+        let args: Vec<String> = [
+            "--engine",
+            "qwen4exp",
+            "--weights",
+            "/tmp/qwen4.gguf",
+            "--dflash",
+            "/tmp/dflash2",
+            "--mmproj",
+            "/tmp/mmproj-F16.gguf",
+            "--cap",
+            "2040",
+            "--prefill-chunk",
+            "64",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let (_, _, _, _, specs) = parse_args(&args).expect("parse_args should succeed");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].dflash.as_deref(), Some(Path::new("/tmp/dflash2")));
+        assert_eq!(
+            specs[0].mmproj.as_deref(),
+            Some(Path::new("/tmp/mmproj-F16.gguf"))
+        );
+        assert_eq!(specs[0].cap, Some(2040));
+        assert_eq!(specs[0].prefill_chunk, Some(64));
+        assert!(!specs[0].qsa_long_ctx);
+        assert_eq!(specs[0].kv_bits, 0);
+    }
+
+    #[test]
+    fn parse_args_wires_qsa_long_ctx_and_kv_bits() {
+        let args: Vec<String> = [
+            "--engine",
+            "qwen4exp",
+            "--weights",
+            "/tmp/qwen4.gguf",
+            "--cap",
+            "16384",
+            "--kv-bits",
+            "8",
+            "--qsa-long-ctx",
+            "--prefill-chunk",
+            "64",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let (_, _, _, _, specs) = parse_args(&args).expect("parse_args should succeed");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].cap, Some(16384));
+        assert_eq!(specs[0].kv_bits, 8);
+        assert!(specs[0].qsa_long_ctx);
+        assert_eq!(specs[0].prefill_chunk, Some(64));
+    }
 }

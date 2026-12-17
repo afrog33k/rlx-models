@@ -46,6 +46,22 @@ pub fn build_qwen4exp_vision_flow(
     build_qwen4exp_vision_flow_with_source(cfg, &mut WeightMapSource(weights), img_w, img_h)
 }
 
+pub fn build_qwen4exp_vision_flow_f16(
+    cfg: &VisionConfig,
+    weights: &mut WeightMap,
+    img_w: usize,
+    img_h: usize,
+    f16_linears: bool,
+) -> Result<BuiltModel> {
+    build_qwen4exp_vision_flow_with_options(
+        cfg,
+        &mut WeightMapSource(weights),
+        img_w,
+        img_h,
+        f16_linears,
+    )
+}
+
 /// [`build_qwen4exp_vision_flow`] over any [`WeightSource`] — the entry point
 /// for a **packed** mmproj.
 ///
@@ -59,6 +75,19 @@ pub fn build_qwen4exp_vision_flow_with_source(
     weights: &mut dyn WeightSource,
     img_w: usize,
     img_h: usize,
+) -> Result<BuiltModel> {
+    build_qwen4exp_vision_flow_with_options(cfg, weights, img_w, img_h, false)
+}
+
+/// [`build_qwen4exp_vision_flow_with_source`], optionally storing 2-D linear
+/// weights as `F16` (the Metal fast path: halves ViT weight bytes and runs
+/// native `F32 x F16 -> F32` kernels while keeping norms/biases/conv in `F32`).
+pub fn build_qwen4exp_vision_flow_with_options(
+    cfg: &VisionConfig,
+    weights: &mut dyn WeightSource,
+    img_w: usize,
+    img_h: usize,
+    f16_linears: bool,
 ) -> Result<BuiltModel> {
     cfg.validate()?;
     let align = cfg.align_size();
@@ -94,11 +123,38 @@ pub fn build_qwen4exp_vision_flow_with_source(
         .input(VISION_ROPE_COS_INPUT, Shape::new(&[n_pos, head_dim], f))
         .input(VISION_ROPE_SIN_INPUT, Shape::new(&[n_pos, head_dim], f))
         .plugin_named("vit", move |emit, _prev| {
-            let id = emit_vision_tower(emit, &cfg, img_w, img_h, &merge_idx)?;
+            let id = emit_vision_tower_with_options(emit, &cfg, img_w, img_h, &merge_idx, f16_linears)?;
             Ok(Some(emit.wrap(id, out_shape.clone())))
         });
 
     flow.output("vision_embeds").build_with(weights, None)
+}
+
+fn vit_linear(
+    emit: &mut Emit<'_>,
+    key: &str,
+    x: HirNodeId,
+    f16_linears: bool,
+) -> Result<HirNodeId> {
+    if !f16_linears
+        || !matches!(
+            emit.weights.stored_dtype(key),
+            None | Some(DType::F32 | DType::F16)
+        )
+    {
+        return linear(emit, key, x);
+    }
+    let (data, shape) = emit.weights.take(key, true)?;
+    let mut bytes = Vec::with_capacity(data.len() * 2);
+    for v in data {
+        bytes.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+    }
+    let w = emit.hir().param(key, Shape::new(&shape, DType::F16));
+    emit.state
+        .typed_params
+        .push((key.to_string(), bytes, DType::F16));
+    let mut gb = HirMut::new(emit.hir());
+    Ok(gb.mm(x, w))
 }
 
 /// The tower itself. Split out so a caller embedding it in a larger graph can
@@ -109,6 +165,17 @@ pub fn emit_vision_tower(
     img_w: usize,
     img_h: usize,
     merge_idx: &[f32],
+) -> Result<HirNodeId> {
+    emit_vision_tower_with_options(emit, cfg, img_w, img_h, merge_idx, false)
+}
+
+fn emit_vision_tower_with_options(
+    emit: &mut Emit<'_>,
+    cfg: &VisionConfig,
+    img_w: usize,
+    img_h: usize,
+    merge_idx: &[f32],
+    f16_linears: bool,
 ) -> Result<HirNodeId> {
     let f = DType::F32;
     let (wp, hp) = cfg.grid(img_w, img_h);
@@ -165,7 +232,7 @@ pub fn emit_vision_tower(
     };
 
     for il in 0..cfg.n_layer {
-        h = emit_vision_block(emit, &format!("v.blk.{il}"), h, cos, sin, cfg, n_pos)?;
+        h = emit_vision_block(emit, &format!("v.blk.{il}"), h, cos, sin, cfg, n_pos, f16_linears)?;
     }
 
     // `v.post_ln` IS the merger norm — applied once, before the spatial
@@ -181,7 +248,7 @@ pub fn emit_vision_tower(
     };
 
     // ── projector: mm.0 → GELU(erf) → mm.2 ──
-    let fc1 = linear(emit, "mm.0.weight", merged)?;
+    let fc1 = vit_linear(emit, "mm.0.weight", merged, f16_linears)?;
     let fc1_b = emit.load_param("mm.0.bias", false)?;
     let act1 = {
         let mut gb = HirMut::new(emit.hir());
@@ -190,7 +257,7 @@ pub fn emit_vision_tower(
         // erf form, NOT the tanh approximation the blocks use.
         act(&mut gb, Activation::Gelu, x)
     };
-    let fc2 = linear(emit, "mm.2.weight", act1)?;
+    let fc2 = vit_linear(emit, "mm.2.weight", act1, f16_linears)?;
     let fc2_b = emit.load_param("mm.2.bias", false)?;
     let mut gb = HirMut::new(emit.hir());
     let out = gb.add(fc2, fc2_b);
@@ -206,6 +273,7 @@ fn emit_vision_block(
     sin: HirNodeId,
     cfg: &VisionConfig,
     seq: usize,
+    f16_linears: bool,
 ) -> Result<HirNodeId> {
     let (n, nh) = (cfg.n_embd, cfg.n_head);
     let dh = cfg.head_dim();
@@ -219,7 +287,7 @@ fn emit_vision_block(
         gb.reshape_(x, vec![si, ni])
     };
 
-    let qkv = linear(emit, &format!("{prefix}.attn_qkv.weight"), x2d)?;
+    let qkv = vit_linear(emit, &format!("{prefix}.attn_qkv.weight"), x2d, f16_linears)?;
     let qkv_b = emit.load_param(&format!("{prefix}.attn_qkv.bias"), false)?;
     let scale = crate::common::scalar(
         emit,
@@ -258,7 +326,7 @@ fn emit_vision_block(
         gb.reshape_(ctx, vec![si, ni])
     };
 
-    let attn_out = linear(emit, &format!("{prefix}.attn_out.weight"), attn2d)?;
+    let attn_out = vit_linear(emit, &format!("{prefix}.attn_out.weight"), attn2d, f16_linears)?;
     let attn_out_b = emit.load_param(&format!("{prefix}.attn_out.bias"), false)?;
     let ln2_w = emit.load_param(&format!("{prefix}.ln2.weight"), false)?;
     let ln2_b = emit.load_param(&format!("{prefix}.ln2.bias"), false)?;
@@ -273,7 +341,7 @@ fn emit_vision_block(
     };
 
     // Non-gated MLP: `ffn_up` is fc1, `ffn_down` is fc2.
-    let up = linear(emit, &format!("{prefix}.ffn_up.weight"), y2d)?;
+    let up = vit_linear(emit, &format!("{prefix}.ffn_up.weight"), y2d, f16_linears)?;
     let up_b = emit.load_param(&format!("{prefix}.ffn_up.bias"), false)?;
     let act_out = {
         let mut gb = HirMut::new(emit.hir());
@@ -282,7 +350,7 @@ fn emit_vision_block(
         // merger's exact erf GELU.
         act(&mut gb, Activation::GeluApprox, x)
     };
-    let down = linear(emit, &format!("{prefix}.ffn_down.weight"), act_out)?;
+    let down = vit_linear(emit, &format!("{prefix}.ffn_down.weight"), act_out, f16_linears)?;
     let down_b = emit.load_param(&format!("{prefix}.ffn_down.bias"), false)?;
 
     let mut gb = HirMut::new(emit.hir());

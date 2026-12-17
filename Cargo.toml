@@ -310,7 +310,7 @@ rlx-fusion = { version = "^0.2.20" }
 rlx-cpu = { version = "^0.2.20" }
 rlx-spectral = { version = "^0.2.20" }
 rlx-gguf = { version = "^0.2.20" }
-rlx-pkg = { version = "^0.2.20" }
+rlx-pkg = { version = "^0.2.20", default-features = false }
 rlx-text = { version = "^0.2.20" }
 rlx-metal = { version = "^0.2.20" }
 rlx-mlx = { version = "^0.2.20" }

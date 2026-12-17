@@ -53,9 +53,9 @@ use rlx_ir::{DType, HirGraphExt, Shape};
 use crate::attention::{AttnDims, emit_attention};
 use crate::config::{LayerKind, Qwen4ExpConfig};
 use crate::gdn::{GdnDims, emit_gdn};
-use crate::hc::{HcDims, emit_hc_combine, emit_hc_mix, emit_hc_split};
+use crate::hc::{HcDims, emit_hc_combine_with, emit_hc_mix_with, emit_hc_split};
 use crate::indexer::QsaDims;
-use crate::moe::{MoeDims, emit_moe};
+use crate::moe::{MoeDims, emit_moe_with};
 use crate::ple::{PleDims, emit_ple, ple_embed_input};
 use crate::rope::{mrope_tables, table_width};
 
@@ -199,6 +199,17 @@ pub fn build_qwen4exp_text_flow_with_options(
     weights: &mut dyn WeightSource,
     opts: FlowOptions,
 ) -> Result<BuiltModel> {
+    build_qwen4exp_text_flow_with_fused(cfg, weights, opts, false)
+}
+
+/// [`build_qwen4exp_text_flow_with_options`] with explicit control over Phase-1
+/// native CUDA fused ops (`hc.rs` + `moe.rs`).
+pub fn build_qwen4exp_text_flow_with_fused(
+    cfg: &Qwen4ExpConfig,
+    weights: &mut dyn WeightSource,
+    opts: FlowOptions,
+    fused_gpu_ops: bool,
+) -> Result<BuiltModel> {
     cfg.validate()?;
     let seq = opts.seq;
     if seq == 0 {
@@ -310,19 +321,33 @@ pub fn build_qwen4exp_text_flow_with_options(
             let sin = emit.named(ROPE_SIN_INPUT)?;
 
             // ── token mixer ──
-            let gates = emit_hc_mix(emit, &format!("{prefix}.hc_attn"), x, hc, true)?;
+            let gates = emit_hc_mix_with(
+                emit,
+                &format!("{prefix}.hc_attn"),
+                x,
+                hc,
+                true,
+                fused_gpu_ops,
+            )?;
             let branch = match kind {
                 LayerKind::Linear => emit_gdn(emit, &prefix, gates.mixed, gdn)?,
                 LayerKind::Indexed => {
                     emit_attention(emit, &prefix, gates.mixed, cos, sin, attn, Some(qsa))?
                 }
             };
-            let x = emit_hc_combine(emit, branch, x, gates, hc);
+            let x = emit_hc_combine_with(emit, branch, x, gates, hc, fused_gpu_ops);
 
             // ── MoE ──
-            let gates = emit_hc_mix(emit, &format!("{prefix}.hc_ffn"), x, hc, true)?;
-            let branch = emit_moe(emit, &prefix, gates.mixed, moe)?;
-            let out = emit_hc_combine(emit, branch, x, gates, hc);
+            let gates = emit_hc_mix_with(
+                emit,
+                &format!("{prefix}.hc_ffn"),
+                x,
+                hc,
+                true,
+                fused_gpu_ops,
+            )?;
+            let branch = emit_moe_with(emit, &prefix, gates.mixed, moe, fused_gpu_ops)?;
+            let out = emit_hc_combine_with(emit, branch, x, gates, hc, fused_gpu_ops);
 
             Ok(Some(emit.wrap(out, s.clone())))
         });
@@ -350,7 +375,7 @@ pub fn build_qwen4exp_text_flow_with_options(
             let x = prev
                 .ok_or_else(|| anyhow!("hc_head needs a stream state"))?
                 .hir_id();
-            let gates = emit_hc_mix(emit, "output_hc", x, hc, false)?;
+            let gates = emit_hc_mix_with(emit, "output_hc", x, hc, false, fused_gpu_ops)?;
             Ok(Some(emit.wrap(gates.mixed, hs.clone())))
         });
     }

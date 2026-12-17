@@ -408,7 +408,7 @@ fn main() -> Result<()> {
     let shift: usize = rlx_ir::env::var_result("RLX_DFLASH_TAP_SHIFT")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or(1);
     let taps: Vec<usize> = dcfg.target_layers.iter().map(|l| l + shift).collect();
     if shift != 0 {
         println!("tap shift {shift}: {:?} -> {taps:?}", dcfg.target_layers);

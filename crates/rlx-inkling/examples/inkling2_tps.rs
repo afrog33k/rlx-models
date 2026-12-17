@@ -39,13 +39,6 @@ const TEXT: &str = "The history of astronomy spans thousands of years, from the 
     that the planets did not move in simple circles, and new models were proposed to explain \
     their paths. ";
 
-fn argmax(v: &[f32]) -> u32 {
-    v.iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map_or(0, |(i, _)| i as u32)
-}
-
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
@@ -63,7 +56,12 @@ fn main() -> anyhow::Result<()> {
     let num = |flag: &str, default: usize| opt(flag).map_or(default, |v| v.parse().expect(flag));
     let device = rlx_cli::parse_device(&opt("--device").unwrap_or_else(|| "cpu".into()))?;
     let tokenizer = opt("--tokenizer").map(PathBuf::from);
-    let (prompt, steps, runs) = (num("--prompt", 128), num("--steps", 64), num("--runs", 3));
+    let (prompt, steps, runs, prefill_chunk) = (
+        num("--prompt", 128),
+        num("--steps", 64),
+        num("--runs", 3),
+        num("--prefill-chunk", Inkling2Options::default().prefill_chunk),
+    );
 
     let mut ids = Vec::new();
     while ids.len() < prompt {
@@ -81,14 +79,17 @@ fn main() -> anyhow::Result<()> {
         Inkling2Options {
             device,
             context: (prompt + steps + 64).max(1024),
+            prefill_chunk,
             ..Default::default()
         },
     )?;
     let open = t.elapsed().as_secs_f64();
     // Compile the prefill and decode executables.
     let t = Instant::now();
-    let logits = m.feed(&ids)?;
-    m.feed(&[argmax(&logits)])?;
+    let mut next = m.feed_argmax(&ids)?;
+    if steps > 0 {
+        let _ = m.feed_argmax(&[next])?;
+    }
     let warm = t.elapsed().as_secs_f64();
 
     let (mut pre, mut dec, mut first) = (Vec::new(), Vec::new(), None);
@@ -98,18 +99,19 @@ fn main() -> anyhow::Result<()> {
     for _ in 0..runs {
         m.reset();
         let t = Instant::now();
-        let mut logits = m.feed(&ids)?;
+        next = m.feed_argmax(&ids)?;
         pre.push(prompt as f64 / t.elapsed().as_secs_f64());
         let mut out = Vec::with_capacity(steps);
         let t = Instant::now();
         for _ in 0..steps {
-            let next = argmax(&logits);
             out.push(next);
             let s = Instant::now();
-            logits = m.feed(&[next])?;
+            next = m.feed_argmax(&[next])?;
             fastest = fastest.min(s.elapsed().as_secs_f64());
         }
-        dec.push(steps as f64 / t.elapsed().as_secs_f64());
+        if steps > 0 {
+            dec.push(steps as f64 / t.elapsed().as_secs_f64());
+        }
         match &first {
             None => first = Some(out),
             Some(f) => anyhow::ensure!(f == &out, "runs disagree after reset"),
@@ -122,13 +124,13 @@ fn main() -> anyhow::Result<()> {
         false,
     )
     .unwrap_or_default();
+    let dec_tps = if dec.is_empty() { 0.0 } else { median(dec) };
+    let fastest_ms = if fastest.is_finite() { fastest * 1e3 } else { 0.0 };
     println!(
         "{} | {device:?} | open {open:.1}s | compile+first {warm:.1}s | prefill {prompt} tok \
-         {:.1} tok/s | decode {steps} tok {:.2} tok/s | fastest step {:.1} ms",
+         {:.1} tok/s | decode {steps} tok {dec_tps:.2} tok/s | fastest step {fastest_ms:.1} ms",
         weights.file_name().unwrap_or_default().to_string_lossy(),
         median(pre),
-        median(dec),
-        fastest * 1e3,
     );
     println!("continuation: {}", text.replace('\n', " "));
     Ok(())

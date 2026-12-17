@@ -57,7 +57,10 @@ use rlx_flow::Emit;
 use rlx_ir::hir::HirMut;
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
-use crate::common::{grouped_rms_norm, linear, scalar, sigmoid};
+use crate::common::{
+    OP_HC_COMBINE, OP_HC_LO_SILU, OP_HC_MIX_COLLAPSE, ensure_qwen4_fused_ops_registered,
+    grouped_rms_norm_with, linear, scalar, sigmoid,
+};
 use crate::config::Qwen4ExpConfig;
 
 /// Static shape/hyper-parameters of one hyper-connection site.
@@ -136,16 +139,37 @@ pub fn emit_hc_mix(
     d: HcDims,
     with_inject: bool,
 ) -> Result<HcGates> {
+    emit_hc_mix_with(emit, prefix, x, d, with_inject, false)
+}
+
+/// Like [`emit_hc_mix`], optionally emitting Phase-1 CUDA fused ops when
+/// `fused_gpu_ops` is enabled.
+///
+/// When `fused_gpu_ops` is true and `with_inject` is true, [`HcGates::inject`]
+/// carries the pre-activation `[seq, hc]` projection so [`emit_hc_combine_with`]
+/// fuses `2 * sigmoid(inject * inv_hc)` directly into the residual scatter.
+pub fn emit_hc_mix_with(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    x: HirNodeId,
+    d: HcDims,
+    with_inject: bool,
+    fused_gpu_ops: bool,
+) -> Result<HcGates> {
     let f = DType::F32;
     let (h, s) = (d.streams, d.seq);
     let (hi, si, di) = (h as i64, s as i64, d.hidden as i64);
     let width = d.width();
 
+    if fused_gpu_ops {
+        ensure_qwen4_fused_ops_registered();
+    }
+
     let flat = {
         let mut gb = HirMut::new(emit.hir());
         gb.reshape_(x, vec![si, width as i64])
     };
-    let xn = grouped_rms_norm(
+    let xn = grouped_rms_norm_with(
         emit,
         &format!("{prefix}_norm"),
         flat,
@@ -153,13 +177,50 @@ pub fn emit_hc_mix(
         d.hidden,
         d.norm_eps,
         d.norm_offset,
+        fused_gpu_ops,
     )?;
+
+    // low-rank input mixer: hc·D → lowrank → hc·D
+    let lo = linear(emit, &format!("{prefix}_down.weight"), xn)?;
+    if fused_gpu_ops {
+        let lo = {
+            let mut gb = HirMut::new(emit.hir());
+            gb.add_node(
+                rlx_ir::op::Op::Custom {
+                    name: OP_HC_LO_SILU.to_string(),
+                    num_inputs: 1,
+                    attrs: (1.0 / h as f32).to_le_bytes().to_vec(),
+                },
+                vec![lo],
+                Shape::new(&[s, d.lowrank], f),
+            )
+        };
+        let gate = linear(emit, &format!("{prefix}_up.weight"), lo)?;
+        let inject = if with_inject {
+            Some(linear(emit, &format!("{prefix}_inject.weight"), xn)?)
+        } else {
+            None
+        };
+        let mut attrs = Vec::with_capacity(12);
+        attrs.extend_from_slice(&(s as u32).to_le_bytes());
+        attrs.extend_from_slice(&(h as u32).to_le_bytes());
+        attrs.extend_from_slice(&(d.hidden as u32).to_le_bytes());
+        let mut gb = HirMut::new(emit.hir());
+        let mixed = gb.add_node(
+            rlx_ir::op::Op::Custom {
+                name: OP_HC_MIX_COLLAPSE.to_string(),
+                num_inputs: 2,
+                attrs,
+            },
+            vec![xn, gate],
+            Shape::new(&[1, s, d.hidden], f),
+        );
+        return Ok(HcGates { mixed, inject });
+    }
 
     let inv_hc = scalar(emit, &format!("{prefix}.inv_hc"), 1.0 / h as f32);
     let two = scalar(emit, &format!("{prefix}.two"), 2.0);
 
-    // low-rank input mixer: hc·D → lowrank → hc·D
-    let lo = linear(emit, &format!("{prefix}_down.weight"), xn)?;
     let lo = {
         let mut gb = HirMut::new(emit.hir());
         let scaled = gb.mul(lo, inv_hc);
@@ -214,10 +275,42 @@ pub fn emit_hc_combine(
     gates: HcGates,
     d: HcDims,
 ) -> HirNodeId {
+    emit_hc_combine_with(emit, y, residual, gates, d, false)
+}
+
+/// Like [`emit_hc_combine`], optionally emitting `rlx.qwen4_hc_combine` when
+/// `fused_gpu_ops` is enabled (in which case `gates.inject` holds the raw
+/// `[seq, hc]` projection emitted by [`emit_hc_mix_with`]).
+pub fn emit_hc_combine_with(
+    emit: &mut Emit<'_>,
+    y: HirNodeId,
+    residual: HirNodeId,
+    gates: HcGates,
+    d: HcDims,
+    fused_gpu_ops: bool,
+) -> HirNodeId {
     let (hi, si, di) = (d.streams as i64, d.seq as i64, d.hidden as i64);
     let inject = gates
         .inject
         .expect("emit_hc_combine on a site built with `with_inject = false`");
+    if fused_gpu_ops {
+        ensure_qwen4_fused_ops_registered();
+        let mut attrs = Vec::with_capacity(16);
+        attrs.extend_from_slice(&(d.seq as u32).to_le_bytes());
+        attrs.extend_from_slice(&(d.streams as u32).to_le_bytes());
+        attrs.extend_from_slice(&(d.hidden as u32).to_le_bytes());
+        attrs.extend_from_slice(&(1.0 / d.streams as f32).to_le_bytes());
+        let mut gb = HirMut::new(emit.hir());
+        return gb.add_node(
+            rlx_ir::op::Op::Custom {
+                name: OP_HC_COMBINE.to_string(),
+                num_inputs: 3,
+                attrs,
+            },
+            vec![residual, y, inject],
+            Shape::new(&[1, d.seq, d.streams, d.hidden], DType::F32),
+        );
+    }
     let mut gb = HirMut::new(emit.hir());
     let w = gb.reshape_(inject, vec![1, si, hi, 1]);
     let y4 = gb.reshape_(y, vec![1, si, 1, di]);

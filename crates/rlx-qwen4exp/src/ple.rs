@@ -64,7 +64,9 @@ use rlx_ir::hir::HirMut;
 use rlx_ir::op::{Activation, BinaryOp, Op};
 use rlx_ir::{DType, HirGraphExt, HirNodeId, Shape};
 
-use crate::common::{ChunkInputs, act, carried_conv1d, grouped_rms_norm, linear, scalar};
+use crate::common::{
+    ChunkInputs, act, carried_conv1d_with_padded_opts, grouped_rms_norm_with, linear, scalar,
+};
 use crate::config::{PleHash, Qwen4ExpConfig};
 
 /// Graph-input prefix for the host-gathered n-gram embeddings.
@@ -152,16 +154,88 @@ pub fn ngram_embeddings(
     Ok(out)
 }
 
+/// Batched equivalent of [`ngram_embeddings`] that lets a [`PleRowSource`]
+/// overlap all cache-miss block reads in a step across its background pool.
+pub fn ngram_embeddings_batch(
+    hash: &PleHash,
+    tokens: &[u32],
+    prev: PrevContext<'_>,
+    head_dim: usize,
+    source: &mut dyn PleRowSource,
+) -> Result<Vec<f32>> {
+    let rows = ngram_rows_with_history(hash, tokens, prev);
+    let fetched = source.rows_batch(&rows)?;
+    if fetched.len() != rows.len() {
+        bail!(
+            "qwen4exp: PLE rows_batch returned {} rows, expected {}",
+            fetched.len(),
+            rows.len()
+        );
+    }
+    let mut out = Vec::with_capacity(rows.len() * head_dim);
+    for (r, v) in rows.iter().zip(fetched) {
+        if v.len() != head_dim {
+            bail!(
+                "qwen4exp: PLE row {r} returned {} values, expected {head_dim}",
+                v.len()
+            );
+        }
+        out.extend_from_slice(&v);
+    }
+    Ok(out)
+}
+
+/// Telemetry from a [`PleRowSource`] — tracks both packed storage reads and
+/// f32 embedding bytes transferred into the step graph's `ple_embeddings.*`
+/// input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PleTelemetry {
+    /// Total n-gram row lookups requested across steps.
+    pub rows_requested: u64,
+    /// Row lookups served from the dequantized block-window cache.
+    pub cache_hits: u64,
+    /// Packed bytes read from disk or packed RAM storage on cache misses.
+    pub packed_bytes_read: u64,
+    /// F32 embedding bytes transferred to the host gather buffer (`rows_requested * head_dim * 4`).
+    pub bytes_transferred: u64,
+}
+
 /// Where [`prepare_ple_embeddings`] reads table rows from.
 ///
-/// The row read is behind a trait because the real table is 51 billion weights:
-/// a serving path implements this over a `pread` into the GGUF (at
-/// `head_dim = 160` and `IQ4_NL`, 90 bytes per row), while a test uses
-/// [`DensePleTable`]. `&mut self` so an implementation can keep a file handle
-/// or a cache.
+/// The row read is behind a trait because the real table is 20–51 billion
+/// weights: a serving path implements this over a `pread` into the GGUF
+/// ([`GgufPleRows`]) or a RAM-resident packed table ([`RamPleRows`]), while a
+/// test uses [`DensePleTable`]. `&mut self` so an implementation can keep a file
+/// handle or a cache.
 pub trait PleRowSource {
     /// `head_dim` floats for table row `index`.
     fn row(&mut self, index: u32) -> Result<Vec<f32>>;
+
+    /// Fetch a batch of table rows in order. Implementations backed by disk I/O
+    /// overlap misses across a background pool.
+    fn rows_batch(&mut self, indices: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            out.push(self.row(idx)?);
+        }
+        Ok(out)
+    }
+
+    /// Register the n-gram hash parameters and trailing history for subsequent
+    /// [`Self::prefetch_batch`] calls.
+    fn set_ngram_context(&mut self, _hashes: &[PleHash], _prev: &[u32], _eos_token_id: u32) {}
+
+    /// Hint that `tokens` (or raw row indices when no n-gram context is set)
+    /// are likely to be requested soon.
+    fn prefetch_batch(&mut self, _tokens: &[u32]) {}
+
+    /// Drain any in-flight prefetches and clear the dedup ring (e.g. on reset).
+    fn reset_prefetch(&mut self) {}
+
+    /// Cumulative transfer and cache statistics for this row source.
+    fn telemetry(&self) -> PleTelemetry {
+        PleTelemetry::default()
+    }
 }
 
 /// A whole n-gram table held in memory, row-major `[rows, head_dim]`.
@@ -177,62 +251,25 @@ pub struct DensePleTable {
 /// The published n-gram table name.
 pub const PLE_TABLE_TENSOR: &str = "per_layer_token_embd.weight";
 
-/// A [`PleRowSource`] that reads rows out of a GGUF without holding the table.
-///
-/// This is what makes the real checkpoint runnable. `per_layer_token_embd` is
-/// `[160, 320001536]` — 51 billion parameters, ~28 GB as the published IQ4_NL —
-/// and a decode step needs **nine** of its 320 million rows. Holding it is not
-/// an option, and neither is mapping it: borrowing tensor bytes from an mmap
-/// makes every page it touches resident, and on macOS that memory cannot be
-/// handed back without `munmap`. So this seeks and reads.
-///
-/// A row costs the quantization blocks it overlaps, not the tensor. For the
-/// published type that is exact — IQ4_NL blocks 32 elements, a row is 160, so
-/// every row is 5 whole blocks of 18 bytes: **90 bytes read per row**. Nothing
-/// here is specialized to that type, though; the block geometry comes from
-/// [`rlx_gguf::bytes_for_public`], so an f32, k-quant or i-quant table all work
-/// and a row that straddles a block boundary simply reads the two blocks.
-pub struct GgufPleRows {
-    file: std::fs::File,
-    /// Absolute file offset of the tensor's first byte.
-    base: u64,
+struct PleTableGeometry {
     dtype: rlx_gguf::GgmlType,
     head_dim: usize,
     rows: u64,
     blk_elems: usize,
     blk_bytes: usize,
-    buf: Vec<u8>,
-    /// `first_block` → that window, dequantized.
-    cache: std::collections::HashMap<u64, Vec<f32>>,
-    order: std::collections::VecDeque<u64>,
-    cache_cap: usize,
-    bytes_read: u64,
-    hits: u64,
+    base: u64,
 }
 
-impl GgufPleRows {
-    /// Open [`PLE_TABLE_TENSOR`] in `path`.
-    pub fn open(path: impl AsRef<std::path::Path>, head_dim: usize) -> Result<Self> {
-        Self::open_tensor(path, PLE_TABLE_TENSOR, head_dim)
-    }
-
-    /// Open a named tensor as the row table.
-    pub fn open_tensor(
-        path: impl AsRef<std::path::Path>,
-        tensor: &str,
-        head_dim: usize,
-    ) -> Result<Self> {
-        let path = path.as_ref();
+impl PleTableGeometry {
+    fn from_gguf_header(path: &std::path::Path, tensor: &str, head_dim: usize) -> Result<Self> {
         if head_dim == 0 {
             bail!("qwen4exp: ple head_dim must be > 0");
         }
-        // Header only: the point of this type is never to map the data.
         let header = rlx_gguf::GgufFile::header_from_path(path)
             .map_err(|e| anyhow::anyhow!("qwen4exp: reading {path:?} header: {e}"))?;
         let t = header
             .get(tensor)
             .ok_or_else(|| anyhow::anyhow!("qwen4exp: {path:?} has no tensor {tensor:?}"))?;
-        // GGML order: the innermost dimension is the row width.
         if t.shape.len() != 2 || t.shape[0] != head_dim {
             bail!(
                 "qwen4exp: {tensor} is {:?}, expected [{head_dim}, rows]",
@@ -248,47 +285,571 @@ impl GgufPleRows {
             .data_offset()
             .checked_add(t.offset)
             .ok_or_else(|| anyhow::anyhow!("qwen4exp: {tensor} offset overflows"))?;
-        let file = std::fs::File::open(path)
-            .map_err(|e| anyhow::anyhow!("qwen4exp: opening {path:?}: {e}"))?;
-        Ok(GgufPleRows {
-            file,
-            base,
+        Ok(Self {
             dtype: t.dtype,
             head_dim,
             rows,
             blk_elems,
             blk_bytes,
+            base,
+        })
+    }
+
+    fn from_raw(dtype: rlx_gguf::GgmlType, head_dim: usize, rows: u64) -> Result<Self> {
+        if head_dim == 0 {
+            bail!("qwen4exp: ple head_dim must be > 0");
+        }
+        let blk_elems = block_elements(dtype)
+            .ok_or_else(|| anyhow::anyhow!("qwen4exp: no block geometry for {dtype:?}"))?;
+        let blk_bytes = rlx_gguf::bytes_for_public(dtype, blk_elems)
+            .ok_or_else(|| anyhow::anyhow!("qwen4exp: no block size for {dtype:?}"))?;
+        Ok(Self {
+            dtype,
+            head_dim,
+            rows,
+            blk_elems,
+            blk_bytes,
+            base: 0,
+        })
+    }
+}
+
+const PLE_PREFETCH_RING_CAP: usize = 64;
+const PLE_POOL_WORKERS: usize = 4;
+const PLE_MAX_INFLIGHT: usize = 512;
+
+#[derive(Debug, Clone, Copy)]
+struct RowSpan {
+    index: u32,
+    first_blk: u64,
+    n_blk: usize,
+    start: usize,
+    n_bytes: usize,
+    rel_off: u64,
+}
+
+struct PleBlockReader {
+    geom: PleTableGeometry,
+    buf: Vec<u8>,
+    cache: std::collections::HashMap<u64, Vec<f32>>,
+    order: std::collections::VecDeque<u64>,
+    cache_cap: usize,
+    telemetry: PleTelemetry,
+}
+
+impl PleBlockReader {
+    fn new(geom: PleTableGeometry) -> Self {
+        Self {
+            geom,
             buf: Vec::new(),
             cache: std::collections::HashMap::new(),
             order: std::collections::VecDeque::new(),
             cache_cap: 256,
-            bytes_read: 0,
-            hits: 0,
+            telemetry: PleTelemetry::default(),
+        }
+    }
+
+    fn set_cache_blocks(&mut self, n: usize) {
+        self.cache_cap = n;
+        self.cache.clear();
+        self.order.clear();
+    }
+
+    fn row_span(&self, index: u32) -> Result<RowSpan> {
+        let idx = index as u64;
+        if idx >= self.geom.rows {
+            bail!(
+                "qwen4exp: n-gram row {idx} is past the table's {} rows",
+                self.geom.rows
+            );
+        }
+        let first_el = idx * self.geom.head_dim as u64;
+        let blk = self.geom.blk_elems as u64;
+        let first_blk = first_el / blk;
+        let last_blk = (first_el + self.geom.head_dim as u64 - 1) / blk;
+        let n_blk = (last_blk - first_blk + 1) as usize;
+        let start = (first_el - first_blk * blk) as usize;
+        Ok(RowSpan {
+            index,
+            first_blk,
+            n_blk,
+            start,
+            n_bytes: n_blk * self.geom.blk_bytes,
+            rel_off: first_blk * self.geom.blk_bytes as u64,
         })
+    }
+
+    fn cache_get(&self, first_blk: u64, start: usize) -> Option<Vec<f32>> {
+        if self.cache_cap > 0
+            && let Some(w) = self.cache.get(&first_blk)
+            && w.len() >= start + self.geom.head_dim
+        {
+            return Some(w[start..start + self.geom.head_dim].to_vec());
+        }
+        None
+    }
+
+    fn finish_miss(&mut self, span: RowSpan, raw: &[u8]) -> Result<Vec<f32>> {
+        self.telemetry.packed_bytes_read += span.n_bytes as u64;
+        let window = rlx_gguf::dequant_typed(
+            self.geom.dtype,
+            raw,
+            span.n_blk * self.geom.blk_elems,
+            PLE_TABLE_TENSOR,
+        )
+        .map_err(|e| anyhow::anyhow!("qwen4exp: dequantizing n-gram row {}: {e}", span.index))?;
+        let out = window[span.start..span.start + self.geom.head_dim].to_vec();
+        if self.cache_cap > 0 {
+            if self.order.len() == self.cache_cap
+                && let Some(old) = self.order.pop_front()
+            {
+                self.cache.remove(&old);
+            }
+            self.order.push_back(span.first_blk);
+            self.cache.insert(span.first_blk, window);
+        }
+        Ok(out)
+    }
+
+    fn read_row<F>(&mut self, index: u32, mut fetch: F) -> Result<Vec<f32>>
+    where
+        F: FnMut(u64, &mut [u8]) -> Result<()>,
+    {
+        let span = self.row_span(index)?;
+        self.telemetry.rows_requested += 1;
+        self.telemetry.bytes_transferred +=
+            (self.geom.head_dim * std::mem::size_of::<f32>()) as u64;
+
+        if let Some(hit) = self.cache_get(span.first_blk, span.start) {
+            self.telemetry.cache_hits += 1;
+            return Ok(hit);
+        }
+
+        self.buf.resize(span.n_bytes, 0);
+        fetch(span.rel_off, &mut self.buf)?;
+        let raw = std::mem::take(&mut self.buf);
+        let res = self.finish_miss(span, &raw);
+        self.buf = raw;
+        res
+    }
+}
+
+struct ReadSlot {
+    ready: std::sync::atomic::AtomicBool,
+    result: std::sync::OnceLock<std::result::Result<Vec<u8>, String>>,
+}
+
+impl ReadSlot {
+    fn new() -> Self {
+        Self {
+            ready: std::sync::atomic::AtomicBool::new(false),
+            result: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn complete(&self, res: std::result::Result<Vec<u8>, String>) {
+        let _ = self.result.set(res);
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn collect(&self) -> Result<&[u8]> {
+        if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            let start = std::time::Instant::now();
+            let spin_limit = std::time::Duration::from_micros(50);
+            while !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+                if start.elapsed() < spin_limit {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            }
+        }
+        match self.result.get() {
+            Some(Ok(bytes)) => Ok(bytes.as_slice()),
+            Some(Err(msg)) => bail!("{msg}"),
+            None => bail!("qwen4exp: async PLE read slot completed without result"),
+        }
+    }
+}
+
+struct ReadJob {
+    offset: u64,
+    len: usize,
+    row_index: u32,
+    slot: std::sync::Arc<ReadSlot>,
+}
+
+struct AsyncPlePool {
+    senders: Vec<std::sync::mpsc::Sender<ReadJob>>,
+    next_worker: usize,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncPlePool {
+    fn new(file: std::sync::Arc<std::fs::File>, n_workers: usize) -> Self {
+        let n_workers = n_workers.max(1);
+        let mut senders = Vec::with_capacity(n_workers);
+        let mut workers = Vec::with_capacity(n_workers);
+        #[cfg(not(unix))]
+        let file_mu = std::sync::Arc::new(std::sync::Mutex::new(file));
+        for wi in 0..n_workers {
+            let (tx, rx) = std::sync::mpsc::channel::<ReadJob>();
+            senders.push(tx);
+            #[cfg(unix)]
+            let worker_file = std::sync::Arc::clone(&file);
+            #[cfg(not(unix))]
+            let worker_file = std::sync::Arc::clone(&file_mu);
+            let handle = std::thread::Builder::new()
+                .name(format!("ple-io-{wi}"))
+                .spawn(move || {
+                    #[cfg(not(unix))]
+                    use std::io::{Read, Seek, SeekFrom};
+                    #[cfg(unix)]
+                    use std::os::unix::fs::FileExt;
+                    while let Ok(job) = rx.recv() {
+                        let mut buf = vec![0u8; job.len];
+                        #[cfg(unix)]
+                        let io_res = worker_file.read_exact_at(&mut buf, job.offset);
+                        #[cfg(not(unix))]
+                        let io_res = {
+                            let mut f = worker_file.lock().unwrap_or_else(|e| e.into_inner());
+                            f.seek(SeekFrom::Start(job.offset))
+                                .and_then(|_| f.read_exact(&mut buf))
+                        };
+                        let res = io_res.map(|()| buf).map_err(|e| {
+                            format!("qwen4exp: reading n-gram row {}: {e}", job.row_index)
+                        });
+                        job.slot.complete(res);
+                    }
+                })
+                .expect("spawn PLE I/O worker");
+            workers.push(handle);
+        }
+        Self {
+            senders,
+            next_worker: 0,
+            workers,
+        }
+    }
+
+    fn submit(&mut self, offset: u64, len: usize, row_index: u32) -> std::sync::Arc<ReadSlot> {
+        let slot = std::sync::Arc::new(ReadSlot::new());
+        let idx = self.next_worker;
+        self.next_worker = (self.next_worker + 1) % self.senders.len();
+        let job = ReadJob {
+            offset,
+            len,
+            row_index,
+            slot: std::sync::Arc::clone(&slot),
+        };
+        if let Err(err) = self.senders[idx].send(job) {
+            err.0.slot.complete(Err(format!(
+                "qwen4exp: PLE worker channel closed on row {row_index}"
+            )));
+        }
+        slot
+    }
+}
+
+impl Drop for AsyncPlePool {
+    fn drop(&mut self) {
+        self.senders.clear();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// A [`PleRowSource`] that reads rows out of a GGUF without holding the table.
+///
+/// This is what makes the real checkpoint runnable on low-RAM hosts.
+/// `per_layer_token_embd` is `[160, 320001536]` on Flash-Next (~28 GB) and
+/// `[128, 160003584]` on Qwen4-35B-A3B (~11.5 GB as published IQ4_NL), while a
+/// decode step needs only `n_heads` rows (16 × 72 = 1152 bytes read per token on
+/// Qwen4-35B-A3B). Holding it is optional (see [`RamPleRows`]), and mapping it
+/// pins touched pages in the OS cache, so this issues `read_exact_at` reads off
+/// the decode thread across a worker pool for the overlapping quantization blocks.
+pub struct GgufPleRows {
+    reader: PleBlockReader,
+    pool: AsyncPlePool,
+    inflight: std::collections::HashMap<(u64, usize), std::sync::Arc<ReadSlot>>,
+    dedup_ring: std::collections::VecDeque<(u32, u32, u32)>,
+    dedup_set: std::collections::HashSet<(u32, u32, u32)>,
+    hashes: Vec<PleHash>,
+    prev_ctx: [u32; 2],
+    eos_token_id: u32,
+    has_ngram_ctx: bool,
+}
+
+impl GgufPleRows {
+    /// Open [`PLE_TABLE_TENSOR`] in `path`.
+    pub fn open(path: impl AsRef<std::path::Path>, head_dim: usize) -> Result<Self> {
+        Self::open_tensor(path, PLE_TABLE_TENSOR, head_dim)
+    }
+
+    /// Open a named tensor as the row table.
+    pub fn open_tensor(
+        path: impl AsRef<std::path::Path>,
+        tensor: &str,
+        head_dim: usize,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        let geom = PleTableGeometry::from_gguf_header(path, tensor, head_dim)?;
+        let file = std::sync::Arc::new(
+            std::fs::File::open(path)
+                .map_err(|e| anyhow::anyhow!("qwen4exp: opening {path:?}: {e}"))?,
+        );
+        let pool = AsyncPlePool::new(file, PLE_POOL_WORKERS);
+        Ok(GgufPleRows {
+            reader: PleBlockReader::new(geom),
+            pool,
+            inflight: std::collections::HashMap::new(),
+            dedup_ring: std::collections::VecDeque::with_capacity(PLE_PREFETCH_RING_CAP),
+            dedup_set: std::collections::HashSet::with_capacity(PLE_PREFETCH_RING_CAP),
+            hashes: Vec::new(),
+            prev_ctx: [0; 2],
+            eos_token_id: 0,
+            has_ngram_ctx: false,
+        })
+    }
+
+    fn queue_span_miss(&mut self, span: RowSpan) {
+        if self.reader.cache_get(span.first_blk, span.start).is_some() {
+            return;
+        }
+        let key = (span.first_blk, span.n_blk);
+        if self.inflight.contains_key(&key) {
+            return;
+        }
+        if self.inflight.len() >= PLE_MAX_INFLIGHT {
+            self.inflight
+                .retain(|_, s| !s.ready.load(std::sync::atomic::Ordering::Acquire));
+            if self.inflight.len() >= PLE_MAX_INFLIGHT {
+                self.drain_inflight();
+            }
+        }
+        let off = self.reader.geom.base + span.rel_off;
+        let slot = self.pool.submit(off, span.n_bytes, span.index);
+        self.inflight.insert(key, slot);
+    }
+
+    fn drain_inflight(&mut self) {
+        for (_, slot) in self.inflight.drain() {
+            let _ = slot.collect();
+        }
+    }
+
+    fn record_dedup(&mut self, key: (u32, u32, u32)) -> bool {
+        if self.dedup_set.contains(&key) {
+            return false;
+        }
+        if self.dedup_ring.len() == PLE_PREFETCH_RING_CAP
+            && let Some(old) = self.dedup_ring.pop_front()
+        {
+            self.dedup_set.remove(&old);
+        }
+        self.dedup_ring.push_back(key);
+        self.dedup_set.insert(key);
+        true
+    }
+
+    /// Configure n-gram hash metadata and trailing context so
+    /// [`Self::prefetch_batch`] can hash token IDs ahead of drafting/verify.
+    pub fn set_ngram_context(&mut self, hashes: &[PleHash], prev: &[u32], eos_token_id: u32) {
+        if self.hashes.len() != hashes.len() {
+            self.hashes = hashes.to_vec();
+        }
+        self.eos_token_id = eos_token_id;
+        let p2 = if prev.len() >= 2 {
+            prev[prev.len() - 2]
+        } else {
+            eos_token_id
+        };
+        let p1 = prev.last().copied().unwrap_or(eos_token_id);
+        self.prev_ctx = [p2, p1];
+        self.has_ngram_ctx = true;
+    }
+
+    /// Submit cache-miss block reads for `tokens` into the background worker
+    /// pool, deduplicated through a 64-entry ring.
+    pub fn prefetch_batch(&mut self, tokens: &[u32]) {
+        if tokens.is_empty() {
+            return;
+        }
+        if self.has_ngram_ctx && !self.hashes.is_empty() {
+            let mut p2 = self.prev_ctx[0];
+            let mut p1 = self.prev_ctx[1];
+            for &tok in tokens {
+                let eff_p1 = if p1 == self.eos_token_id {
+                    self.eos_token_id
+                } else {
+                    p1
+                };
+                let eff_p2 = if eff_p1 == self.eos_token_id || p2 == self.eos_token_id {
+                    self.eos_token_id
+                } else {
+                    p2
+                };
+                if self.record_dedup((eff_p2, eff_p1, tok)) {
+                    for h_idx in 0..self.hashes.len() {
+                        let rows =
+                            ngram_rows_with_history(&self.hashes[h_idx], &[tok], &[eff_p2, eff_p1]);
+                        for r in rows {
+                            if let Ok(span) = self.reader.row_span(r) {
+                                self.queue_span_miss(span);
+                            }
+                        }
+                    }
+                }
+                p2 = p1;
+                p1 = tok;
+            }
+        } else {
+            for &r in tokens {
+                if self.record_dedup((0, 0, r))
+                    && let Ok(span) = self.reader.row_span(r)
+                {
+                    self.queue_span_miss(span);
+                }
+            }
+        }
+    }
+
+    /// Drain all in-flight worker reads and clear the 64-entry dedup ring.
+    pub fn reset_prefetch(&mut self) {
+        self.drain_inflight();
+        self.dedup_ring.clear();
+        self.dedup_set.clear();
+        self.has_ngram_ctx = false;
     }
 
     /// How many dequantized block windows to keep. `0` disables the cache.
     pub fn with_cache_blocks(mut self, n: usize) -> Self {
-        self.cache_cap = n;
-        self.cache.clear();
-        self.order.clear();
+        self.reader.set_cache_blocks(n);
         self
     }
 
     /// Rows in the table.
     pub fn rows(&self) -> u64 {
-        self.rows
+        self.reader.geom.rows
     }
 
-    /// Bytes actually read from the file so far — the number the whole design
-    /// exists to keep small, so it is observable rather than asserted.
+    /// Packed bytes actually read from the file so far.
     pub fn bytes_read(&self) -> u64 {
-        self.bytes_read
+        self.reader.telemetry.packed_bytes_read
+    }
+
+    /// F32 embedding bytes transferred to the host gather buffer so far.
+    pub fn bytes_transferred(&self) -> u64 {
+        self.reader.telemetry.bytes_transferred
     }
 
     /// Rows served from the window cache without touching the file.
     pub fn cache_hits(&self) -> u64 {
-        self.hits
+        self.reader.telemetry.cache_hits
+    }
+}
+
+impl Drop for GgufPleRows {
+    fn drop(&mut self) {
+        self.drain_inflight();
+    }
+}
+
+/// A RAM-resident packed [`PleRowSource`]: loads the quantized `per_layer_token_embd`
+/// tensor into host RAM once (~11.5 GB for Qwen4-35B-A3B IQ4_NL) and dequantizes
+/// only the requested rows per step, avoiding per-token disk seeks while tracking
+/// exact [`PleTelemetry`].
+pub struct RamPleRows {
+    data: Vec<u8>,
+    reader: PleBlockReader,
+}
+
+impl RamPleRows {
+    /// Load [`PLE_TABLE_TENSOR`] from `path` into packed host RAM.
+    pub fn open(path: impl AsRef<std::path::Path>, head_dim: usize) -> Result<Self> {
+        Self::open_tensor(path, PLE_TABLE_TENSOR, head_dim)
+    }
+
+    /// Load a named 2-D tensor `[head_dim, rows]` from `path` into packed host RAM.
+    pub fn open_tensor(
+        path: impl AsRef<std::path::Path>,
+        tensor: &str,
+        head_dim: usize,
+    ) -> Result<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = path.as_ref();
+        let geom = PleTableGeometry::from_gguf_header(path, tensor, head_dim)?;
+        let total_elems = (geom.rows as usize)
+            .checked_mul(geom.head_dim)
+            .ok_or_else(|| anyhow::anyhow!("qwen4exp: {tensor} element count overflows"))?;
+        let total_bytes = rlx_gguf::bytes_for_public(geom.dtype, total_elems).ok_or_else(|| {
+            anyhow::anyhow!(
+                "qwen4exp: cannot compute byte size for {tensor} ({:?}, {total_elems} elems)",
+                geom.dtype
+            )
+        })?;
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| anyhow::anyhow!("qwen4exp: opening {path:?}: {e}"))?;
+        file.seek(SeekFrom::Start(geom.base))
+            .map_err(|e| anyhow::anyhow!("qwen4exp: seeking to {tensor}: {e}"))?;
+        let mut data = vec![0u8; total_bytes];
+        file.read_exact(&mut data).map_err(|e| {
+            anyhow::anyhow!("qwen4exp: reading packed {tensor} ({total_bytes} B): {e}")
+        })?;
+        Self::from_packed(data, geom.dtype, head_dim, geom.rows)
+    }
+
+    /// Construct from an in-memory packed quantized buffer `[head_dim, rows]`.
+    pub fn from_packed(
+        data: Vec<u8>,
+        dtype: rlx_gguf::GgmlType,
+        head_dim: usize,
+        rows: u64,
+    ) -> Result<Self> {
+        let geom = PleTableGeometry::from_raw(dtype, head_dim, rows)?;
+        let total_elems = (rows as usize)
+            .checked_mul(head_dim)
+            .ok_or_else(|| anyhow::anyhow!("qwen4exp: PLE element count overflows"))?;
+        let expected = rlx_gguf::bytes_for_public(dtype, total_elems)
+            .ok_or_else(|| anyhow::anyhow!("qwen4exp: unaligned PLE byte size for {dtype:?}"))?;
+        if data.len() != expected {
+            bail!(
+                "qwen4exp: RamPleRows got {} bytes, expected {expected} for [{head_dim}, {rows}] {:?}",
+                data.len(),
+                dtype
+            );
+        }
+        Ok(Self {
+            data,
+            reader: PleBlockReader::new(geom),
+        })
+    }
+
+    /// How many dequantized block windows to keep. `0` disables the cache.
+    pub fn with_cache_blocks(mut self, n: usize) -> Self {
+        self.reader.set_cache_blocks(n);
+        self
+    }
+
+    /// Packed bytes resident in host RAM.
+    pub fn packed_bytes_total(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Rows in the table.
+    pub fn rows(&self) -> u64 {
+        self.reader.geom.rows
+    }
+
+    /// Packed bytes read/dequantized from the RAM slab so far.
+    pub fn bytes_read(&self) -> u64 {
+        self.reader.telemetry.packed_bytes_read
+    }
+
+    /// F32 embedding bytes transferred to the host gather buffer so far.
+    pub fn bytes_transferred(&self) -> u64 {
+        self.reader.telemetry.bytes_transferred
     }
 }
 
@@ -305,59 +866,79 @@ pub fn block_elements(dtype: rlx_gguf::GgmlType) -> Option<usize> {
 
 impl PleRowSource for GgufPleRows {
     fn row(&mut self, index: u32) -> Result<Vec<f32>> {
-        let idx = index as u64;
-        if idx >= self.rows {
-            bail!(
-                "qwen4exp: n-gram row {idx} is past the table's {} rows",
-                self.rows
-            );
-        }
-        let first_el = idx * self.head_dim as u64;
-        let blk = self.blk_elems as u64;
-        let first_blk = first_el / blk;
-        let last_blk = (first_el + self.head_dim as u64 - 1) / blk;
-        let n_blk = (last_blk - first_blk + 1) as usize;
-        let start = (first_el - first_blk * blk) as usize;
+        let mut out = self.rows_batch(&[index])?;
+        Ok(out.pop().expect("single row batch returns one row"))
+    }
 
-        if self.cache_cap > 0
-            && let Some(w) = self.cache.get(&first_blk)
-            && w.len() >= start + self.head_dim
-        {
-            self.hits += 1;
-            return Ok(w[start..start + self.head_dim].to_vec());
+    fn rows_batch(&mut self, indices: &[u32]) -> Result<Vec<Vec<f32>>> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
         }
-
-        let n_bytes = n_blk * self.blk_bytes;
-        let off = self.base + first_blk * self.blk_bytes as u64;
-        self.buf.resize(n_bytes, 0);
-        {
-            use std::io::{Read, Seek, SeekFrom};
-            self.file
-                .seek(SeekFrom::Start(off))
-                .map_err(|e| anyhow::anyhow!("qwen4exp: seeking to n-gram row {idx}: {e}"))?;
-            self.file
-                .read_exact(&mut self.buf)
-                .map_err(|e| anyhow::anyhow!("qwen4exp: reading n-gram row {idx}: {e}"))?;
+        let mut spans = Vec::with_capacity(indices.len());
+        for &index in indices {
+            spans.push(self.reader.row_span(index)?);
         }
-        self.bytes_read += n_bytes as u64;
-        let window = rlx_gguf::dequant_typed(
-            self.dtype,
-            &self.buf,
-            n_blk * self.blk_elems,
-            PLE_TABLE_TENSOR,
-        )
-        .map_err(|e| anyhow::anyhow!("qwen4exp: dequantizing n-gram row {idx}: {e}"))?;
-        let out = window[start..start + self.head_dim].to_vec();
-        if self.cache_cap > 0 {
-            if self.order.len() == self.cache_cap
-                && let Some(old) = self.order.pop_front()
-            {
-                self.cache.remove(&old);
+        for &span in &spans {
+            self.queue_span_miss(span);
+        }
+        let mut out = Vec::with_capacity(spans.len());
+        for span in spans {
+            self.reader.telemetry.rows_requested += 1;
+            self.reader.telemetry.bytes_transferred +=
+                (self.reader.geom.head_dim * std::mem::size_of::<f32>()) as u64;
+            if let Some(hit) = self.reader.cache_get(span.first_blk, span.start) {
+                self.reader.telemetry.cache_hits += 1;
+                out.push(hit);
+                continue;
             }
-            self.order.push_back(first_blk);
-            self.cache.insert(first_blk, window);
+            let key = (span.first_blk, span.n_blk);
+            let slot = match self.inflight.remove(&key) {
+                Some(slot) => slot,
+                None => self.pool.submit(
+                    self.reader.geom.base + span.rel_off,
+                    span.n_bytes,
+                    span.index,
+                ),
+            };
+            let raw = slot.collect()?;
+            out.push(self.reader.finish_miss(span, raw)?);
         }
         Ok(out)
+    }
+
+    fn set_ngram_context(&mut self, hashes: &[PleHash], prev: &[u32], eos_token_id: u32) {
+        GgufPleRows::set_ngram_context(self, hashes, prev, eos_token_id);
+    }
+
+    fn prefetch_batch(&mut self, tokens: &[u32]) {
+        GgufPleRows::prefetch_batch(self, tokens);
+    }
+
+    fn reset_prefetch(&mut self) {
+        GgufPleRows::reset_prefetch(self);
+    }
+
+    fn telemetry(&self) -> PleTelemetry {
+        self.reader.telemetry
+    }
+}
+
+impl PleRowSource for RamPleRows {
+    fn row(&mut self, index: u32) -> Result<Vec<f32>> {
+        let data = &self.data;
+        self.reader.read_row(index, |rel_off, dst| {
+            let start = rel_off as usize;
+            let end = start + dst.len();
+            if end > data.len() {
+                bail!("qwen4exp: packed RAM PLE slice {start}..{end} out of bounds");
+            }
+            dst.copy_from_slice(&data[start..end]);
+            Ok(())
+        })
+    }
+
+    fn telemetry(&self) -> PleTelemetry {
+        self.reader.telemetry
     }
 }
 
@@ -388,7 +969,7 @@ pub fn prepare_ple_embeddings(
     table: &mut dyn PleRowSource,
 ) -> Result<Vec<f32>> {
     let hash = PleHash::derive(cfg, ple_layer_index);
-    ngram_embeddings(&hash, tokens, &[], cfg.ple_head_dim, |r| table.row(r))
+    ngram_embeddings_batch(&hash, tokens, &[], cfg.ple_head_dim, table)
 }
 
 /// Static shape/hyper-parameters of one PLE module.
@@ -503,6 +1084,12 @@ pub fn emit_ple(
 /// reference keeps for a PLE layer. (The third is the token history the hash
 /// needs, which lives on the host: see
 /// [`ngram_rows_with_history`].)
+#[derive(Debug, Clone, Copy)]
+pub struct PleStateOut {
+    pub next: HirNodeId,
+    pub padded: HirNodeId,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn emit_ple_with_state(
     emit: &mut Emit<'_>,
@@ -513,6 +1100,40 @@ pub fn emit_ple_with_state(
     conv_state: Option<HirNodeId>,
     chunk: ChunkInputs,
 ) -> Result<(HirNodeId, Option<HirNodeId>)> {
+    let (out, state) = emit_ple_with_state_padded(emit, prefix, hidden, emb, d, conv_state, chunk)?;
+    Ok((out, state.map(|s| s.next)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_ple_with_state_padded(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    hidden: HirNodeId,
+    emb: HirNodeId,
+    d: PleDims,
+    conv_state: Option<HirNodeId>,
+    chunk: ChunkInputs,
+) -> Result<(HirNodeId, Option<PleStateOut>)> {
+    emit_ple_with_state_opts(
+        emit, prefix, hidden, emb, d, conv_state, chunk, true, true, false,
+    )
+}
+
+/// [`emit_ple_with_state_padded`] with optional Phase-1/Wave-2B native fused ops
+/// and selective export of `next` / `padded` slices.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_ple_with_state_opts(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    hidden: HirNodeId,
+    emb: HirNodeId,
+    d: PleDims,
+    conv_state: Option<HirNodeId>,
+    chunk: ChunkInputs,
+    export_next: bool,
+    export_padded: bool,
+    rocm_fused_ops: bool,
+) -> Result<(HirNodeId, Option<PleStateOut>)> {
     let f = DType::F32;
     let (s, si) = (d.seq, d.seq as i64);
     let (h, hi) = (d.streams, d.streams as i64);
@@ -543,7 +1164,7 @@ pub fn emit_ple_with_state(
         gb.reshape_(hidden, vec![si, width as i64])
     };
 
-    let key_n = grouped_rms_norm(
+    let key_n = grouped_rms_norm_with(
         emit,
         &format!("{prefix}.ple_norm_key"),
         key,
@@ -551,8 +1172,9 @@ pub fn emit_ple_with_state(
         d.hidden,
         d.eps,
         d.norm_offset,
+        rocm_fused_ops,
     )?;
-    let query_n = grouped_rms_norm(
+    let query_n = grouped_rms_norm_with(
         emit,
         &format!("{prefix}.ple_norm_query"),
         hidden_flat,
@@ -560,6 +1182,7 @@ pub fn emit_ple_with_state(
         d.hidden,
         d.eps,
         d.norm_offset,
+        rocm_fused_ops,
     )?;
 
     let inv_sqrt_d = scalar(
@@ -595,7 +1218,7 @@ pub fn emit_ple_with_state(
         gb.reshape_(gated, vec![si, width as i64])
     };
 
-    let normed = grouped_rms_norm(
+    let normed = grouped_rms_norm_with(
         emit,
         &format!("{prefix}.ple_norm_conv"),
         gated_flat,
@@ -603,6 +1226,7 @@ pub fn emit_ple_with_state(
         d.hidden,
         d.eps,
         d.norm_offset,
+        rocm_fused_ops,
     )?;
 
     // `apply_mask_to_padding_states` — the reference zeroes BOTH the gated
@@ -624,7 +1248,7 @@ pub fn emit_ple_with_state(
     };
     let (conv, next_conv) = match conv_state {
         Some(st) => {
-            let (c, next) = carried_conv1d(
+            let (conv_silu, next, padded) = carried_conv1d_with_padded_opts(
                 emit,
                 &format!("{prefix}.ple_conv1d.weight"),
                 conv_in,
@@ -634,11 +1258,19 @@ pub fn emit_ple_with_state(
                 d.conv_kernel,
                 d.dilation,
                 chunk.conv_shift,
+                true,
+                export_next,
+                export_padded,
+                rocm_fused_ops,
             )?;
-            // `carried_conv1d` is the raw convolution; the SiLU that
-            // `dilated_causal_conv1d` folds in has to be applied here.
-            let mut gb = HirMut::new(emit.hir());
-            (gb.silu(c), Some(next))
+            let anchor = next.or(padded).unwrap_or(st);
+            (
+                conv_silu,
+                Some(PleStateOut {
+                    next: next.unwrap_or(anchor),
+                    padded: padded.unwrap_or(anchor),
+                }),
+            )
         }
         None => (
             dilated_causal_conv1d(
@@ -744,5 +1376,30 @@ mod tests {
             assert_eq!(emb[i * 2], *r as f32);
             assert_eq!(emb[i * 2 + 1], -(*r as f32));
         }
+    }
+
+    #[test]
+    fn ram_ple_rows_decodes_and_tracks_telemetry() {
+        let head_dim = 32usize;
+        let rows = 4u64;
+        let mut raw = Vec::new();
+        for r in 0..rows {
+            for c in 0..head_dim {
+                raw.extend_from_slice(&((r as f32) * 10.0 + c as f32).to_le_bytes());
+            }
+        }
+        let mut tbl = RamPleRows::from_packed(raw, rlx_gguf::GgmlType::F32, head_dim, rows)
+            .unwrap()
+            .with_cache_blocks(2);
+        let r1 = tbl.row(1).unwrap();
+        assert_eq!(r1[0], 10.0);
+        assert_eq!(r1[31], 41.0);
+        let r1_cached = tbl.row(1).unwrap();
+        assert_eq!(r1, r1_cached);
+        let tel = tbl.telemetry();
+        assert_eq!(tel.rows_requested, 2);
+        assert_eq!(tel.cache_hits, 1);
+        assert_eq!(tel.packed_bytes_read, 128);
+        assert_eq!(tel.bytes_transferred, 256);
     }
 }

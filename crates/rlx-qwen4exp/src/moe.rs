@@ -52,7 +52,9 @@ use rlx_llada2::llada2::gate_op::{
     OP_NAME, ensure_group_limited_gate_registered, gate_attrs_bytes,
 };
 
-use crate::common::{linear, packed_bank, sigmoid};
+use crate::common::{
+    OP_MOE_COMBINE, OP_SWIGLU2, ensure_qwen4_fused_ops_registered, linear, packed_bank, sigmoid,
+};
 use crate::config::Qwen4ExpConfig;
 
 #[derive(Debug, Clone, Copy)]
@@ -106,6 +108,29 @@ impl MoeDims {
     }
 }
 
+fn emit_swiglu2(
+    gb: &mut HirMut<'_>,
+    gate: HirNodeId,
+    up: HirNodeId,
+    fused_gpu_ops: bool,
+) -> HirNodeId {
+    if fused_gpu_ops {
+        let shape = gb.shape(gate).clone();
+        gb.add_node(
+            rlx_ir::op::Op::Custom {
+                name: OP_SWIGLU2.to_string(),
+                num_inputs: 2,
+                attrs: Vec::new(),
+            },
+            vec![gate, up],
+            shape,
+        )
+    } else {
+        let a = gb.silu(gate);
+        gb.mul(a, up)
+    }
+}
+
 /// Emit the MoE FFN for GGUF block `prefix` over `[1, seq, hidden]`.
 pub fn emit_moe(
     emit: &mut Emit<'_>,
@@ -113,7 +138,22 @@ pub fn emit_moe(
     hidden: HirNodeId,
     d: MoeDims,
 ) -> Result<HirNodeId> {
+    emit_moe_with(emit, prefix, hidden, d, false)
+}
+
+/// Like [`emit_moe`], optionally emitting `rlx.qwen4_swiglu2` and
+/// `rlx.qwen4_moe_combine` when `fused_gpu_ops` is enabled.
+pub fn emit_moe_with(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    hidden: HirNodeId,
+    d: MoeDims,
+    fused_gpu_ops: bool,
+) -> Result<HirNodeId> {
     ensure_group_limited_gate_registered();
+    if fused_gpu_ops {
+        ensure_qwen4_fused_ops_registered();
+    }
     let f = DType::F32;
     let rows = d.seq;
 
@@ -156,30 +196,60 @@ pub fn emit_moe(
 
     let prepared = banks.prepare(&mut gb);
 
-    let mut acc: Option<HirNodeId> = None;
-    for ki in 0..d.top_k {
-        let eidx = match &slot_idx {
-            Some(slots) => slots[ki],
-            None => {
-                let idx_col = gb.narrow_(top_idx, 1, ki, 1);
-                gb.reshape_(idx_col, vec![rows as i64])
-            }
-        };
-        let prob_col = gb.narrow_(top_probs, 1, ki, 1);
-        let prob = gb.reshape_(prob_col, vec![rows as i64, 1]);
-
-        let g = prepared.gate(&mut gb, h2d, eidx, rows, d.expert_ffn);
-        let u = prepared.up(&mut gb, h2d, eidx, rows, d.expert_ffn);
-        let a = gb.silu(g);
-        let hx = gb.mul(a, u);
-        let down = prepared.down(&mut gb, hx, eidx, rows, d.hidden);
-        let weighted = gb.mul(down, prob);
-        acc = Some(match acc {
-            Some(prev) => gb.add(prev, weighted),
-            None => weighted,
-        });
+    enum RoutedOut {
+        Summed(HirNodeId),
+        Down3d(HirNodeId),
     }
-    let routed = acc.expect("top_k >= 1");
+
+    let routed = if !d.paged && (prepared.is_packed() || fused_gpu_ops) {
+        let total = rows * d.top_k;
+        let h3 = gb.reshape_(h2d, vec![rows as i64, 1, d.hidden as i64]);
+        let h_exp = gb.expand_(h3, vec![rows as i64, d.top_k as i64, d.hidden as i64]);
+        let h_flat = gb.reshape_(h_exp, vec![total as i64, d.hidden as i64]);
+        let eidx_flat = gb.reshape_(top_idx, vec![total as i64]);
+
+        let g = prepared.gate(&mut gb, h_flat, eidx_flat, total, d.expert_ffn);
+        let u = prepared.up(&mut gb, h_flat, eidx_flat, total, d.expert_ffn);
+        let hx = emit_swiglu2(&mut gb, g, u, fused_gpu_ops);
+        let down_flat = prepared.down(&mut gb, hx, eidx_flat, total, d.hidden);
+        let down_3d = gb.reshape_(
+            down_flat,
+            vec![rows as i64, d.top_k as i64, d.hidden as i64],
+        );
+        if fused_gpu_ops {
+            RoutedOut::Down3d(down_3d)
+        } else {
+            let probs_3d = gb.reshape_(top_probs, vec![rows as i64, d.top_k as i64, 1]);
+            let probs_exp =
+                gb.expand_(probs_3d, vec![rows as i64, d.top_k as i64, d.hidden as i64]);
+            let weighted = gb.mul(down_3d, probs_exp);
+            RoutedOut::Summed(gb.sum(weighted, vec![1], false))
+        }
+    } else {
+        let mut acc: Option<HirNodeId> = None;
+        for ki in 0..d.top_k {
+            let eidx = match &slot_idx {
+                Some(slots) => slots[ki],
+                None => {
+                    let idx_col = gb.narrow_(top_idx, 1, ki, 1);
+                    gb.reshape_(idx_col, vec![rows as i64])
+                }
+            };
+            let prob_col = gb.narrow_(top_probs, 1, ki, 1);
+            let prob = gb.reshape_(prob_col, vec![rows as i64, 1]);
+
+            let g = prepared.gate(&mut gb, h2d, eidx, rows, d.expert_ffn);
+            let u = prepared.up(&mut gb, h2d, eidx, rows, d.expert_ffn);
+            let hx = emit_swiglu2(&mut gb, g, u, fused_gpu_ops);
+            let down = prepared.down(&mut gb, hx, eidx, rows, d.hidden);
+            let weighted = gb.mul(down, prob);
+            acc = Some(match acc {
+                Some(prev) => gb.add(prev, weighted),
+                None => weighted,
+            });
+        }
+        RoutedOut::Summed(acc.expect("top_k >= 1"))
+    };
 
     // ── shared expert, gated by its own scalar ──
     // The shared projections' width comes from the weights, so check it against
@@ -193,19 +263,41 @@ pub fn emit_moe(
             d.shared_ffn
         );
     }
-    let sact = gb.silu(sg_lin);
-    let sh = gb.mul(sact, su_lin);
+    let sh = emit_swiglu2(&mut gb, sg_lin, su_lin, fused_gpu_ops);
     let gw = gb.reshape_(shared_gate_w, vec![d.hidden as i64, 1]);
-    let sgate = gb.mm(h2d, gw); // [rows, 1]
-    let sgate = sigmoid(&mut gb, sgate);
+    let sgate_raw = gb.mm(h2d, gw); // [rows, 1]
+    let sgate_act = match routed {
+        RoutedOut::Down3d(_) => None,
+        RoutedOut::Summed(_) => Some(sigmoid(&mut gb, sgate_raw)),
+    };
     // `gb` borrows the graph; the down projection needs `emit` back to consult
     // the packed weight source.
     let _ = gb;
     let shared = linear(emit, &format!("{prefix}.ffn_down_shexp.weight"), sh)?;
 
     let mut gb = HirMut::new(emit.hir());
-    let shared = gb.mul(shared, sgate);
-    let out2d = gb.add(routed, shared);
+    let out2d = match (routed, sgate_act) {
+        (RoutedOut::Down3d(down_3d), None) => {
+            let mut attrs = Vec::with_capacity(12);
+            attrs.extend_from_slice(&(rows as u32).to_le_bytes());
+            attrs.extend_from_slice(&(d.top_k as u32).to_le_bytes());
+            attrs.extend_from_slice(&(d.hidden as u32).to_le_bytes());
+            gb.add_node(
+                rlx_ir::op::Op::Custom {
+                    name: OP_MOE_COMBINE.to_string(),
+                    num_inputs: 4,
+                    attrs,
+                },
+                vec![down_3d, top_probs, shared, sgate_raw],
+                Shape::new(&[rows, d.hidden], f),
+            )
+        }
+        (RoutedOut::Summed(routed), Some(sgate)) => {
+            let shared = gb.mul(shared, sgate);
+            gb.add(routed, shared)
+        }
+        _ => unreachable!(),
+    };
     Ok(gb.reshape_(out2d, vec![1, d.seq as i64, d.hidden as i64]))
 }
 
@@ -388,6 +480,10 @@ impl ExpertBanks {
 }
 
 impl PreparedBanks {
+    fn is_packed(&self) -> bool {
+        matches!(self, Self::Packed { .. })
+    }
+
     fn issue(
         gb: &mut HirMut<'_>,
         bank: Result<HirNodeId, (HirNodeId, QuantScheme)>,

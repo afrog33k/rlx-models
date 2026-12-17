@@ -5,11 +5,11 @@
 
 //! Load chat LM engines for [`rlx_openai`](crate).
 
+use crate::adapters::{load_tokenizer_or_gguf, resolve_chat_template};
 use anyhow::{Context, Result, bail};
 use rlx_runtime::Device;
 use rlx_serve::Engine;
 use rlx_serve::engine::SingleEngine;
-use rlx_text::{auto_chat_template, load_tokenizer};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -29,6 +29,16 @@ pub struct EngineSpec {
     pub max_batch: usize,
     pub batch_tokens: usize,
     pub kv_bits: u32,
+    pub ple_table: Option<PathBuf>,
+    pub ple_ram: bool,
+    pub host_embed: bool,
+    pub single_sequence: bool,
+    pub prefill_chunk: Option<usize>,
+    pub dflash: Option<PathBuf>,
+    pub mmproj: Option<PathBuf>,
+    pub cap: Option<usize>,
+    pub qsa_long_ctx: bool,
+    pub tap_export_dir: Option<PathBuf>,
 }
 
 impl EngineSpec {
@@ -48,6 +58,16 @@ impl EngineSpec {
             max_batch: 8,
             batch_tokens: 2048,
             kv_bits: 0,
+            ple_table: None,
+            ple_ram: false,
+            host_embed: false,
+            single_sequence: false,
+            prefill_chunk: None,
+            dflash: None,
+            mmproj: None,
+            cap: None,
+            qsa_long_ctx: false,
+            tap_export_dir: None,
         }
     }
 
@@ -132,6 +152,12 @@ pub fn enabled_engine_kinds() -> Vec<&'static str> {
     if cfg!(feature = "kimi-k3") {
         v.push("kimi-k3");
     }
+    if cfg!(feature = "inkling2") {
+        v.push("inkling2");
+    }
+    if cfg!(feature = "qwen4exp") {
+        v.push("qwen4exp");
+    }
     v
 }
 
@@ -147,6 +173,8 @@ pub fn load_engine(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         "llama32" => load_llama32(spec),
         "lfm" => load_lfm(spec),
         "kimi-k3" => load_kimi_k3(spec),
+        "inkling2" => load_inkling2(spec),
+        "qwen4exp" => load_qwen4exp(spec),
         other => bail!(
             "unknown --engine {other:?}; enabled in this build: {}",
             enabled_engine_kinds().join(", ")
@@ -186,16 +214,13 @@ fn hf_chat_template(dir: &Path) -> Option<rlx_text::ChatTemplate> {
 }
 
 fn load_tokenizer_and_template(
-    tok_path: &Path,
-    template_dir: &Path,
+    spec: &EngineSpec,
 ) -> Result<(rlx_text::TokenizerHandle, Option<rlx_text::ChatTemplate>)> {
+    let tok_path = spec.tok_path();
+    let template_dir = spec.template_dir();
     let tokenizer =
-        load_tokenizer(tok_path).with_context(|| format!("loading tokenizer {tok_path:?}"))?;
-    let chat_template = auto_chat_template(template_dir)
-        .ok()
-        .or_else(|| hf_chat_template(template_dir))
-        // checkpoints that ship their renderer as code (Kimi-K3's encoding_k3.py)
-        .or_else(|| rlx_text::builtin_chat_template_for_dir(template_dir));
+        load_tokenizer_or_gguf(&spec.weights, spec.tokenizer_dir.as_deref(), &tok_path)?;
+    let chat_template = resolve_chat_template(&spec.weights, &template_dir, hf_chat_template);
     if chat_template.is_none() {
         eprintln!("[rlx-openai] no chat template under {template_dir:?}; plain roles");
     }
@@ -205,6 +230,7 @@ fn load_tokenizer_and_template(
 fn single_lm(
     runner: Box<dyn rlx_runtime::LmRunner>,
     spec: &EngineSpec,
+    eos_ids: Vec<u32>,
     tokenizer: rlx_text::TokenizerHandle,
     chat_template: Option<rlx_text::ChatTemplate>,
 ) -> Arc<dyn Engine> {
@@ -212,7 +238,7 @@ fn single_lm(
         runner,
         tokenizer,
         chat_template,
-        spec.eos_ids(),
+        eos_ids,
         spec.model_id.clone(),
     );
     if spec.prompt_cache_mb > 0 {
@@ -225,11 +251,43 @@ fn single_lm(
     Arc::new(engine)
 }
 
+fn reject_qwen4_only_flags(spec: &EngineSpec) -> Result<()> {
+    if spec.ple_table.is_some() {
+        bail!("--ple-table is only supported for --engine qwen4exp");
+    }
+    if spec.ple_ram {
+        bail!("--ple-ram is only supported for --engine qwen4exp");
+    }
+    if spec.host_embed {
+        bail!("--host-embed is only supported for --engine qwen4exp");
+    }
+    if spec.single_sequence {
+        bail!("--single-sequence is only supported for --engine qwen4exp");
+    }
+    if spec.dflash.is_some() {
+        bail!("--dflash is only supported for --engine qwen4exp");
+    }
+    if spec.mmproj.is_some() {
+        bail!("--mmproj is only supported for --engine qwen4exp");
+    }
+    if spec.cap.is_some() {
+        bail!("--cap is only supported for --engine qwen4exp");
+    }
+    if spec.qsa_long_ctx {
+        bail!("--qsa-long-ctx is only supported for --engine qwen4exp");
+    }
+    if spec.tap_export_dir.is_some() {
+        bail!("--tap-export-dir is only supported for --engine qwen4exp --dflash");
+    }
+    Ok(())
+}
+
 fn load_qwen3(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
     use rlx_qwen3::Qwen3Runner;
     use rlx_runtime::quantized_kv::KvQuant;
     use rlx_serve::{BatchedEngine, FusedBatchRunner, RunnerBatchRunner};
 
+    reject_qwen4_only_flags(spec)?;
     let device = parse_device(&spec.device)?;
     eprintln!(
         "[rlx-openai] loading qwen3 {} on {device:?} as {}",
@@ -241,8 +299,8 @@ fn load_qwen3(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         .device(device)
         .build()
         .context("building Qwen3Runner")?;
-    let (tokenizer, chat_template) =
-        load_tokenizer_and_template(&spec.tok_path(), &spec.template_dir())?;
+    let (tokenizer, chat_template) = load_tokenizer_and_template(spec)?;
+    let eos_ids = spec.eos_ids();
 
     if spec.continuous && spec.fused {
         let generator = runner
@@ -264,7 +322,7 @@ fn load_qwen3(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             Box::new(FusedBatchRunner::with_kv_quant(generator, kv_quant)),
             tokenizer,
             chat_template,
-            spec.eos_ids(),
+            eos_ids,
             spec.model_id.clone(),
             spec.batch_tokens,
             spec.max_batch,
@@ -280,13 +338,19 @@ fn load_qwen3(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             Box::new(br),
             tokenizer,
             chat_template,
-            spec.eos_ids(),
+            eos_ids,
             spec.model_id.clone(),
             spec.batch_tokens,
             spec.max_batch,
         )));
     }
-    Ok(single_lm(Box::new(runner), spec, tokenizer, chat_template))
+    Ok(single_lm(
+        Box::new(runner),
+        spec,
+        eos_ids,
+        tokenizer,
+        chat_template,
+    ))
 }
 
 fn load_laguna(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
@@ -301,6 +365,7 @@ fn load_laguna(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             DeviceMatmul, LagunaChat, LagunaEngine, LagunaPackedRunner, parse_device,
         };
 
+        reject_qwen4_only_flags(spec)?;
         let tok_dir = spec
             .tokenizer_dir
             .clone()
@@ -334,6 +399,7 @@ fn load_qwen35(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
     }
     #[cfg(feature = "qwen35")]
     {
+        reject_qwen4_only_flags(spec)?;
         let device = parse_device(&spec.device)?;
         eprintln!(
             "[rlx-openai] loading qwen35 {} on {device:?} as {}",
@@ -345,9 +411,15 @@ fn load_qwen35(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             .device(device)
             .build()
             .context("building Qwen35Runner")?;
-        let (tokenizer, chat_template) =
-            load_tokenizer_and_template(&spec.tok_path(), &spec.template_dir())?;
-        Ok(single_lm(Box::new(runner), spec, tokenizer, chat_template))
+        let (tokenizer, chat_template) = load_tokenizer_and_template(spec)?;
+        let eos_ids = spec.eos_ids();
+        Ok(single_lm(
+            Box::new(runner),
+            spec,
+            eos_ids,
+            tokenizer,
+            chat_template,
+        ))
     }
 }
 
@@ -359,6 +431,7 @@ fn load_gemma(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
     }
     #[cfg(feature = "gemma")]
     {
+        reject_qwen4_only_flags(spec)?;
         let device = parse_device(&spec.device)?;
         eprintln!(
             "[rlx-openai] loading gemma {} on {device:?} as {}",
@@ -370,9 +443,15 @@ fn load_gemma(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             .device(device)
             .build()
             .context("building GemmaRunner")?;
-        let (tokenizer, chat_template) =
-            load_tokenizer_and_template(&spec.tok_path(), &spec.template_dir())?;
-        Ok(single_lm(Box::new(runner), spec, tokenizer, chat_template))
+        let (tokenizer, chat_template) = load_tokenizer_and_template(spec)?;
+        let eos_ids = spec.eos_ids();
+        Ok(single_lm(
+            Box::new(runner),
+            spec,
+            eos_ids,
+            tokenizer,
+            chat_template,
+        ))
     }
 }
 
@@ -384,6 +463,7 @@ fn load_llama32(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
     }
     #[cfg(feature = "llama32")]
     {
+        reject_qwen4_only_flags(spec)?;
         let device = parse_device(&spec.device)?;
         eprintln!(
             "[rlx-openai] loading llama32 {} on {device:?} as {}",
@@ -395,9 +475,15 @@ fn load_llama32(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             .device(device)
             .build()
             .context("building Llama32Runner")?;
-        let (tokenizer, chat_template) =
-            load_tokenizer_and_template(&spec.tok_path(), &spec.template_dir())?;
-        Ok(single_lm(Box::new(runner), spec, tokenizer, chat_template))
+        let (tokenizer, chat_template) = load_tokenizer_and_template(spec)?;
+        let eos_ids = spec.eos_ids();
+        Ok(single_lm(
+            Box::new(runner),
+            spec,
+            eos_ids,
+            tokenizer,
+            chat_template,
+        ))
     }
 }
 
@@ -409,6 +495,7 @@ fn load_lfm(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
     }
     #[cfg(feature = "lfm")]
     {
+        reject_qwen4_only_flags(spec)?;
         let device = parse_device(&spec.device)?;
         eprintln!(
             "[rlx-openai] loading lfm {} on {device:?} as {}",
@@ -420,9 +507,15 @@ fn load_lfm(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             .device(device)
             .build()
             .context("building LfmRunner")?;
-        let (tokenizer, chat_template) =
-            load_tokenizer_and_template(&spec.tok_path(), &spec.template_dir())?;
-        Ok(single_lm(Box::new(runner), spec, tokenizer, chat_template))
+        let (tokenizer, chat_template) = load_tokenizer_and_template(spec)?;
+        let eos_ids = spec.eos_ids();
+        Ok(single_lm(
+            Box::new(runner),
+            spec,
+            eos_ids,
+            tokenizer,
+            chat_template,
+        ))
     }
 }
 
@@ -436,6 +529,7 @@ fn load_kimi_k3(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
     }
     #[cfg(feature = "kimi-k3")]
     {
+        reject_qwen4_only_flags(spec)?;
         let device = parse_device(&spec.device)?;
         eprintln!(
             "[rlx-openai] loading kimi-k3 {} on {device:?} as {}",
@@ -444,8 +538,393 @@ fn load_kimi_k3(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         );
         let runner = rlx_kimi_k3::serve::KimiRunner::open(&spec.weights, device)
             .context("opening KimiRunner")?;
-        let (tokenizer, chat_template) =
-            load_tokenizer_and_template(&spec.tok_path(), &spec.template_dir())?;
-        Ok(single_lm(Box::new(runner), spec, tokenizer, chat_template))
+        let (tokenizer, chat_template) = load_tokenizer_and_template(spec)?;
+        let eos_ids = spec.eos_ids();
+        Ok(single_lm(
+            Box::new(runner),
+            spec,
+            eos_ids,
+            tokenizer,
+            chat_template,
+        ))
+    }
+}
+
+/// Inkling 2 (`inkling2` / `inkling2_loop`) from a GGUF or HF checkpoint directory.
+fn load_inkling2(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
+    #[cfg(not(feature = "inkling2"))]
+    {
+        let _ = spec;
+        bail!("rebuild with --features inkling2 for --engine inkling2");
+    }
+    #[cfg(feature = "inkling2")]
+    {
+        use rlx_inkling::inkling2::{Inkling2Options, Inkling2Runner};
+
+        reject_qwen4_only_flags(spec)?;
+        if spec.continuous || spec.fused {
+            bail!(
+                "--engine inkling2 does not support --continuous-batching or --fused \
+                 (Inkling2Runner has no session export/restore)"
+            );
+        }
+        let device = parse_device(&spec.device)?;
+        let mut opts = Inkling2Options {
+            device,
+            ..Default::default()
+        };
+        if let Some(chunk) = spec.prefill_chunk {
+            opts.prefill_chunk = chunk;
+        }
+        eprintln!(
+            "[rlx-openai] loading inkling2 {} on {device:?} (prefill_chunk={}) as {}",
+            spec.weights.display(),
+            opts.prefill_chunk,
+            spec.model_id
+        );
+        let runner = Inkling2Runner::open(&spec.weights, opts).context("opening Inkling2Runner")?;
+        let (tokenizer, mut chat_template) = load_tokenizer_and_template(spec)?;
+        if chat_template.is_none() {
+            chat_template = crate::adapters::inkling2::fallback_chat_template();
+            if chat_template.is_some() {
+                eprintln!(
+                    "[rlx-openai] {}: using built-in Inkling 2 chat template",
+                    spec.model_id
+                );
+            }
+        }
+        let mut eos_ids = spec.eos_ids();
+        if eos_ids.is_empty() {
+            if let Some(id) = runner.model().cfg.eos {
+                eos_ids.push(id);
+            }
+            if let Some(end_msg) = tokenizer.raw().token_to_id("<|end_message|>")
+                && !eos_ids.contains(&end_msg)
+            {
+                eos_ids.push(end_msg);
+            }
+        }
+        Ok(single_lm(
+            Box::new(runner),
+            spec,
+            eos_ids,
+            tokenizer,
+            chat_template,
+        ))
+    }
+}
+
+/// Resolve whether `qwen4exp` must enable position-ordered long-context QSA
+/// (`cap + max_chunk` past `indexer_budget`), preserving dense QSA for small
+/// explicit caps such as `--dflash --cap 2040 --prefill-chunk 64`.
+fn resolve_qwen4_qsa_long_ctx(
+    explicit: bool,
+    cap: Option<usize>,
+    prefill_chunk: Option<usize>,
+    dflash: bool,
+    indexer_budget: usize,
+    compress_ratio: usize,
+) -> bool {
+    if explicit {
+        return true;
+    }
+    let Some(c) = cap else {
+        return false;
+    };
+    if dflash {
+        c > indexer_budget
+    } else {
+        let ratio = compress_ratio.max(1);
+        let max_chunk = prefill_chunk.unwrap_or(1).max(1);
+        (c + max_chunk) / ratio > indexer_budget / ratio
+    }
+}
+
+#[cfg(feature = "qwen4exp")]
+fn parse_qwen4_kv_quant(kv_bits: u32) -> Result<rlx_qwen4exp::attention::KvQuantMode> {
+    match kv_bits {
+        0 => Ok(rlx_qwen4exp::attention::KvQuantMode::F32),
+        8 => Ok(rlx_qwen4exp::attention::KvQuantMode::Int8),
+        other => bail!("--kv-bits on --engine qwen4exp supports only 0 or 8 (got {other})"),
+    }
+}
+
+/// Qwen4Exp (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`) from a GGUF file or first split shard.
+fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
+    #[cfg(not(feature = "qwen4exp"))]
+    {
+        let _ = spec;
+        bail!("rebuild with --features qwen4exp for --engine qwen4exp");
+    }
+    #[cfg(feature = "qwen4exp")]
+    {
+        use crate::adapters::qwen4exp::{
+            Qwen4DflashEngine, Qwen4ExpServeRunner, Qwen4ExpVisionEngine,
+            default_eos_ids_for_cfg, fallback_chat_template,
+        };
+        use rlx_qwen4exp::config::Qwen4ExpConfig;
+        use rlx_qwen4exp::dflash::Qwen4DflashRunner;
+        use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
+        use rlx_qwen4exp::vision::VisionEncoder;
+
+        if spec.continuous || spec.fused {
+            bail!(
+                "--engine qwen4exp does not support --continuous-batching or --fused \
+                 (Qwen4ExpRunner has no session export/restore)"
+            );
+        }
+        let device = parse_device(&spec.device)?;
+        let kv_quant = parse_qwen4_kv_quant(spec.kv_bits)?;
+        let mut opts = RunnerOptions::new(device).kv_quant(kv_quant);
+        if let Some(ref table) = spec.ple_table {
+            opts = opts.ple_table(table);
+        }
+        if spec.ple_ram {
+            opts = opts.ple_ram_resident(true);
+        }
+        if spec.host_embed || spec.mmproj.is_some() {
+            if spec.mmproj.is_some() && !spec.host_embed {
+                eprintln!("[rlx-openai] --mmproj enables --host-embed automatically");
+            }
+            opts = opts.host_embed(true);
+        }
+        if spec.single_sequence {
+            opts = opts.single_sequence();
+        } else {
+            opts.scan = Some(rlx_qwen4exp::ScanState::Portable);
+        }
+        if let Some(chunk) = spec.prefill_chunk {
+            opts = opts.prefill_chunk(chunk);
+        }
+        if let Some(cap) = spec.cap {
+            opts.cap = cap;
+        }
+        let qsa_long_ctx = if spec.qsa_long_ctx {
+            true
+        } else if spec.cap.is_some() {
+            let cfg = Qwen4ExpConfig::from_gguf_path(&spec.weights)
+                .with_context(|| format!("qwen4exp: reading metadata from {:?}", spec.weights))?;
+            let auto = resolve_qwen4_qsa_long_ctx(
+                false,
+                spec.cap,
+                spec.prefill_chunk,
+                spec.dflash.is_some(),
+                cfg.indexer_budget,
+                cfg.indexer_compress_ratio,
+            );
+            if auto {
+                eprintln!(
+                    "[rlx-openai] {}: auto-enabling --qsa-long-ctx for cap={} (indexer_budget={})",
+                    spec.model_id,
+                    spec.cap.unwrap_or(0),
+                    cfg.indexer_budget
+                );
+            }
+            auto
+        } else {
+            false
+        };
+        opts = opts.qsa_long_ctx(qsa_long_ctx);
+        let (tokenizer, mut chat_template) = load_tokenizer_and_template(spec)?;
+        if chat_template.is_none() {
+            chat_template = fallback_chat_template();
+            if chat_template.is_some() {
+                eprintln!(
+                    "[rlx-openai] {}: using built-in Qwen4 chat template",
+                    spec.model_id
+                );
+            }
+        }
+        if let Some(ref dflash_dir) = spec.dflash {
+            if spec.single_sequence {
+                bail!("--dflash does not support --single-sequence");
+            }
+            eprintln!(
+                "[rlx-openai] loading qwen4exp+dflash {} (dflash={}) on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}) as {}",
+                spec.weights.display(),
+                dflash_dir.display(),
+                opts.cap,
+                opts.prefill_chunk,
+                opts.qsa_long_ctx,
+                opts.ple_ram_resident,
+                opts.host_embed,
+                spec.model_id
+            );
+            let runner = Qwen4DflashRunner::open(&spec.weights, dflash_dir, opts)
+                .context("opening Qwen4DflashRunner")?;
+            let mut eos_ids = spec.eos_ids();
+            if eos_ids.is_empty() {
+                eos_ids = default_eos_ids_for_cfg(runner.config());
+            }
+            let vision = if let Some(ref mmproj_path) = spec.mmproj {
+                let mp = mmproj_path.to_str().ok_or_else(|| {
+                    anyhow::anyhow!("non-UTF-8 --mmproj path: {}", mmproj_path.display())
+                })?;
+                eprintln!(
+                    "[rlx-openai] loading qwen4exp vision tower {} on {device:?}",
+                    mmproj_path.display()
+                );
+                Some(
+                    VisionEncoder::open(runner.config(), mp, device)
+                        .with_context(|| format!("opening mmproj {}", mmproj_path.display()))?,
+                )
+            } else {
+                None
+            };
+            let mut engine = Qwen4DflashEngine::new(
+                runner,
+                spec.model_id.clone(),
+                eos_ids,
+                tokenizer,
+                chat_template,
+            )
+            .with_tap_export_dir(spec.tap_export_dir.clone());
+            if let Some(v) = vision {
+                engine = engine.with_vision(v);
+            }
+            return Ok(Arc::new(engine));
+        }
+        if spec.tap_export_dir.is_some() {
+            bail!("--tap-export-dir requires --dflash DIR on --engine qwen4exp");
+        }
+        eprintln!(
+            "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}, single_sequence={}) as {}",
+            spec.weights.display(),
+            opts.cap,
+            opts.prefill_chunk,
+            opts.qsa_long_ctx,
+            opts.ple_ram_resident,
+            opts.host_embed,
+            spec.single_sequence,
+            spec.model_id
+        );
+        let runner = Qwen4ExpRunner::open(&spec.weights, opts).context("opening Qwen4ExpRunner")?;
+        let mut eos_ids = spec.eos_ids();
+        if eos_ids.is_empty() {
+            eos_ids = default_eos_ids_for_cfg(runner.config());
+        }
+        if let Some(ref mmproj_path) = spec.mmproj {
+            let mp = mmproj_path.to_str().ok_or_else(|| {
+                anyhow::anyhow!("non-UTF-8 --mmproj path: {}", mmproj_path.display())
+            })?;
+            eprintln!(
+                "[rlx-openai] loading qwen4exp vision tower {} on {device:?}",
+                mmproj_path.display()
+            );
+            let vision = VisionEncoder::open(runner.config(), mp, device)
+                .with_context(|| format!("opening mmproj {}", mmproj_path.display()))?;
+            return Ok(Arc::new(Qwen4ExpVisionEngine::new(
+                runner,
+                vision,
+                spec.model_id.clone(),
+                eos_ids,
+                tokenizer,
+                chat_template,
+            )));
+        }
+        let mut engine = SingleEngine::new(
+            Box::new(Qwen4ExpServeRunner::new(runner)),
+            tokenizer,
+            chat_template,
+            eos_ids,
+            spec.model_id.clone(),
+        )
+        .with_default_thinking_none(true);
+        if spec.prompt_cache_mb > 0 {
+            engine = engine.with_prompt_cache(spec.prompt_cache_mb << 20);
+            eprintln!(
+                "[rlx-openai] {}: prompt cache {} MiB",
+                spec.model_id, spec.prompt_cache_mb
+            );
+        }
+        Ok(Arc::new(engine))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_qwen4_only_flags_blocks_dflash_and_cap_on_other_engines() {
+        let mut spec = EngineSpec::new("qwen3");
+        spec.weights = PathBuf::from("/tmp/model.gguf");
+        spec.dflash = Some(PathBuf::from("/tmp/dflash2"));
+        assert!(reject_qwen4_only_flags(&spec).is_err());
+        let err = load_engine(&spec).err().expect("expected error");
+        assert!(format!("{err:#}").contains("--dflash"));
+
+        let mut cap_spec = EngineSpec::new("qwen3");
+        cap_spec.weights = PathBuf::from("/tmp/model.gguf");
+        cap_spec.cap = Some(2040);
+        assert!(reject_qwen4_only_flags(&cap_spec).is_err());
+
+        let mut qsa_spec = EngineSpec::new("qwen3");
+        qsa_spec.weights = PathBuf::from("/tmp/model.gguf");
+        qsa_spec.qsa_long_ctx = true;
+        assert!(reject_qwen4_only_flags(&qsa_spec).is_err());
+        let qsa_err = load_engine(&qsa_spec).err().expect("expected error");
+        assert!(format!("{qsa_err:#}").contains("--qsa-long-ctx"));
+    }
+
+    #[test]
+    fn resolve_qwen4_qsa_long_ctx_handles_large_caps_and_dflash() {
+        assert!(!resolve_qwen4_qsa_long_ctx(
+            false,
+            Some(1984),
+            Some(64),
+            false,
+            2048,
+            4
+        ));
+        assert!(resolve_qwen4_qsa_long_ctx(
+            false,
+            Some(2048),
+            Some(64),
+            false,
+            2048,
+            4
+        ));
+        assert!(resolve_qwen4_qsa_long_ctx(
+            false,
+            Some(16384),
+            Some(64),
+            false,
+            2048,
+            4
+        ));
+        assert!(resolve_qwen4_qsa_long_ctx(
+            false,
+            Some(32768),
+            Some(64),
+            true,
+            2048,
+            4
+        ));
+        assert!(!resolve_qwen4_qsa_long_ctx(
+            false,
+            Some(2040),
+            Some(64),
+            true,
+            2048,
+            4
+        ));
+        assert!(resolve_qwen4_qsa_long_ctx(
+            true,
+            Some(512),
+            Some(1),
+            false,
+            2048,
+            4
+        ));
+    }
+
+    #[cfg(feature = "qwen4exp")]
+    #[test]
+    fn parse_qwen4_kv_quant_accepts_zero_and_eight_only() {
+        use rlx_qwen4exp::attention::KvQuantMode;
+        assert_eq!(parse_qwen4_kv_quant(0).unwrap(), KvQuantMode::F32);
+        assert_eq!(parse_qwen4_kv_quant(8).unwrap(), KvQuantMode::Int8);
+        assert!(parse_qwen4_kv_quant(4).is_err());
     }
 }

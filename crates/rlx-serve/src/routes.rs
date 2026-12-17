@@ -10,11 +10,19 @@ use crate::openai::*;
 use crate::sampling_map::to_sample_opts;
 use crate::{ApiError, AppState, gen_id, now_unix};
 use axum::Json;
-use axum::extract::State;
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use std::convert::Infallible;
 use tokio_stream::wrappers::ReceiverStream;
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SessionModelQuery {
+    #[serde(default)]
+    pub model: Option<String>,
+}
 
 pub async fn health() -> &'static str {
     "ok"
@@ -39,8 +47,155 @@ pub async fn models(State(st): State<AppState>) -> Json<ModelList> {
     })
 }
 
+fn escape_prom_label(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for ch in v.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub async fn metrics(State(st): State<AppState>) -> Response {
+    use std::fmt::Write as _;
+
+    let snaps = st.backend.spec_metrics();
+    let mut body = String::new();
+    let _ = writeln!(
+        body,
+        "# HELP rlx_dflash_requests_total Total DFlash2 speculative decode requests.\n\
+         # TYPE rlx_dflash_requests_total counter"
+    );
+    for s in &snaps {
+        let m = escape_prom_label(&s.model);
+        let _ = writeln!(
+            body,
+            "rlx_dflash_requests_total{{model=\"{m}\"}} {}",
+            s.requests_total
+        );
+    }
+    let _ = writeln!(
+        body,
+        "# HELP rlx_dflash_accepted_tokens_total Total accepted draft tokens.\n\
+         # TYPE rlx_dflash_accepted_tokens_total counter"
+    );
+    for s in &snaps {
+        let m = escape_prom_label(&s.model);
+        let _ = writeln!(
+            body,
+            "rlx_dflash_accepted_tokens_total{{model=\"{m}\"}} {}",
+            s.accepted_tokens_total
+        );
+    }
+    let _ = writeln!(
+        body,
+        "# HELP rlx_dflash_verify_steps_total Total target verify steps.\n\
+         # TYPE rlx_dflash_verify_steps_total counter"
+    );
+    for s in &snaps {
+        let m = escape_prom_label(&s.model);
+        let _ = writeln!(
+            body,
+            "rlx_dflash_verify_steps_total{{model=\"{m}\"}} {}",
+            s.verify_steps_total
+        );
+    }
+    let _ = writeln!(
+        body,
+        "# HELP rlx_dflash_drafted_tokens_total Total drafted tokens proposed.\n\
+         # TYPE rlx_dflash_drafted_tokens_total counter"
+    );
+    for s in &snaps {
+        let m = escape_prom_label(&s.model);
+        let _ = writeln!(
+            body,
+            "rlx_dflash_drafted_tokens_total{{model=\"{m}\"}} {}",
+            s.drafted_tokens_total
+        );
+    }
+    let _ = writeln!(
+        body,
+        "# HELP rlx_dflash_acceptance_length Cumulative mean tokens per target forward.\n\
+         # TYPE rlx_dflash_acceptance_length gauge"
+    );
+    for s in &snaps {
+        let m = escape_prom_label(&s.model);
+        let al = if s.verify_steps_total > 0 {
+            (s.accepted_tokens_total + s.verify_steps_total) as f64 / s.verify_steps_total as f64
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            body,
+            "rlx_dflash_acceptance_length{{model=\"{m}\"}} {al:.6}"
+        );
+    }
+    let _ = writeln!(
+        body,
+        "# HELP rlx_dflash_last_accepted_tokens Accepted draft tokens in last request.\n\
+         # TYPE rlx_dflash_last_accepted_tokens gauge"
+    );
+    for s in &snaps {
+        let m = escape_prom_label(&s.model);
+        let _ = writeln!(
+            body,
+            "rlx_dflash_last_accepted_tokens{{model=\"{m}\"}} {}",
+            s.last_accepted_tokens
+        );
+    }
+    let _ = writeln!(
+        body,
+        "# HELP rlx_dflash_last_verify_steps Target verify steps in last request.\n\
+         # TYPE rlx_dflash_last_verify_steps gauge"
+    );
+    for s in &snaps {
+        let m = escape_prom_label(&s.model);
+        let _ = writeln!(
+            body,
+            "rlx_dflash_last_verify_steps{{model=\"{m}\"}} {}",
+            s.last_verify_steps
+        );
+    }
+    let _ = writeln!(
+        body,
+        "# HELP rlx_dflash_last_acceptance_length Mean tokens per target forward in last request.\n\
+         # TYPE rlx_dflash_last_acceptance_length gauge"
+    );
+    for s in &snaps {
+        let m = escape_prom_label(&s.model);
+        let _ = writeln!(
+            body,
+            "rlx_dflash_last_acceptance_length{{model=\"{m}\"}} {:.6}",
+            s.last_acceptance_length
+        );
+    }
+
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
+}
+
 /// Build the SSE chunk event for one delta.
 fn chunk_event(id: &str, created: u64, model: &str, delta: Delta, finish: Option<String>) -> Event {
+    chunk_event_with_usage(id, created, model, delta, finish, None)
+}
+
+/// Build the SSE chunk event for one delta with optional terminal `usage`.
+fn chunk_event_with_usage(
+    id: &str,
+    created: u64,
+    model: &str,
+    delta: Delta,
+    finish: Option<String>,
+    usage: Option<Usage>,
+) -> Event {
     let chunk = ChatCompletionChunk {
         id: id.to_string(),
         object: "chat.completion.chunk",
@@ -51,6 +206,7 @@ fn chunk_event(id: &str, created: u64, model: &str, delta: Delta, finish: Option
             delta,
             finish_reason: finish,
         }],
+        usage,
     };
     Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
 }
@@ -64,9 +220,31 @@ pub async fn chat_completions(
         .resolve(&req.model)
         .ok_or_else(|| ApiError::bad_request(format!("unknown model: {}", req.model)))?;
     req.validate_tools().map_err(ApiError::bad_request)?;
-    let prompt_ids = engine
-        .encode_chat(&req.compacted_turns())
-        .map_err(|e| ApiError::bad_request(format!("encode chat: {e}")))?;
+    let json_schema = req
+        .validate_response_format()
+        .map_err(ApiError::bad_request)?;
+    let images = req
+        .extract_vision_images()
+        .map_err(ApiError::bad_request)?;
+    let turns = req.compacted_turns();
+    let tools = req.tools_values();
+    let tpl_opts = req.template_options();
+    let (prompt_ids, vision_prompt) = if images.is_empty() {
+        let ids = engine
+            .encode_chat_with_options(&turns, &tools, &tpl_opts)
+            .map_err(|e| ApiError::bad_request(format!("encode chat: {e}")))?;
+        (ids, None)
+    } else {
+        if !engine.supports_vision() {
+            return Err(ApiError::bad_request(
+                "this model has no vision tower loaded (start with --mmproj)",
+            ));
+        }
+        let rendered = engine
+            .render_chat_with_options(&turns, &tools, &tpl_opts)
+            .map_err(|e| ApiError::bad_request(format!("render chat: {e}")))?;
+        (Vec::new(), Some(rendered))
+    };
     let (opts, bias) = to_sample_opts(&req.sampling(), req.logit_bias.as_ref());
     let want_lp = req.want_logprobs();
     let genreq = GenRequest {
@@ -81,6 +259,7 @@ pub async fn chat_completions(
             .map(StopField::into_vec)
             .unwrap_or_default(),
         want_logprobs: want_lp,
+        json_schema,
     };
     let model = req.model.clone();
 
@@ -147,7 +326,12 @@ pub async fn chat_completions(
                             )))
                             .is_ok(),
                     },
-                    StreamItem::Done { finish_reason, .. } => {
+                    StreamItem::Done {
+                        finish_reason,
+                        prompt_tokens,
+                        completion_tokens,
+                        spec_stats,
+                    } => {
                         let mut finish = finish_reason.as_str().to_string();
                         if let Some(k) = kimi.take() {
                             let (d, calls) = k.finish();
@@ -175,12 +359,18 @@ pub async fn chat_completions(
                                 finish = "tool_calls".into();
                             }
                         }
-                        let _ = tx.blocking_send(Ok(chunk_event(
+                        let usage = Some(Usage::with_spec(
+                            prompt_tokens,
+                            completion_tokens,
+                            spec_stats,
+                        ));
+                        let _ = tx.blocking_send(Ok(chunk_event_with_usage(
                             &id,
                             created,
                             &model,
                             Delta::default(),
                             Some(finish),
+                            usage,
                         )));
                         let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
                         true
@@ -193,7 +383,13 @@ pub async fn chat_completions(
                     }
                 }
             };
-            eng.run(&genreq, &mut emit);
+            if let Some(ref vp) = vision_prompt {
+                if let Err(e) = eng.run_vision(&genreq, vp, &images, &mut emit) {
+                    emit(StreamItem::Error(e.to_string()));
+                }
+            } else {
+                eng.run(&genreq, &mut emit);
+            }
         });
         return Ok(Sse::new(ReceiverStream::new(rx)).into_response());
     }
@@ -202,10 +398,17 @@ pub async fn chat_completions(
     let eng = engine.clone();
     let items = tokio::task::spawn_blocking(move || {
         let mut v = Vec::new();
-        eng.run(&genreq, &mut |it| {
+        let mut emit = |it| {
             v.push(it);
             true
-        });
+        };
+        if let Some(ref vp) = vision_prompt {
+            if let Err(e) = eng.run_vision(&genreq, vp, &images, &mut emit) {
+                emit(StreamItem::Error(e.to_string()));
+            }
+        } else {
+            eng.run(&genreq, &mut emit);
+        }
         v
     })
     .await
@@ -214,11 +417,7 @@ pub async fn chat_completions(
     let mut content = String::new();
     let mut lp_content = Vec::new();
     let mut finish = "stop".to_string();
-    let mut usage = Usage {
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        total_tokens: 0,
-    };
+    let mut usage = Usage::basic(0, 0);
     for it in items {
         match it {
             StreamItem::Token { text, logprob, .. } => {
@@ -231,13 +430,10 @@ pub async fn chat_completions(
                 finish_reason,
                 prompt_tokens,
                 completion_tokens,
+                spec_stats,
             } => {
                 finish = finish_reason.as_str().to_string();
-                usage = Usage {
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens: prompt_tokens + completion_tokens,
-                };
+                usage = Usage::with_spec(prompt_tokens, completion_tokens, spec_stats);
             }
             StreamItem::Error(e) => return Err(ApiError::internal(e)),
         }
@@ -318,6 +514,7 @@ pub async fn completions(
             .map(StopField::into_vec)
             .unwrap_or_default(),
         want_logprobs: None,
+        json_schema: None,
     };
     let model = req.model.clone();
 
@@ -335,11 +532,7 @@ pub async fn completions(
 
     let mut text = String::new();
     let mut finish = "stop".to_string();
-    let mut usage = Usage {
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        total_tokens: 0,
-    };
+    let mut usage = Usage::basic(0, 0);
     for it in items {
         match it {
             StreamItem::Token { text: t, .. } => text.push_str(&t),
@@ -347,13 +540,10 @@ pub async fn completions(
                 finish_reason,
                 prompt_tokens,
                 completion_tokens,
+                spec_stats,
             } => {
                 finish = finish_reason.as_str().to_string();
-                usage = Usage {
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens: prompt_tokens + completion_tokens,
-                };
+                usage = Usage::with_spec(prompt_tokens, completion_tokens, spec_stats);
             }
             StreamItem::Error(e) => return Err(ApiError::internal(e)),
         }
@@ -371,4 +561,43 @@ pub async fn completions(
         }],
         usage,
     }))
+}
+
+pub async fn session_export(
+    State(st): State<AppState>,
+    Query(q): Query<SessionModelQuery>,
+) -> Result<Response, ApiError> {
+    let model = q.model.unwrap_or_default();
+    let engine = st
+        .backend
+        .resolve(&model)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown model: {model}")))?;
+    let wire = tokio::task::spawn_blocking(move || engine.export_session_wire())
+        .await
+        .map_err(|e| ApiError::internal(format!("join: {e}")))?
+        .map_err(|e| ApiError::bad_request(format!("session export: {e}")))?;
+
+    let mut resp = (StatusCode::OK, wire).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    Ok(resp)
+}
+
+pub async fn session_import(
+    State(st): State<AppState>,
+    Query(q): Query<SessionModelQuery>,
+    body: Bytes,
+) -> Result<Json<crate::engine::SessionImportInfo>, ApiError> {
+    let model = q.model.unwrap_or_default();
+    let engine = st
+        .backend
+        .resolve(&model)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown model: {model}")))?;
+    let info = tokio::task::spawn_blocking(move || engine.import_session_wire(&body))
+        .await
+        .map_err(|e| ApiError::internal(format!("join: {e}")))?
+        .map_err(|e| ApiError::bad_request(format!("session import: {e}")))?;
+    Ok(Json(info))
 }

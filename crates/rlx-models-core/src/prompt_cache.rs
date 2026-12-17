@@ -26,15 +26,26 @@
 //! valid for the exact model that produced it — hence the `fingerprint`).
 
 use crate::autoregressive::KvCacheState;
+use rlx_runtime::lm::{SessionExtraState, SessionSnapshot};
 use std::io::{Read, Write};
 use std::path::Path;
 
-/// One cached prefix: the tokens it covers and their KV. Invariant:
-/// `kv.past_len == tokens.len()`.
+/// Lower the calling thread's scheduling priority for background park-buffer
+/// pre-faulting (`nice(10)` on Unix; no-op elsewhere).
+pub fn lower_current_thread_priority() {
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::nice(10);
+    }
+}
+
+/// One cached prefix: the tokens it covers and their KV (plus optional
+/// recurrent / speculative state). Invariant: `kv.past_len == tokens.len()`.
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
     pub tokens: Vec<u32>,
     pub kv: KvCacheState,
+    pub extra: Option<SessionExtraState>,
 }
 
 impl CacheEntry {
@@ -42,6 +53,20 @@ impl CacheEntry {
     pub fn kv_bytes(&self) -> usize {
         let f = |v: &Vec<Vec<f32>>| v.iter().map(|l| l.len()).sum::<usize>() * 4;
         f(&self.kv.layers_k) + f(&self.kv.layers_v)
+    }
+
+    /// Approximate heap footprint across KV tensors and any auxiliary recurrent state.
+    pub fn total_bytes(&self) -> usize {
+        self.kv_bytes() + self.extra.as_ref().map_or(0, SessionExtraState::byte_len)
+    }
+
+    /// Convert this cache entry into a [`SessionSnapshot`].
+    pub fn into_snapshot(self) -> SessionSnapshot {
+        SessionSnapshot {
+            kv: self.kv,
+            tokens: self.tokens,
+            extra: self.extra,
+        }
     }
 }
 
@@ -106,26 +131,105 @@ impl PromptCache {
         Some((best_len, self.entries[i].clone()))
     }
 
+    /// Find the longest cached prefix usable for prefill/restore: any strict
+    /// prefix (`e.tokens.len() < query.len()`), or an exact match
+    /// (`e.tokens == query`) when `last_logits` is cached so zero forward passes
+    /// are required.
+    pub fn longest_prefix_usable(&mut self, query: &[u32]) -> Option<(usize, CacheEntry)> {
+        let mut best: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (i, e) in self.entries.iter().enumerate() {
+            let n = e.tokens.len();
+            if n > query.len() {
+                continue;
+            }
+            if n == query.len() && !e.extra.as_ref().is_some_and(|ex| ex.last_logits.is_some()) {
+                continue;
+            }
+            let cpl = common_prefix_len(&e.tokens, query);
+            if cpl == n && cpl > best_len {
+                best_len = cpl;
+                best = Some(i);
+            }
+        }
+        let i = best?;
+        self.clock += 1;
+        self.ticks[i] = self.clock;
+        Some((best_len, self.entries[i].clone()))
+    }
+
+    /// Returns `true` if the cache already holds an exact checkpoint for `tokens`.
+    pub fn contains_exact(&self, tokens: &[u32]) -> bool {
+        self.entries.iter().any(|e| e.tokens == tokens)
+    }
+
+    /// Touch LRU recency if an exact checkpoint for `tokens` is present.
+    pub fn touch_exact(&mut self, tokens: &[u32]) -> bool {
+        let Some(i) = self.entries.iter().position(|e| e.tokens == tokens) else {
+            return false;
+        };
+        self.clock += 1;
+        self.ticks[i] = self.clock;
+        true
+    }
+
     /// Insert (or refresh) the prefix `tokens → kv`. Evicts LRU entries to
     /// stay under `cap_bytes`. Entries whose tokens duplicate an existing
     /// one are replaced.
     pub fn insert(&mut self, tokens: Vec<u32>, kv: KvCacheState) {
+        self.insert_with_extra(tokens, kv, None);
+    }
+
+    /// Insert a full [`SessionSnapshot`], recycling any replaced or evicted
+    /// buffers into `recycle` when provided.
+    pub fn insert_snapshot_recycling(
+        &mut self,
+        snap: SessionSnapshot,
+        recycle: Option<&mut Vec<Vec<f32>>>,
+    ) {
+        self.insert_entry_recycling(
+            CacheEntry {
+                tokens: snap.tokens,
+                kv: snap.kv,
+                extra: snap.extra,
+            },
+            recycle,
+        );
+    }
+
+    /// Insert (or refresh) `tokens → (kv, extra)`.
+    pub fn insert_with_extra(
+        &mut self,
+        tokens: Vec<u32>,
+        kv: KvCacheState,
+        extra: Option<SessionExtraState>,
+    ) {
+        self.insert_entry_recycling(CacheEntry { tokens, kv, extra }, None);
+    }
+
+    fn insert_entry_recycling(
+        &mut self,
+        entry: CacheEntry,
+        mut recycle: Option<&mut Vec<Vec<f32>>>,
+    ) {
         debug_assert_eq!(
-            kv.past_len,
-            tokens.len(),
+            entry.kv.past_len,
+            entry.tokens.len(),
             "kv.past_len must equal tokens.len()"
         );
-        let entry = CacheEntry { tokens, kv };
-        let add = entry.kv_bytes();
+        let add = entry.total_bytes();
 
         // Replace an identical-prefix entry if present.
         if let Some(i) = self.entries.iter().position(|e| e.tokens == entry.tokens) {
-            self.bytes -= self.entries[i].kv_bytes();
+            self.bytes -= self.entries[i].total_bytes();
             self.bytes += add;
-            self.entries[i] = entry;
+            let old = std::mem::replace(&mut self.entries[i], entry);
+            if let Some(pool) = recycle.as_deref_mut() {
+                old.into_snapshot().recycle_buffers_into(pool);
+            }
             self.clock += 1;
             self.ticks[i] = self.clock;
-            self.evict_to_cap();
+            self.evict_to_cap(recycle);
             return;
         }
 
@@ -133,12 +237,12 @@ impl PromptCache {
         self.entries.push(entry);
         self.ticks.push(self.clock);
         self.bytes += add;
-        self.evict_to_cap();
+        self.evict_to_cap(recycle);
     }
 
     /// Drop least-recently-used entries until within `cap_bytes` (always
     /// keeps at least one entry if it alone exceeds the cap).
-    fn evict_to_cap(&mut self) {
+    fn evict_to_cap(&mut self, mut recycle: Option<&mut Vec<Vec<f32>>>) {
         while self.bytes > self.cap_bytes && self.entries.len() > 1 {
             // Find the LRU index.
             let lru = self
@@ -148,9 +252,12 @@ impl PromptCache {
                 .min_by_key(|(_, t)| **t)
                 .map(|(i, _)| i)
                 .unwrap();
-            self.bytes -= self.entries[lru].kv_bytes();
-            self.entries.remove(lru);
+            self.bytes -= self.entries[lru].total_bytes();
+            let gone = self.entries.remove(lru);
             self.ticks.remove(lru);
+            if let Some(pool) = recycle.as_deref_mut() {
+                gone.into_snapshot().recycle_buffers_into(pool);
+            }
         }
     }
 
@@ -250,6 +357,7 @@ pub fn load_entry(path: &Path, fingerprint: u64) -> std::io::Result<Option<Cache
             layers_k,
             layers_v,
         },
+        extra: None,
     }))
 }
 
@@ -318,6 +426,7 @@ mod tests {
         let entry = CacheEntry {
             tokens: vec![7, 8, 9],
             kv: kv(3, 0.42),
+            extra: None,
         };
         save_entry(&path, &entry, 0xABCD).unwrap();
         let back = load_entry(&path, 0xABCD)

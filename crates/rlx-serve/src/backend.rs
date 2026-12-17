@@ -18,7 +18,7 @@
 //! Anything more elaborate — a mesh router, a rlx-protocol staged backend, an
 //! upstream HTTP proxy — is just another `ModelBackend`.
 
-use crate::engine::{Engine, ModelCard};
+use crate::engine::{Engine, ModelCard, SpecMetricsSnapshot};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -32,6 +32,11 @@ pub trait ModelBackend: Send + Sync {
 
     /// The union of every served model's `/v1/models` cards.
     fn model_cards(&self) -> Vec<ModelCard>;
+
+    /// Aggregate speculative decoding metrics across served engines.
+    fn spec_metrics(&self) -> Vec<SpecMetricsSnapshot> {
+        Vec::new()
+    }
 }
 
 /// One engine serves every request, regardless of the `model` field. This is
@@ -51,6 +56,9 @@ impl ModelBackend for SingleBackend {
     }
     fn model_cards(&self) -> Vec<ModelCard> {
         self.0.model_cards()
+    }
+    fn spec_metrics(&self) -> Vec<SpecMetricsSnapshot> {
+        self.0.spec_metrics().into_iter().collect()
     }
 }
 
@@ -110,6 +118,12 @@ impl ModelBackend for RegistryBackend {
     }
     fn model_cards(&self) -> Vec<ModelCard> {
         self.engines.iter().flat_map(|e| e.model_cards()).collect()
+    }
+    fn spec_metrics(&self) -> Vec<SpecMetricsSnapshot> {
+        self.engines
+            .iter()
+            .filter_map(|e| e.spec_metrics())
+            .collect()
     }
 }
 
