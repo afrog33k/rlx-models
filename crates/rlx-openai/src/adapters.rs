@@ -81,11 +81,9 @@ pub mod inkling2 {
 pub mod qwen4exp {
     use anyhow::{Context, Result, bail};
     use rlx_qwen4exp::config::Qwen4ExpConfig;
-    use rlx_qwen4exp::dflash::{Qwen4DflashRunner, Qwen4DflashStats};
+    use rlx_qwen4exp::dflash::{DflashSchemaConstraint, Qwen4DflashRunner, Qwen4DflashStats};
     use rlx_qwen4exp::runner::Qwen4ExpRunner;
-    use rlx_qwen4exp::vision::{
-        ImageSpan, VisionEncodeOutput, VisionEncoder, ple_vision_token,
-    };
+    use rlx_qwen4exp::vision::{ImageSpan, VisionEncodeOutput, VisionEncoder, ple_vision_token};
     use rlx_qwen4exp::{QWEN4_BOS_TOKEN_ID, QWEN4_IM_END_TOKEN_ID};
     use rlx_runtime::LmRunner;
     use rlx_runtime::lm::SessionSnapshot;
@@ -473,6 +471,7 @@ pub mod qwen4exp {
             emit: &mut dyn FnMut(StreamItem) -> bool,
             run_fn: impl FnOnce(
                 &mut dyn FnMut(u32) -> bool,
+                Option<&mut DflashSchemaConstraint<'_>>,
             ) -> Result<(
                 Vec<u32>,
                 Qwen4DflashStats,
@@ -480,53 +479,67 @@ pub mod qwen4exp {
             )>,
         ) {
             let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
+            let mut detok_schema =
+                |id: u32| Ok(self.tokenizer.decode(&[id], false).unwrap_or_default());
+            let schema_stop_ids = if req.stop_ids.is_empty() {
+                self.eos_ids.clone()
+            } else {
+                req.stop_ids.clone()
+            };
+            let mut schema = req
+                .json_schema
+                .as_ref()
+                .map(|s| DflashSchemaConstraint::new(s, schema_stop_ids, &mut detok_schema));
             let mut emitted = String::new();
             let mut completion = 0usize;
             let mut finish = FinishReason::Length;
             let mut client_disconnected = false;
             let mut err_msg: Option<String> = None;
 
-            let res = run_fn(&mut |tok| {
-                if req.stop_ids.contains(&tok) {
-                    finish = FinishReason::Stop;
-                    return false;
-                }
-                let delta = match detok.push(tok) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        err_msg = Some(e.to_string());
+            let res = run_fn(
+                &mut |tok| {
+                    if req.stop_ids.contains(&tok) {
+                        finish = FinishReason::Stop;
                         return false;
                     }
-                };
-                completion += 1;
-                let candidate = format!("{emitted}{delta}");
-                if let Some(cut) = stop::first_stop(&candidate, &req.stop_strings) {
-                    let start = emitted.len().min(cut);
-                    let visible = &candidate[start..cut];
-                    if !visible.is_empty()
-                        && !emit(StreamItem::Token {
-                            id: tok,
-                            text: visible.to_string(),
-                            logprob: None,
-                        })
-                    {
+                    let delta = match detok.push(tok) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            err_msg = Some(e.to_string());
+                            return false;
+                        }
+                    };
+                    completion += 1;
+                    let candidate = format!("{emitted}{delta}");
+                    if let Some(cut) = stop::first_stop(&candidate, &req.stop_strings) {
+                        let start = emitted.len().min(cut);
+                        let visible = &candidate[start..cut];
+                        if !visible.is_empty()
+                            && !emit(StreamItem::Token {
+                                id: tok,
+                                text: visible.to_string(),
+                                logprob: None,
+                            })
+                        {
+                            client_disconnected = true;
+                            return false;
+                        }
+                        finish = FinishReason::Stop;
+                        return false;
+                    }
+                    if !emit(StreamItem::Token {
+                        id: tok,
+                        text: delta,
+                        logprob: None,
+                    }) {
                         client_disconnected = true;
                         return false;
                     }
-                    finish = FinishReason::Stop;
-                    return false;
-                }
-                if !emit(StreamItem::Token {
-                    id: tok,
-                    text: delta,
-                    logprob: None,
-                }) {
-                    client_disconnected = true;
-                    return false;
-                }
-                emitted = candidate;
-                true
-            });
+                    emitted = candidate;
+                    true
+                },
+                schema.as_mut(),
+            );
 
             if let Some(e) = err_msg {
                 emit(StreamItem::Error(e));
@@ -664,13 +677,7 @@ pub mod qwen4exp {
             tools: &[serde_json::Value],
             opts: &ChatTemplateOptions,
         ) -> Result<String> {
-            render_chat_template(
-                self.chat_template.as_ref(),
-                turns,
-                tools,
-                opts,
-                true,
-            )
+            render_chat_template(self.chat_template.as_ref(), turns, tools, opts, true)
         }
 
         fn run_vision(
@@ -688,7 +695,10 @@ pub mod qwen4exp {
                 let runner = self.runner.lock().expect("dflash runner mutex poisoned");
                 runner.config().clone()
             };
-            if self.imported_session.load(std::sync::atomic::Ordering::Acquire) {
+            if self
+                .imported_session
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
                 let rpos = runner.position();
                 if rpos > 0
@@ -703,27 +713,42 @@ pub mod qwen4exp {
                     let suffix = &prompt_ids[rpos..];
                     let n_prompt = prompt_ids.len();
                     let mut out_stats: Option<Qwen4DflashStats> = None;
-                    self.imported_session.store(false, std::sync::atomic::Ordering::Release);
-                    self.drive_dflash_stream(req, n_prompt, emit, |cb| {
-                        let (toks, stats) = runner.generate_greedy_continue(suffix, req.max_tokens, cb)?;
+                    self.imported_session
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    self.drive_dflash_stream(req, n_prompt, emit, |cb, schema| {
+                        let (toks, stats) = runner.generate_greedy_continue_constrained(
+                            suffix,
+                            req.max_tokens,
+                            schema,
+                            cb,
+                        )?;
                         out_stats = Some(stats.clone());
                         Ok((toks, stats, None))
                     });
                     if let Some(st) = out_stats {
                         eprintln!(
                             "[rlx-qwen4-vision] engine=dflash prompt_tok={} prefix_tok={} img_tok={} vit_ms=0.00 vit_hit=true kv_hit=true prefill_ms={:.2} draft_ms={:.2} verify_ms={:.2} al={:.2} total_ms={:.2}",
-                            n_prompt, rpos, img_tokens, st.prefill_ms, st.draft_ms, st.verify_ms, st.al, t_total.elapsed().as_secs_f64() * 1e3,
+                            n_prompt,
+                            rpos,
+                            img_tokens,
+                            st.prefill_ms,
+                            st.draft_ms,
+                            st.verify_ms,
+                            st.al,
+                            t_total.elapsed().as_secs_f64() * 1e3,
                         );
                     }
                     return Ok(());
                 }
             }
-            self.imported_session.store(false, std::sync::atomic::Ordering::Release);
+            self.imported_session
+                .store(false, std::sync::atomic::Ordering::Release);
             let t_vit = Instant::now();
             let (vit_hits_before, (prompt_ids, encoded, span_starts), vit_hits_after) = {
                 let mut vision = vision_mtx.lock().expect("vision pipeline mutex poisoned");
                 let h0 = vision.cache_stats().0;
-                let res = prepare_multimodal_inputs(&self.tokenizer, &cfg, prompt, images, &mut vision)?;
+                let res =
+                    prepare_multimodal_inputs(&self.tokenizer, &cfg, prompt, images, &mut vision)?;
                 let h1 = vision.cache_stats().0;
                 (h0, res, h1)
             };
@@ -736,7 +761,7 @@ pub mod qwen4exp {
             let n_prompt = prompt_ids.len();
             let mut kv_hit = false;
             let mut out_stats: Option<Qwen4DflashStats> = None;
-            self.drive_dflash_stream(req, n_prompt, emit, |cb| {
+            self.drive_dflash_stream(req, n_prompt, emit, |cb, schema| {
                 let (toks, stats) = if let Some(split) = split {
                     let prefix = &prompt_ids[..split];
                     let suffix = &prompt_ids[split..];
@@ -751,7 +776,12 @@ pub mod qwen4exp {
                         && runner.restore_session(&snap)
                     {
                         kv_hit = true;
-                        runner.generate_greedy_continue(suffix, req.max_tokens, cb)?
+                        runner.generate_greedy_continue_constrained(
+                            suffix,
+                            req.max_tokens,
+                            schema,
+                            cb,
+                        )?
                     } else {
                         if runner.position() > 0 {
                             runner.reset()?;
@@ -763,13 +793,24 @@ pub mod qwen4exp {
                                 .expect("dflash prefix_kv mutex poisoned")
                                 .insert(key, snap);
                         }
-                        runner.generate_greedy_continue(suffix, req.max_tokens, cb)?
+                        runner.generate_greedy_continue_constrained(
+                            suffix,
+                            req.max_tokens,
+                            schema,
+                            cb,
+                        )?
                     }
                 } else {
                     if runner.position() > 0 {
                         runner.reset()?;
                     }
-                    runner.generate_greedy_multimodal(&prompt_ids, &spans, req.max_tokens, cb)?
+                    runner.generate_greedy_multimodal_constrained(
+                        &prompt_ids,
+                        &spans,
+                        req.max_tokens,
+                        schema,
+                        cb,
+                    )?
                 };
                 out_stats = Some(stats.clone());
                 Ok((toks, stats, None))
@@ -809,16 +850,19 @@ pub mod qwen4exp {
             let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
             let n = runner.position();
             let can_continue = n > 0
-                && self.imported_session.load(std::sync::atomic::Ordering::Acquire)
+                && self
+                    .imported_session
+                    .load(std::sync::atomic::Ordering::Acquire)
                 && req.prompt_ids.len() > n
                 && runner.tokens() == &req.prompt_ids[..n];
-            self.imported_session.store(false, std::sync::atomic::Ordering::Release);
+            self.imported_session
+                .store(false, std::sync::atomic::Ordering::Release);
             let prompt_tokens = req.prompt_ids.len();
             if can_continue {
                 let suffix = &req.prompt_ids[n..];
-                self.drive_dflash_stream(req, prompt_tokens, emit, |cb| {
+                self.drive_dflash_stream(req, prompt_tokens, emit, |cb, schema| {
                     runner
-                        .generate_greedy_continue(suffix, req.max_tokens, cb)
+                        .generate_greedy_continue_constrained(suffix, req.max_tokens, schema, cb)
                         .map(|(t, s)| (t, s, None))
                 });
                 return;
@@ -830,8 +874,14 @@ pub mod qwen4exp {
                 return;
             }
             let capture_taps = self.tap_export_dir.is_some();
-            self.drive_dflash_stream(req, prompt_tokens, emit, |cb| {
-                runner.generate_greedy_with_taps(&req.prompt_ids, req.max_tokens, capture_taps, cb)
+            self.drive_dflash_stream(req, prompt_tokens, emit, |cb, schema| {
+                runner.generate_greedy_with_taps_constrained(
+                    &req.prompt_ids,
+                    req.max_tokens,
+                    capture_taps,
+                    schema,
+                    cb,
+                )
             });
         }
 
@@ -853,7 +903,8 @@ pub mod qwen4exp {
             if !runner.restore_session(&snap) {
                 anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
             }
-            self.imported_session.store(true, std::sync::atomic::Ordering::Release);
+            self.imported_session
+                .store(true, std::sync::atomic::Ordering::Release);
             Ok(SessionImportInfo {
                 model: self.model_id.clone(),
                 tokens: tokens_len,
@@ -1011,16 +1062,20 @@ pub mod qwen4exp {
             let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
             let n = runner.position();
             let can_continue = n > 0
-                && self.imported_session.load(std::sync::atomic::Ordering::Acquire)
+                && self
+                    .imported_session
+                    .load(std::sync::atomic::Ordering::Acquire)
                 && req.prompt_ids.len() > n
                 && runner.tokens() == &req.prompt_ids[..n];
-            self.imported_session.store(false, std::sync::atomic::Ordering::Release);
+            self.imported_session
+                .store(false, std::sync::atomic::Ordering::Release);
             let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
             let mut detok_fn = |id: u32| detok.push(id);
             if can_continue {
                 match runner.prefill_logits(&req.prompt_ids[n..]) {
                     Ok(logits) => {
-                        if let Err(e) = decode_loop(&mut *runner, req, logits, &mut detok_fn, emit) {
+                        if let Err(e) = decode_loop(&mut *runner, req, logits, &mut detok_fn, emit)
+                        {
                             emit(StreamItem::Error(e.to_string()));
                         }
                     }
@@ -1053,7 +1108,10 @@ pub mod qwen4exp {
                 let runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
                 runner.config().clone()
             };
-            if self.imported_session.load(std::sync::atomic::Ordering::Acquire) {
+            if self
+                .imported_session
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
                 let rpos = runner.position();
                 if rpos > 0
@@ -1065,7 +1123,8 @@ pub mod qwen4exp {
                         runner.tokens(),
                     )
                 {
-                    self.imported_session.store(false, std::sync::atomic::Ordering::Release);
+                    self.imported_session
+                        .store(false, std::sync::atomic::Ordering::Release);
                     let mut vision_req = req.clone();
                     let suffix = &prompt_ids[rpos..];
                     let n_prompt = prompt_ids.len();
@@ -1080,17 +1139,24 @@ pub mod qwen4exp {
                     let decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
                     eprintln!(
                         "[rlx-qwen4-vision] engine=ar prompt_tok={} prefix_tok={} img_tok={} vit_ms=0.00 vit_hit=true kv_hit=true prefill_ms={:.2} decode_ms={:.2} total_ms={:.2}",
-                        n_prompt, rpos, img_tokens, prefill_ms, decode_ms, t_total.elapsed().as_secs_f64() * 1e3,
+                        n_prompt,
+                        rpos,
+                        img_tokens,
+                        prefill_ms,
+                        decode_ms,
+                        t_total.elapsed().as_secs_f64() * 1e3,
                     );
                     return res;
                 }
             }
-            self.imported_session.store(false, std::sync::atomic::Ordering::Release);
+            self.imported_session
+                .store(false, std::sync::atomic::Ordering::Release);
             let t_vit = Instant::now();
             let (vit_hits_before, (prompt_ids, encoded, span_starts), vit_hits_after) = {
                 let mut vision = self.vision.lock().expect("vision pipeline mutex poisoned");
                 let h0 = vision.cache_stats().0;
-                let res = prepare_multimodal_inputs(&self.tokenizer, &cfg, prompt, images, &mut vision)?;
+                let res =
+                    prepare_multimodal_inputs(&self.tokenizer, &cfg, prompt, images, &mut vision)?;
                 let h1 = vision.cache_stats().0;
                 (h0, res, h1)
             };
@@ -1176,7 +1242,8 @@ pub mod qwen4exp {
             if !runner.restore_session(&snap) {
                 anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
             }
-            self.imported_session.store(true, std::sync::atomic::Ordering::Release);
+            self.imported_session
+                .store(true, std::sync::atomic::Ordering::Release);
             Ok(SessionImportInfo {
                 model: self.model_id.clone(),
                 tokens: tokens_len,
@@ -1460,9 +1527,14 @@ pub mod qwen4exp {
             let img = VisionImage::from_rgb(vec![42u8; 8 * 8 * 3], 8, 8).unwrap();
             let prompt = "hello<|vision_start|><|image_pad|><|vision_end|>world";
 
-            let (ids1, enc1, starts1) =
-                prepare_multimodal_inputs(&tok, &cfg, prompt, std::slice::from_ref(&img), &mut pipeline)
-                    .unwrap();
+            let (ids1, enc1, starts1) = prepare_multimodal_inputs(
+                &tok,
+                &cfg,
+                prompt,
+                std::slice::from_ref(&img),
+                &mut pipeline,
+            )
+            .unwrap();
             assert_eq!(pipeline.cache_stats(), (0, 1, 1));
             assert_eq!(enc1[0].n_tokens, 1);
             assert!(starts1.len() == 1);

@@ -34,8 +34,105 @@ use rlx_dflash::runner::{
 };
 use rlx_dflash::speculate::{SpecStats, accepted_prefix};
 use rlx_runtime::lm::{SessionExtraState, SessionSnapshot};
+use rlx_runtime::model::json_schema::{JsonSchema, SchemaPrefix};
 use rlx_runtime::spec_decode::SparseDist;
 use rlx_runtime::{CompiledGraph, search::argmax_u32};
+
+/// Incremental JSON schema constraint driver for [`Qwen4DflashRunner`].
+pub struct DflashSchemaConstraint<'a> {
+    pub prefix: SchemaPrefix,
+    pub stop_ids: Vec<u32>,
+    pub detok: &'a mut dyn FnMut(u32) -> Result<String>,
+}
+
+impl<'a> DflashSchemaConstraint<'a> {
+    pub fn new(
+        schema: &JsonSchema,
+        stop_ids: Vec<u32>,
+        detok: &'a mut dyn FnMut(u32) -> Result<String>,
+    ) -> Self {
+        Self {
+            prefix: schema.prefix(),
+            stop_ids,
+            detok,
+        }
+    }
+
+    pub fn is_stop(&self, id: u32) -> bool {
+        self.stop_ids.contains(&id)
+    }
+
+    /// Select the highest-scoring token allowed by `self.prefix` (or a stop
+    /// token once complete) and advance `self.prefix` with its piece.
+    pub fn select_and_advance(&mut self, logits: &[f32]) -> Result<u32> {
+        let best = argmax_u32(logits);
+        if self.prefix.complete() {
+            if self.is_stop(best) {
+                return Ok(best);
+            }
+            let best_stop = self
+                .stop_ids
+                .iter()
+                .copied()
+                .filter(|&id| (id as usize) < logits.len() && logits[id as usize].is_finite())
+                .max_by(|&a, &b| logits[a as usize].total_cmp(&logits[b as usize]));
+            if let Some(id) = best_stop {
+                return Ok(id);
+            }
+        } else {
+            let best_piece = (self.detok)(best)?;
+            if !best_piece.is_empty() {
+                let mut probe = self.prefix.clone();
+                if probe.feed_str(&best_piece) {
+                    self.prefix = probe;
+                    return Ok(best);
+                }
+            }
+        }
+
+        let mut ranked: Vec<u32> = (0..logits.len() as u32)
+            .filter(|&id| logits[id as usize].is_finite())
+            .collect();
+        if ranked.is_empty() {
+            return Ok(best);
+        }
+        let cmp_desc = |&a: &u32, &b: &u32| logits[b as usize].total_cmp(&logits[a as usize]);
+        let top_k = 64.min(ranked.len());
+        let (head, pivot, tail) = ranked.select_nth_unstable_by(top_k - 1, cmp_desc);
+        head.sort_unstable_by(cmp_desc);
+        for &id in head.iter() {
+            if let Some(chosen) = self.try_candidate(id)? {
+                return Ok(chosen);
+            }
+        }
+        if let Some(chosen) = self.try_candidate(*pivot)? {
+            return Ok(chosen);
+        }
+        tail.sort_unstable_by(cmp_desc);
+        for &id in tail.iter() {
+            if let Some(chosen) = self.try_candidate(id)? {
+                return Ok(chosen);
+            }
+        }
+        Ok(self.stop_ids.first().copied().unwrap_or(best))
+    }
+
+    fn try_candidate(&mut self, id: u32) -> Result<Option<u32>> {
+        if self.prefix.complete() {
+            return Ok(self.is_stop(id).then_some(id));
+        }
+        let piece = (self.detok)(id)?;
+        if piece.is_empty() {
+            return Ok(None);
+        }
+        let mut probe = self.prefix.clone();
+        if probe.feed_str(&piece) {
+            self.prefix = probe;
+            return Ok(Some(id));
+        }
+        Ok(None)
+    }
+}
 
 use crate::attention::KvQuantMode;
 use crate::config::{PleHash, Qwen4ExpConfig};
@@ -492,10 +589,7 @@ impl Qwen4DflashTarget {
             Some(pos_slice) => {
                 self.session
                     .record_mrope_positions(start_pos, &pos_slice[..real]);
-                let pad_base = pos_slice
-                    .last()
-                    .map(|p| p[0] + 1)
-                    .unwrap_or(self.mrope_pos);
+                let pad_base = pos_slice.last().map(|p| p[0] + 1).unwrap_or(self.mrope_pos);
                 for (i, pos_slot) in self.verify_pos[..active_chunk].iter_mut().enumerate() {
                     *pos_slot = if i < real {
                         pos_slice[i]
@@ -616,7 +710,7 @@ impl Qwen4DflashTarget {
         &mut self,
         prompt: &[u32],
         keep_tail_rows: Option<usize>,
-    ) -> Result<(TargetStep, usize)> {
+    ) -> Result<(TargetStep, usize, Option<Vec<f32>>)> {
         self.prefill_batch_impl(prompt, None, None, None, None, keep_tail_rows)
     }
 
@@ -628,7 +722,7 @@ impl Qwen4DflashTarget {
         sections_all: Option<&[[usize; 4]]>,
         next_mrope_pos: Option<usize>,
         keep_tail_rows: Option<usize>,
-    ) -> Result<(TargetStep, usize)> {
+    ) -> Result<(TargetStep, usize, Option<Vec<f32>>)> {
         if prompt.is_empty() {
             bail!("qwen4exp(dflash): prefill requires non-empty prompt");
         }
@@ -707,7 +801,8 @@ impl Qwen4DflashTarget {
                         hnames.push(self.names.idx_tail[ai].as_str());
                     }
                 }
-                if !hnames.is_empty() && !prefill_graph.copy_gpu_handles_from(&self.verify, &hnames) {
+                if !hnames.is_empty() && !prefill_graph.copy_gpu_handles_from(&self.verify, &hnames)
+                {
                     self.prefill = Some((prefill_graph, prefill_layout, chunk));
                     bail!("qwen4exp(dflash): D2D sync verify -> prefill QSA/KV handles failed");
                 }
@@ -727,10 +822,8 @@ impl Qwen4DflashTarget {
                         Some(sec_all) => {
                             let sec_slice = &sec_all[at..at + real];
                             self.session.record_mrope_positions(pos, sec_slice);
-                            let pad_base = sec_slice
-                                .last()
-                                .map(|p| p[0] + 1)
-                                .unwrap_or(self.mrope_pos);
+                            let pad_base =
+                                sec_slice.last().map(|p| p[0] + 1).unwrap_or(self.mrope_pos);
                             (0..chunk)
                                 .map(|i| {
                                     if i < real {
@@ -913,20 +1006,15 @@ impl Qwen4DflashTarget {
                 taps: all_taps,
             },
             keep_start,
+            (!last_logits.is_empty()).then_some(last_logits),
         ))
     }
-}
 
-impl DflashTarget for Qwen4DflashTarget {
-    fn tap_dim(&self) -> usize {
-        self.tap_width
-    }
-
-    fn prefill(&mut self, prompt: &[u32]) -> Result<TargetStep> {
-        Ok(self.prefill_impl(prompt, None)?.0)
-    }
-
-    fn step(&mut self, anchor: u32, draft: &[u32]) -> Result<TargetStep> {
+    fn step_with_logits(
+        &mut self,
+        anchor: u32,
+        draft: &[u32],
+    ) -> Result<(TargetStep, Option<Vec<f32>>)> {
         let t0 = Instant::now();
         let mut batch = Vec::with_capacity(1 + draft.len());
         batch.push(anchor);
@@ -947,12 +1035,30 @@ impl DflashTarget for Qwen4DflashTarget {
             });
         }
         let need_taps = batch.len() * self.tap_width;
+        let raw_logits = (!argmax_logits).then(|| logits_or_toks[..batch.len() * vocab].to_vec());
         self.verify_ms += t0.elapsed().as_secs_f64() * 1e3;
         self.last_step = Some((start_pos, batch));
-        Ok(TargetStep {
-            dists,
-            taps: taps[..need_taps].to_vec(),
-        })
+        Ok((
+            TargetStep {
+                dists,
+                taps: taps[..need_taps].to_vec(),
+            },
+            raw_logits,
+        ))
+    }
+}
+
+impl DflashTarget for Qwen4DflashTarget {
+    fn tap_dim(&self) -> usize {
+        self.tap_width
+    }
+
+    fn prefill(&mut self, prompt: &[u32]) -> Result<TargetStep> {
+        Ok(self.prefill_impl(prompt, None)?.0)
+    }
+
+    fn step(&mut self, anchor: u32, draft: &[u32]) -> Result<TargetStep> {
+        Ok(self.step_with_logits(anchor, draft)?.0)
     }
 
     fn rollback(&mut self, keep: usize) -> Result<()> {
@@ -1916,7 +2022,38 @@ impl Qwen4DflashRunner {
         Qwen4DflashStats,
         Option<crate::tap_export::ExportedTaps>,
     )> {
-        self.generate_greedy_with_taps_inner(prompt_ids, None, n_new, capture_taps, false, on_token)
+        self.generate_greedy_with_taps_inner(
+            prompt_ids,
+            None,
+            n_new,
+            capture_taps,
+            false,
+            None,
+            on_token,
+        )
+    }
+
+    pub fn generate_greedy_with_taps_constrained(
+        &mut self,
+        prompt_ids: &[u32],
+        n_new: usize,
+        capture_taps: bool,
+        schema: Option<&mut DflashSchemaConstraint<'_>>,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(
+        Vec<u32>,
+        Qwen4DflashStats,
+        Option<crate::tap_export::ExportedTaps>,
+    )> {
+        self.generate_greedy_with_taps_inner(
+            prompt_ids,
+            None,
+            n_new,
+            capture_taps,
+            false,
+            schema,
+            on_token,
+        )
     }
 
     /// Prefill `prefix_ids` with `images` into both target and drafter without
@@ -1947,7 +2084,7 @@ impl Qwen4DflashRunner {
             self.target.mrope_pos,
         )?;
         self.drafter.reset();
-        let (pre, skipped_taps) = self.target.prefill_batch_impl(
+        let (pre, skipped_taps, _) = self.target.prefill_batch_impl(
             prefix_ids,
             Some(&batch.inputs_embeds),
             Some(&batch.ple_token_ids),
@@ -1962,7 +2099,9 @@ impl Qwen4DflashRunner {
         let mut verbatim_ids = prefix_ids.to_vec();
         for span in images {
             let start = span.start.min(verbatim_ids.len());
-            let end = start.saturating_add(span.n_tokens()).min(verbatim_ids.len());
+            let end = start
+                .saturating_add(span.n_tokens())
+                .min(verbatim_ids.len());
             verbatim_ids[start..end].fill(u32::MAX);
         }
         self.drafter.record_history(&verbatim_ids);
@@ -1978,13 +2117,18 @@ impl Qwen4DflashRunner {
         n_new: usize,
         on_token: impl FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, Qwen4DflashStats)> {
+        self.generate_greedy_continue_constrained(suffix_ids, n_new, None, on_token)
+    }
+
+    pub fn generate_greedy_continue_constrained(
+        &mut self,
+        suffix_ids: &[u32],
+        n_new: usize,
+        schema: Option<&mut DflashSchemaConstraint<'_>>,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, Qwen4DflashStats)> {
         let (out, stats, _) = self.generate_greedy_with_taps_inner(
-            suffix_ids,
-            None,
-            n_new,
-            false,
-            true,
-            on_token,
+            suffix_ids, None, n_new, false, true, schema, on_token,
         )?;
         Ok((out, stats))
     }
@@ -2000,12 +2144,28 @@ impl Qwen4DflashRunner {
         n_new: usize,
         on_token: impl FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, Qwen4DflashStats)> {
+        self.generate_greedy_multimodal_constrained(prompt_ids, images, n_new, None, on_token)
+    }
+
+    #[cfg(feature = "vision")]
+    pub fn generate_greedy_multimodal_constrained(
+        &mut self,
+        prompt_ids: &[u32],
+        images: &[crate::vision::ImageSpan<'_>],
+        n_new: usize,
+        schema: Option<&mut DflashSchemaConstraint<'_>>,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, Qwen4DflashStats)> {
         if images.is_empty() {
-            return self.generate_greedy(prompt_ids, n_new, on_token);
+            let (out, stats, _) = self.generate_greedy_with_taps_inner(
+                prompt_ids, None, n_new, false, false, schema, on_token,
+            )?;
+            return Ok((out, stats));
         }
         if n_new == 0 {
-            let (out, stats, _) =
-                self.generate_greedy_with_taps_inner(prompt_ids, None, 0, false, false, on_token)?;
+            let (out, stats, _) = self.generate_greedy_with_taps_inner(
+                prompt_ids, None, 0, false, false, schema, on_token,
+            )?;
             return Ok((out, stats));
         }
         let embed_table = self.target.embed_host.as_deref().ok_or_else(|| {
@@ -2033,11 +2193,13 @@ impl Qwen4DflashRunner {
             n_new,
             false,
             false,
+            schema,
             on_token,
         )?;
         Ok((out, stats))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_greedy_with_taps_inner(
         &mut self,
         prompt_ids: &[u32],
@@ -2045,6 +2207,7 @@ impl Qwen4DflashRunner {
         n_new: usize,
         capture_taps: bool,
         continue_from_live: bool,
+        mut schema: Option<&mut DflashSchemaConstraint<'_>>,
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<(
         Vec<u32>,
@@ -2082,7 +2245,7 @@ impl Qwen4DflashRunner {
         } else {
             self.target.dflash_window
         };
-        let (pre, skipped_taps) = match multimodal.as_ref() {
+        let (pre, skipped_taps, pre_logits) = match multimodal.as_ref() {
             Some(mm) => self.target.prefill_batch_impl(
                 prompt_ids,
                 Some(mm.inputs_embeds),
@@ -2093,11 +2256,19 @@ impl Qwen4DflashRunner {
             )?,
             None => self.target.prefill_impl(prompt_ids, keep_rows)?,
         };
-        let mut anchor = pre
-            .dists
-            .last()
-            .and_then(|d| d.ids.first().copied())
-            .context("qwen4exp(dflash): prefill returned no first token")?;
+        let mut anchor = match schema.as_deref_mut() {
+            Some(sc) => {
+                let logits = pre_logits.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("qwen4exp(dflash): json_schema requires full prefill logits")
+                })?;
+                sc.select_and_advance(logits)?
+            }
+            None => pre
+                .dists
+                .last()
+                .and_then(|d| d.ids.first().copied())
+                .context("qwen4exp(dflash): prefill returned no first token")?,
+        };
 
         let tap_dim = self.target.tap_dim();
         let hidden = self.target.cfg.hidden_size;
@@ -2227,14 +2398,43 @@ impl Qwen4DflashRunner {
                 self.target.prefetch_ple(&vtoks);
             }
 
-            let step = self.target.step(anchor, &draft)?;
-            let target_argmax: Vec<u32> = step
-                .dists
-                .iter()
-                .map(|d| *d.ids.first().unwrap_or(&0))
-                .collect();
-            let accepted = accepted_prefix(&draft, &target_argmax);
-            let bonus = target_argmax[accepted];
+            let (step, verify_logits) = self.target.step_with_logits(anchor, &draft)?;
+            let (accepted, bonus) = if let Some(sc) = schema.as_deref_mut() {
+                let raw = verify_logits.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "qwen4exp(dflash): json_schema verify requires full target logits"
+                    )
+                })?;
+                let mut acc = 0usize;
+                let mut bon = None;
+                for (i, &dtok) in draft.iter().enumerate() {
+                    let row_logits = &raw[i * vocab_size..(i + 1) * vocab_size];
+                    let chosen = sc.select_and_advance(row_logits)?;
+                    if chosen == dtok && !sc.is_stop(chosen) {
+                        acc += 1;
+                    } else {
+                        bon = Some(chosen);
+                        break;
+                    }
+                }
+                let final_bonus = match bon {
+                    Some(b) => b,
+                    None => {
+                        let bonus_row =
+                            &raw[draft.len() * vocab_size..(draft.len() + 1) * vocab_size];
+                        sc.select_and_advance(bonus_row)?
+                    }
+                };
+                (acc, final_bonus)
+            } else {
+                let target_argmax: Vec<u32> = step
+                    .dists
+                    .iter()
+                    .map(|d| *d.ids.first().unwrap_or(&0))
+                    .collect();
+                let acc = accepted_prefix(&draft, &target_argmax);
+                (acc, target_argmax[acc])
+            };
             self.target.rollback(accepted)?;
 
             let inject_rows = accepted + 1;
@@ -2307,7 +2507,8 @@ impl Qwen4DflashRunner {
 
 #[cfg(test)]
 mod tests {
-    use super::qwen4_dflash_burst_enabled;
+    use super::{DflashSchemaConstraint, qwen4_dflash_burst_enabled};
+    use rlx_runtime::model::json_schema::JsonSchema;
 
     #[test]
     fn qwen4_dflash_burst_defaults_off_and_respects_overrides() {
@@ -2317,5 +2518,53 @@ mod tests {
         assert!(qwen4_dflash_burst_enabled(Some("true"), None));
         assert!(!qwen4_dflash_burst_enabled(Some("1"), Some("1")));
         assert!(qwen4_dflash_burst_enabled(Some("1"), Some("0")));
+    }
+
+    #[test]
+    fn dflash_schema_constraint_enforces_compact_json_and_stops() {
+        let raw_schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "a": {"type": "string", "enum": ["click", "wait"]},
+                "x": {"type": "integer", "minimum": 0, "maximum": 1000}
+            },
+            "required": ["a"]
+        });
+        let schema = JsonSchema::compile(&raw_schema).expect("compile compact action schema");
+        let vocab = [
+            "Sure!",      // 0 (invalid prose, highest raw logit)
+            "{\"a\":\"",  // 1
+            "click",      // 2
+            "\",\"x\":",  // 3
+            "123",        // 4
+            "}",          // 5
+            "\n  ",       // 6 (valid whitespace mid-object unless lower-scored than 1)
+            "<|im_end|>", // 7 (stop id)
+        ];
+        let mut detok = |id: u32| Ok(vocab[id as usize].to_string());
+        let mut sc = DflashSchemaConstraint::new(&schema, vec![7], &mut detok);
+
+        // Step 0: argmax points to prose (0), schema must reject 0 and select 1 (`{"a":"`).
+        let step0 = [100.0, 9.0, -5.0, -5.0, -5.0, -5.0, -5.0, 1.0];
+        let t0 = sc.select_and_advance(&step0).expect("step0");
+        assert_eq!(t0, 1);
+
+        // Step 1..4: complete `{"a":"click","x":123}`.
+        let step1 = [50.0, -5.0, 8.0, -5.0, -5.0, -5.0, -5.0, 1.0];
+        assert_eq!(sc.select_and_advance(&step1).expect("step1"), 2);
+        let step2 = [50.0, -5.0, -5.0, 7.0, -5.0, -5.0, -5.0, 1.0];
+        assert_eq!(sc.select_and_advance(&step2).expect("step2"), 3);
+        let step3 = [50.0, -5.0, -5.0, -5.0, 6.0, -5.0, -5.0, 1.0];
+        assert_eq!(sc.select_and_advance(&step3).expect("step3"), 4);
+        let step4 = [50.0, -5.0, -5.0, -5.0, -5.0, 5.0, -5.0, 1.0];
+        assert_eq!(sc.select_and_advance(&step4).expect("step4"), 5);
+
+        assert!(sc.prefix.complete(), "JSON should be complete after '}}'");
+        // Step 5: once complete, non-stop argmax must be overridden by stop_id (7).
+        let step5 = [99.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 1.0];
+        let t5 = sc.select_and_advance(&step5).expect("step5");
+        assert_eq!(t5, 7);
+        assert!(sc.is_stop(t5));
     }
 }
