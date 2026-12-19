@@ -624,6 +624,7 @@ pub mod qwen4exp {
         runner: Mutex<Qwen4DflashRunner>,
         vision: Option<Mutex<Qwen4VisionPipeline>>,
         prefix_kv: Mutex<VisionPrefixCache>,
+        text_prefix_kv: Mutex<VisionPrefixCache>,
         model_id: String,
         eos_ids: Vec<u32>,
         tokenizer: TokenizerHandle,
@@ -650,6 +651,7 @@ pub mod qwen4exp {
                 runner: Mutex::new(runner),
                 vision: None,
                 prefix_kv: Mutex::new(VisionPrefixCache::new(VISION_KV_CACHE_CAP)),
+                text_prefix_kv: Mutex::new(VisionPrefixCache::new(VISION_KV_CACHE_CAP)),
                 model_id,
                 eos_ids,
                 tokenizer,
@@ -1092,6 +1094,22 @@ pub mod qwen4exp {
                 });
                 return;
             }
+            let cached = self
+                .text_prefix_kv
+                .lock()
+                .expect("dflash text_prefix_kv mutex poisoned")
+                .find_longest(&req.prompt_ids, &[]);
+            if let Some((from, snap)) = cached
+                && runner.restore_session(&snap)
+            {
+                let suffix = &req.prompt_ids[from..];
+                self.drive_dflash_stream(req, prompt_tokens, emit, |cb, schema| {
+                    runner
+                        .generate_greedy_continue_constrained(suffix, req.max_tokens, schema, cb)
+                        .map(|(t, s)| (t, s, None))
+                });
+                return;
+            }
             if n > 0
                 && let Err(e) = runner.reset()
             {
@@ -1128,8 +1146,13 @@ pub mod qwen4exp {
             if !runner.restore_session(&snap) {
                 anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
             }
+            drop(runner);
             self.imported_session
                 .store(true, std::sync::atomic::Ordering::Release);
+            self.text_prefix_kv
+                .lock()
+                .expect("dflash text_prefix_kv mutex poisoned")
+                .insert(snap.tokens.clone(), Vec::new(), snap);
             Ok(SessionImportInfo {
                 model: self.model_id.clone(),
                 tokens: tokens_len,
@@ -2168,6 +2191,40 @@ pub mod qwen4exp {
             assert_eq!(eng.prefix_kv_stats(), (2, 1, 2));
             let want3 = run_vis(&oracle, p3, &[img1, img2]);
             assert_eq!(got3, want3);
+        }
+
+        #[test]
+        fn dflash_text_prefix_kv_matches_longest_and_rejects_short_or_mismatched() {
+            let mut cache = VisionPrefixCache::new(VISION_KV_CACHE_CAP);
+            let make_snap = |tokens: Vec<u32>| {
+                SessionSnapshot::new(
+                    rlx_runtime::kv_cache::LayerKvCache {
+                        past_len: tokens.len(),
+                        layers_k: Vec::new(),
+                        layers_v: Vec::new(),
+                        layers_kv_base: Vec::new(),
+                    },
+                    tokens,
+                )
+            };
+            let p_short = vec![10, 20, 30];
+            let p_long = vec![10, 20, 30, 40, 50];
+            cache.insert(p_short.clone(), Vec::new(), make_snap(p_short.clone()));
+            cache.insert(p_long.clone(), Vec::new(), make_snap(p_long.clone()));
+
+            // Exact equality (no suffix tokens remaining) must miss.
+            assert!(cache.find_longest(&p_long, &[]).is_some()); // matches p_short (len 3 < 5)
+            assert_eq!(cache.find_longest(&p_short, &[]).map(|h| h.0), None);
+
+            // Diverging suffix on longer prefix hits p_long at 5.
+            let steady = vec![10, 20, 30, 40, 50, 99, 100];
+            let (from, snap) = cache.find_longest(&steady, &[]).expect("hit p_long");
+            assert_eq!(from, 5);
+            assert_eq!(snap.tokens, p_long);
+
+            // Prefix mismatch must miss cleanly.
+            let mismatch = vec![10, 20, 99, 40, 50, 60];
+            assert!(cache.find_longest(&mismatch, &[]).is_none());
         }
     }
 }
