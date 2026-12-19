@@ -745,7 +745,23 @@ impl Qwen4DflashTarget {
         let mut last_logits = Vec::new();
 
         let mut first_tok = 0u32;
-        if let Some((mut prefill_graph, prefill_layout, chunk)) = self.prefill.take() {
+        let short_min = rlx_ir::env::var("RLX_DFLASH_PREFILL_MIN_LEN")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(64);
+        let mut verify_from = 0usize;
+        if prompt.len() > short_min
+            && let Some((mut prefill_graph, prefill_layout, chunk)) = self.prefill.take()
+        {
+            let rem = if prompt.len() > chunk {
+                prompt.len() % chunk
+            } else {
+                0
+            };
+            let prefill_end = if rem > 0 && rem <= short_min {
+                prompt.len() - rem
+            } else {
+                prompt.len()
+            };
             let taps_idx = prefill_layout
                 .taps_out_index
                 .context("qwen4exp(dflash): prefill graph missing taps output")?;
@@ -809,8 +825,8 @@ impl Qwen4DflashTarget {
             }
             let res: Result<()> = (|| {
                 let mut at = 0usize;
-                while at < prompt.len() {
-                    let real = (prompt.len() - at).min(chunk);
+                while at < prefill_end {
+                    let real = (prefill_end - at).min(chunk);
                     let mut toks = vec![self.cfg.ple_eos_token_id; chunk];
                     match ple_tokens_all {
                         Some(ple_src) => toks[..real].copy_from_slice(&ple_src[at..at + real]),
@@ -915,7 +931,9 @@ impl Qwen4DflashTarget {
                     }
                     at += real;
                 }
-                if let Some(next_m) = next_mrope_pos {
+                if prefill_end == prompt.len()
+                    && let Some(next_m) = next_mrope_pos
+                {
                     self.mrope_pos = next_m;
                     self.session
                         .set_mrope_delta(self.consumed.saturating_sub(self.mrope_pos));
@@ -961,12 +979,23 @@ impl Qwen4DflashTarget {
                 .set_chunk(self.verify_layout.clone(), self.block_size)?;
             self.handles_bound = false;
             self.bind_resident_handles()?;
-            first_tok = argmax_u32(&last_logits);
-        } else {
+            if prefill_end == prompt.len() {
+                first_tok = argmax_u32(&last_logits);
+                verify_from = prompt.len();
+            } else {
+                verify_from = prefill_end;
+            }
+        }
+        if verify_from < prompt.len() {
             let hidden = self.cfg.hidden_size;
-            let mut at = 0usize;
+            let verify_step = self
+                .burst_verify
+                .as_ref()
+                .map(|(_, _, c)| *c)
+                .unwrap_or(self.block_size);
+            let mut at = verify_from;
             while at < prompt.len() {
-                let real = (prompt.len() - at).min(self.block_size);
+                let real = (prompt.len() - at).min(verify_step);
                 let batch = &prompt[at..at + real];
                 let start_pos = self.session.position();
                 let ple_slice = ple_tokens_all.map(|p| &p[at..at + real]);
