@@ -398,6 +398,25 @@ impl VerifyCostModel {
         )
     }
 
+    /// Hardware-calibrated preset for Apple M2 Ultra (60 GPU cores, 800 GB/s,
+    /// Metal 3.2, UD-IQ4_XS + DFlash2: `m=1 ~6.3ms`, `m=4 ~25.0ms`, `m=8 ~41.0ms`).
+    pub fn m2_ultra() -> Self {
+        const C0_BASE: f32 = 6.32;
+        let mut model = Self::from_anchors(
+            &[
+                (1, 1.00),
+                (2, 2.85),
+                (4, 3.96),
+                (8, 6.49),
+                (12, 8.60),
+                (16, 10.60),
+            ],
+            0.80,
+        );
+        model.c0_base_ms = C0_BASE;
+        model
+    }
+
     /// Hardware-calibrated preset for AMD Strix Halo (`gfx1151`), using
     /// Ciru-CROWN's piecewise verify model (`dflash_selector.loom`):
     /// - `M=1` (`w=0`): `c0_base = 22.52` ms
@@ -444,6 +463,8 @@ impl VerifyCostModel {
                 let s = raw.trim().to_ascii_lowercase();
                 if s == "strix_halo" || s == "strix" || s == "gfx1151" {
                     Self::strix_halo()
+                } else if s == "m2_ultra" || s == "m2u" {
+                    Self::m2_ultra()
                 } else if s == "r9700" || s == "gfx1201" {
                     Self::r9700()
                 } else {

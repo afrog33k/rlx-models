@@ -168,6 +168,82 @@ pub struct Qwen4DflashStats {
     pub capture_layers: Vec<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyBucket {
+    Slim,
+    Base,
+    Burst,
+}
+
+#[derive(Debug, Clone)]
+struct AdaptiveVerifyController {
+    enabled: bool,
+    ema_accept: f64,
+    prefer_slim: bool,
+    low_streak: usize,
+    full_streak: usize,
+    probe_countdown: usize,
+}
+
+impl AdaptiveVerifyController {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ema_accept: 6.0,
+            prefer_slim: false,
+            low_streak: 0,
+            full_streak: 0,
+            probe_countdown: 0,
+        }
+    }
+
+    fn draft_cap(&self, base_block: usize) -> usize {
+        if self.enabled && self.prefer_slim && self.probe_countdown > 0 {
+            3usize.min(base_block.saturating_sub(1))
+        } else {
+            base_block.saturating_sub(1)
+        }
+    }
+
+    fn record(&mut self, drafted: usize, accepted: usize) {
+        if !self.enabled || drafted == 0 {
+            return;
+        }
+        self.ema_accept = 0.7 * self.ema_accept + 0.3 * (accepted as f64);
+        if self.prefer_slim {
+            if self.probe_countdown == 0 {
+                if accepted >= 4 {
+                    self.prefer_slim = false;
+                    self.low_streak = 0;
+                    self.full_streak = 0;
+                } else {
+                    self.probe_countdown = 6;
+                }
+            } else if drafted <= 3 && accepted == drafted {
+                self.full_streak += 1;
+                if self.full_streak >= 2 {
+                    self.prefer_slim = false;
+                    self.low_streak = 0;
+                    self.full_streak = 0;
+                    self.probe_countdown = 0;
+                }
+            } else {
+                self.full_streak = 0;
+                self.probe_countdown = self.probe_countdown.saturating_sub(1);
+            }
+        } else if self.ema_accept < 3.2 && accepted < 4 {
+            self.low_streak += 1;
+            if self.low_streak >= 2 {
+                self.prefer_slim = true;
+                self.probe_countdown = 6;
+                self.full_streak = 0;
+            }
+        } else {
+            self.low_streak = 0;
+        }
+    }
+}
+
 struct Qwen4DflashTarget {
     cfg: Qwen4ExpConfig,
     cap: usize,
@@ -177,8 +253,9 @@ struct Qwen4DflashTarget {
     session: DecodeSession,
     verify: CompiledGraph,
     verify_layout: DecodeLayout,
+    slim_verify: Option<(CompiledGraph, DecodeLayout, usize)>,
     burst_verify: Option<(CompiledGraph, DecodeLayout, usize)>,
-    active_verify_is_burst: bool,
+    active_verify_bucket: VerifyBucket,
     resident_handle_names: Vec<String>,
     prefill: Option<(CompiledGraph, DecodeLayout, usize)>,
     prefill_tail: Option<(CompiledGraph, DecodeLayout, usize)>,
@@ -265,6 +342,10 @@ impl Qwen4DflashTarget {
                     for hn in kv_names {
                         if !self.verify.prepare_resident_gpu_handle(hn)
                             || self
+                                .slim_verify
+                                .as_mut()
+                                .is_some_and(|(sv, _, _)| !sv.prepare_resident_gpu_handle(hn))
+                            || self
                                 .burst_verify
                                 .as_mut()
                                 .is_some_and(|(bv, _, _)| !bv.prepare_resident_gpu_handle(hn))
@@ -278,6 +359,10 @@ impl Qwen4DflashTarget {
                             self.names.idx_tail[ai].as_str(),
                         ] {
                             if !self.verify.prepare_resident_gpu_handle(hn)
+                                || self
+                                    .slim_verify
+                                    .as_mut()
+                                    .is_some_and(|(sv, _, _)| !sv.prepare_resident_gpu_handle(hn))
                                 || self
                                     .burst_verify
                                     .as_mut()
@@ -297,6 +382,12 @@ impl Qwen4DflashTarget {
                     || !self.verify.bind_gpu_handle(&self.names.attn[ai][1], v_buf)
                 {
                     bail!("qwen4exp(dflash): resident KV handle binding failed on layer {ai}");
+                }
+                if let Some((s_verify, _, _)) = self.slim_verify.as_mut()
+                    && (!s_verify.bind_gpu_handle(&self.names.attn[ai][0], k_buf)
+                        || !s_verify.bind_gpu_handle(&self.names.attn[ai][1], v_buf))
+                {
+                    bail!("qwen4exp(dflash): slim resident KV handle binding failed on layer {ai}");
                 }
                 if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
                     && (!b_verify.bind_gpu_handle(&self.names.attn[ai][0], k_buf)
@@ -332,6 +423,16 @@ impl Qwen4DflashTarget {
                         "qwen4exp(dflash): resident lazy-ring GDN handle binding failed on linear layer {gi}"
                     );
                 }
+                if let Some((s_verify, _, _)) = self.slim_verify.as_mut()
+                    && (!s_verify.bind_gpu_handle(&self.names.gdn[gi][0], &conv_ring)
+                        || !s_verify
+                            .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi))
+                        || !s_verify.bind_gpu_handle(&self.names.gdn_ring[gi], &gdn_ring))
+                {
+                    bail!(
+                        "qwen4exp(dflash): slim lazy-ring GDN handle binding failed on linear layer {gi}"
+                    );
+                }
                 if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
                     && (!b_verify.bind_gpu_handle(&self.names.gdn[gi][0], &conv_ring)
                         || !b_verify
@@ -354,6 +455,16 @@ impl Qwen4DflashTarget {
                         "qwen4exp(dflash): resident GDN handle binding failed on linear layer {gi}"
                     );
                 }
+                if let Some((s_verify, _, _)) = self.slim_verify.as_mut()
+                    && (!s_verify
+                        .bind_gpu_handle(&self.names.gdn[gi][0], self.session.gdn_conv(gi))
+                        || !s_verify
+                            .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi)))
+                {
+                    bail!(
+                        "qwen4exp(dflash): slim resident GDN handle binding failed on linear layer {gi}"
+                    );
+                }
                 if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
                     && (!b_verify
                         .bind_gpu_handle(&self.names.gdn[gi][0], self.session.gdn_conv(gi))
@@ -373,6 +484,13 @@ impl Qwen4DflashTarget {
             {
                 bail!("qwen4exp(dflash): resident PLE handle binding failed on PLE layer {pi}");
             }
+            if let Some((s_verify, _, _)) = self.slim_verify.as_mut()
+                && !s_verify.bind_gpu_handle(&self.names.ple[pi], self.session.ple_conv(pi))
+            {
+                bail!(
+                    "qwen4exp(dflash): slim resident PLE handle binding failed on PLE layer {pi}"
+                );
+            }
             if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
                 && !b_verify.bind_gpu_handle(&self.names.ple[pi], self.session.ple_conv(pi))
             {
@@ -385,50 +503,101 @@ impl Qwen4DflashTarget {
         Ok(())
     }
 
-    fn switch_verify_mode(&mut self, use_burst: bool) -> Result<()> {
-        if use_burst == self.active_verify_is_burst {
+    fn switch_verify_bucket(&mut self, target_bucket: VerifyBucket) -> Result<()> {
+        if target_bucket == self.active_verify_bucket {
             return Ok(());
         }
-        let Some((b_verify, b_layout, b_chunk)) = self.burst_verify.as_mut() else {
-            return Ok(());
-        };
+        match target_bucket {
+            VerifyBucket::Slim if self.slim_verify.is_none() => return Ok(()),
+            VerifyBucket::Burst if self.burst_verify.is_none() => return Ok(()),
+            _ => {}
+        }
         let names: Vec<&str> = self
             .resident_handle_names
             .iter()
             .map(String::as_str)
             .collect();
-        let (ok, new_layout, new_chunk) = if use_burst {
-            (
-                b_verify.copy_gpu_handles_from(&self.verify, &names),
-                b_layout.clone(),
-                *b_chunk,
-            )
-        } else {
-            (
-                self.verify.copy_gpu_handles_from(b_verify, &names),
-                self.verify_layout.clone(),
-                self.block_size,
-            )
+        let src_bucket = self.active_verify_bucket;
+        let (ok, new_layout, new_chunk) = match (src_bucket, target_bucket) {
+            (VerifyBucket::Base, VerifyBucket::Burst) => {
+                let (b_verify, b_layout, b_chunk) = self.burst_verify.as_mut().unwrap();
+                (
+                    b_verify.copy_gpu_handles_from(&self.verify, &names),
+                    b_layout.clone(),
+                    *b_chunk,
+                )
+            }
+            (VerifyBucket::Burst, VerifyBucket::Base) => {
+                let (b_verify, _, _) = self.burst_verify.as_ref().unwrap();
+                (
+                    self.verify.copy_gpu_handles_from(b_verify, &names),
+                    self.verify_layout.clone(),
+                    self.block_size,
+                )
+            }
+            (VerifyBucket::Base, VerifyBucket::Slim) => {
+                let (s_verify, s_layout, s_chunk) = self.slim_verify.as_mut().unwrap();
+                (
+                    s_verify.copy_gpu_handles_from(&self.verify, &names),
+                    s_layout.clone(),
+                    *s_chunk,
+                )
+            }
+            (VerifyBucket::Slim, VerifyBucket::Base) => {
+                let (s_verify, _, _) = self.slim_verify.as_ref().unwrap();
+                (
+                    self.verify.copy_gpu_handles_from(s_verify, &names),
+                    self.verify_layout.clone(),
+                    self.block_size,
+                )
+            }
+            (VerifyBucket::Slim, VerifyBucket::Burst) => {
+                let s_verify = &self.slim_verify.as_ref().unwrap().0;
+                let (b_verify, b_layout, b_chunk) = self.burst_verify.as_mut().unwrap();
+                (
+                    b_verify.copy_gpu_handles_from(s_verify, &names),
+                    b_layout.clone(),
+                    *b_chunk,
+                )
+            }
+            (VerifyBucket::Burst, VerifyBucket::Slim) => {
+                let b_verify = &self.burst_verify.as_ref().unwrap().0;
+                let (s_verify, s_layout, s_chunk) = self.slim_verify.as_mut().unwrap();
+                (
+                    s_verify.copy_gpu_handles_from(b_verify, &names),
+                    s_layout.clone(),
+                    *s_chunk,
+                )
+            }
+            _ => unreachable!(),
         };
         if !ok {
             bail!(
-                "qwen4exp(dflash): D2D resident handle sync failed on verify switch (use_burst={use_burst})"
+                "qwen4exp(dflash): D2D resident handle sync failed switching {:?} -> {:?}",
+                src_bucket,
+                target_bucket
             );
         }
         self.session.set_chunk(new_layout, new_chunk)?;
-        self.active_verify_is_burst = use_burst;
+        self.active_verify_bucket = target_bucket;
         Ok(())
     }
 
     fn commit_resident(&mut self, start_pos: usize, committed: &[u32]) -> Result<()> {
         let commit = committed.len();
-        let max_commit = if self.active_verify_is_burst {
-            self.burst_verify
+        let active_bucket = self.active_verify_bucket;
+        let max_commit = match active_bucket {
+            VerifyBucket::Slim => self
+                .slim_verify
                 .as_ref()
                 .map(|(_, _, c)| *c)
-                .unwrap_or(self.block_size)
-        } else {
-            self.block_size
+                .unwrap_or(self.block_size),
+            VerifyBucket::Base => self.block_size,
+            VerifyBucket::Burst => self
+                .burst_verify
+                .as_ref()
+                .map(|(_, _, c)| *c)
+                .unwrap_or(self.block_size),
         };
         if commit == 0 || commit > max_commit {
             bail!("qwen4exp(dflash): invalid commit length {commit} (max_commit={max_commit})");
@@ -437,14 +606,22 @@ impl Qwen4DflashTarget {
         let ple_conv_dim = self.cfg.hc_dim();
         let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
 
-        let (active_graph, active_layout) = if self.active_verify_is_burst {
-            let (bg, bl, _) = self
-                .burst_verify
-                .as_mut()
-                .context("qwen4exp(dflash): active burst verify missing")?;
-            (bg, bl as &DecodeLayout)
-        } else {
-            (&mut self.verify, &self.verify_layout)
+        let (active_graph, active_layout, active_chunk) = match active_bucket {
+            VerifyBucket::Slim => {
+                let (sg, sl, sc) = self
+                    .slim_verify
+                    .as_mut()
+                    .context("qwen4exp(dflash): active slim verify missing")?;
+                (sg, sl.clone(), *sc)
+            }
+            VerifyBucket::Base => (&mut self.verify, self.verify_layout.clone(), self.block_size),
+            VerifyBucket::Burst => {
+                let (bg, bl, bc) = self
+                    .burst_verify
+                    .as_mut()
+                    .context("qwen4exp(dflash): active burst verify missing")?;
+                (bg, bl.clone(), *bc)
+            }
         };
 
         if active_layout.lazy_gdn_ring {
@@ -494,14 +671,9 @@ impl Qwen4DflashTarget {
         }
 
         if active_layout.gpu_lowered_qsa_kv {
-            let active_chunk = if self.active_verify_is_burst {
-                max_commit
-            } else {
-                self.block_size
-            };
             commit_qsa_kv_gpu_step(
                 active_graph,
-                active_layout,
+                &active_layout,
                 &self.names,
                 &self.cfg,
                 start_pos,
@@ -570,14 +742,22 @@ impl Qwen4DflashTarget {
         let prof = rlx_ir::env::flag("RLX_DFLASH_PROF");
         let t_bind = Instant::now();
         self.bind_resident_handles()?;
-        let use_burst = self.burst_verify.is_some() && real > self.block_size;
-        self.switch_verify_mode(use_burst)?;
+        let target_bucket = if self.burst_verify.is_some() && real > self.block_size {
+            VerifyBucket::Burst
+        } else if let Some((_, _, slim_chunk)) = self.slim_verify.as_ref()
+            && real <= *slim_chunk
+        {
+            VerifyBucket::Slim
+        } else {
+            VerifyBucket::Base
+        };
+        self.switch_verify_bucket(target_bucket)?;
         let bind_ms = if prof { t_bind.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
 
-        let active_chunk = if use_burst {
-            max_chunk
-        } else {
-            self.block_size
+        let active_chunk = match target_bucket {
+            VerifyBucket::Slim => self.slim_verify.as_ref().map(|(_, _, c)| *c).unwrap_or(self.block_size),
+            VerifyBucket::Base => self.block_size,
+            VerifyBucket::Burst => max_chunk,
         };
         let t_ple = Instant::now();
         self.verify_toks[..active_chunk].fill(self.cfg.ple_eos_token_id);
@@ -676,14 +856,22 @@ impl Qwen4DflashTarget {
         };
         let prep_ms = if prof { t_prep.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
 
-        let (active_graph, active_layout) = if use_burst {
-            let (bg, bl, _) = self
-                .burst_verify
-                .as_mut()
-                .context("qwen4exp(dflash): active burst verify missing")?;
-            (bg, bl as &DecodeLayout)
-        } else {
-            (&mut self.verify, &self.verify_layout)
+        let (active_graph, active_layout) = match target_bucket {
+            VerifyBucket::Slim => {
+                let (sg, sl, _) = self
+                    .slim_verify
+                    .as_mut()
+                    .context("qwen4exp(dflash): slim verify missing")?;
+                (sg, sl as &DecodeLayout)
+            }
+            VerifyBucket::Base => (&mut self.verify, &self.verify_layout),
+            VerifyBucket::Burst => {
+                let (bg, bl, _) = self
+                    .burst_verify
+                    .as_mut()
+                    .context("qwen4exp(dflash): burst verify missing")?;
+                (bg, bl as &DecodeLayout)
+            }
         };
         let argmax_logits = active_layout.argmax_logits;
         let taps_idx = active_layout
@@ -1011,6 +1199,12 @@ impl Qwen4DflashTarget {
                 if !self.verify.copy_gpu_handles_from(src_graph, &qsa_refs) {
                     Err(anyhow::anyhow!(
                         "qwen4exp(dflash): D2D sync prefill -> verify QSA/KV handles failed"
+                    ))
+                } else if let Some((s_verify, _, _)) = self.slim_verify.as_mut()
+                    && !s_verify.copy_gpu_handles_from(src_graph, &qsa_refs)
+                {
+                    Err(anyhow::anyhow!(
+                        "qwen4exp(dflash): D2D sync prefill -> slim verify QSA/KV handles failed"
                     ))
                 } else if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
                     && !b_verify.copy_gpu_handles_from(src_graph, &qsa_refs)
@@ -1350,7 +1544,15 @@ impl Qwen4DflashRunner {
 
         let mut target_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
 
-        let (embed_host, verify_compiled, verify_layout, prefill, prefill_tail, burst_verify) = {
+        let (
+            embed_host,
+            verify_compiled,
+            verify_layout,
+            prefill,
+            prefill_tail,
+            slim_verify,
+            burst_verify,
+        ) = {
             let mut shared_target = SharedPackedLoader::new(target_loader.as_mut());
 
             let embed_host = if opts.host_embed {
@@ -1466,6 +1668,40 @@ impl Qwen4DflashRunner {
                 None
             };
 
+            let adaptive_m_on = rlx_ir::env::flag("RLX_DFLASH_ADAPTIVE_M")
+                || rlx_ir::env::flag("RLX_DFLASH_SLIM_VERIFY");
+            let slim_verify = if adaptive_m_on && block_size >= 8 {
+                let slim_chunk = 4usize;
+                let mut owned_slim_loader;
+                let slim_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts.packed
+                {
+                    &mut shared_target
+                } else {
+                    owned_slim_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+                    owned_slim_loader.as_mut()
+                };
+                let (s_built, s_layout) =
+                    with_weight_source(&cfg, slim_loader_ref, opts.packed, |src| {
+                        build_qwen4exp_step_flow_with_rocm_fused(
+                            &cfg,
+                            src,
+                            cap,
+                            slim_chunk,
+                            OutputKind::Logits,
+                            ScanState::Portable,
+                            verify_opts.clone(),
+                            fused,
+                            rocm_fused,
+                        )
+                    })?;
+                let s_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {
+                    compile_built(s_built, opts.device)
+                })?;
+                Some((s_compiled, s_layout, slim_chunk))
+            } else {
+                None
+            };
+
             let burst_verify = if burst_block > block_size {
                 let mut owned_burst_loader;
                 let burst_loader_ref: &mut dyn rlx_core::weight_loader::WeightLoader = if opts
@@ -1504,6 +1740,7 @@ impl Qwen4DflashRunner {
                 verify_layout,
                 prefill,
                 prefill_tail,
+                slim_verify,
                 burst_verify,
             )
         };
@@ -1597,8 +1834,9 @@ impl Qwen4DflashRunner {
                 session,
                 verify: verify_compiled,
                 verify_layout,
+                slim_verify,
                 burst_verify,
-                active_verify_is_burst: false,
+                active_verify_bucket: VerifyBucket::Base,
                 resident_handle_names,
                 prefill,
                 prefill_tail,
@@ -1689,7 +1927,7 @@ impl Qwen4DflashRunner {
         self.target.kv_handles_bound = false;
         self.target.prefill_handles_prepared = false;
         self.target.prefill_tail_handles_prepared = false;
-        self.target.active_verify_is_burst = false;
+        self.target.active_verify_bucket = VerifyBucket::Base;
         self.target.gdn_conv_write = self.target.cfg.ssm_conv_kernel - 1;
         self.target.gdn_state_base = 0;
         self.target.gdn_unflushed = 0;
@@ -1715,10 +1953,10 @@ impl Qwen4DflashRunner {
         {
             return None;
         }
-        let active_graph = if t.active_verify_is_burst {
-            &t.burst_verify.as_ref()?.0
-        } else {
-            &t.verify
+        let active_graph = match t.active_verify_bucket {
+            VerifyBucket::Slim => &t.slim_verify.as_ref()?.0,
+            VerifyBucket::Base => &t.verify,
+            VerifyBucket::Burst => &t.burst_verify.as_ref()?.0,
         };
         let n = t.consumed;
         let kv_w = t.cfg.num_key_value_heads * t.cfg.head_dim;
@@ -2058,7 +2296,7 @@ impl Qwen4DflashRunner {
         self.target.mrope_pos = mrope_pos;
         self.target.tokens.clone_from(&snap.tokens);
         self.target.last_step = None;
-        self.target.active_verify_is_burst = false;
+        self.target.active_verify_bucket = VerifyBucket::Base;
         self.target.gdn_conv_write = scalar("gdn_conv_write")
             .map(|v| v as usize)
             .unwrap_or(self.target.cfg.ssm_conv_kernel - 1);
@@ -2086,6 +2324,12 @@ impl Qwen4DflashRunner {
                         .target
                         .verify
                         .bind_gpu_handle(&self.target.names.attn[ai][1], v_buf)
+                {
+                    return false;
+                }
+                if let Some((s_verify, _, _)) = self.target.slim_verify.as_mut()
+                    && (!s_verify.bind_gpu_handle(&self.target.names.attn[ai][0], k_buf)
+                        || !s_verify.bind_gpu_handle(&self.target.names.attn[ai][1], v_buf))
                 {
                     return false;
                 }
@@ -2123,6 +2367,25 @@ impl Qwen4DflashRunner {
                         return false;
                     }
                 }
+                if let Some((s_verify, _, _)) = self.target.slim_verify.as_mut() {
+                    if !s_verify.bind_gpu_handle(&self.target.names.gdn[gi][0], gdn_conv[gi])
+                        || !s_verify.bind_gpu_handle(&self.target.names.gdn[gi][1], gdn_scan[gi])
+                    {
+                        return false;
+                    }
+                    if self.target.verify_layout.lazy_gdn_ring {
+                        let bound = match gdn_ring[gi] {
+                            Some(ring) => {
+                                s_verify.bind_gpu_handle(&self.target.names.gdn_ring[gi], ring)
+                            }
+                            None => s_verify
+                                .bind_gpu_handle_zeroed(&self.target.names.gdn_ring[gi]),
+                        };
+                        if !bound {
+                            return false;
+                        }
+                    }
+                }
                 if let Some((b_verify, _, _)) = self.target.burst_verify.as_mut() {
                     if !b_verify.bind_gpu_handle(&self.target.names.gdn[gi][0], gdn_conv[gi])
                         || !b_verify.bind_gpu_handle(&self.target.names.gdn[gi][1], gdn_scan[gi])
@@ -2148,6 +2411,11 @@ impl Qwen4DflashRunner {
                     .target
                     .verify
                     .bind_gpu_handle(&self.target.names.ple[pi], ple_conv[pi])
+                {
+                    return false;
+                }
+                if let Some((s_verify, _, _)) = self.target.slim_verify.as_mut()
+                    && !s_verify.bind_gpu_handle(&self.target.names.ple[pi], ple_conv[pi])
                 {
                     return false;
                 }
@@ -2613,6 +2881,9 @@ impl Qwen4DflashRunner {
 
         let mut out = Vec::with_capacity(n_new);
         let mut stats = SpecStats::default();
+        let mut adaptive = AdaptiveVerifyController::new(
+            self.target.slim_verify.is_some() && rlx_ir::env::flag("RLX_DFLASH_ADAPTIVE_M"),
+        );
         out.push(anchor);
         if !on_token(anchor) || out.len() >= n_new || self.target.consumed >= self.target.cap {
             let emitted = out.len();
@@ -2642,7 +2913,11 @@ impl Qwen4DflashRunner {
         while out.len() < n_new && self.target.consumed < self.target.cap {
             let room = self.target.cap - self.target.consumed;
             let remaining = n_new - out.len();
-            let draft_limit = room.saturating_sub(1).min(remaining.saturating_sub(1));
+            let draft_cap = adaptive.draft_cap(self.target.block_size);
+            let draft_limit = room
+                .saturating_sub(1)
+                .min(remaining.saturating_sub(1))
+                .min(draft_cap);
             if draft_limit > 0 {
                 self.target.prefetch_ple(&[anchor]);
             }
@@ -2725,6 +3000,7 @@ impl Qwen4DflashRunner {
             committed.push(bonus);
             self.drafter.record_history(&committed);
             self.drafter.notify_accepted(draft.len(), accepted);
+            adaptive.record(draft.len(), accepted);
             stats.record(draft.len(), accepted, committed.len());
             anchor = bonus;
 
@@ -2774,8 +3050,22 @@ impl Qwen4DflashRunner {
 
 #[cfg(test)]
 mod tests {
-    use super::{DflashSchemaConstraint, qwen4_dflash_burst_enabled};
+    use super::{AdaptiveVerifyController, DflashSchemaConstraint, qwen4_dflash_burst_enabled};
     use rlx_runtime::model::json_schema::JsonSchema;
+
+    #[test]
+    fn adaptive_verify_controller_switches_to_slim_and_recovers() {
+        let mut ctrl = AdaptiveVerifyController::new(true);
+        assert_eq!(ctrl.draft_cap(8), 7);
+        for _ in 0..8 {
+            ctrl.record(7, 1);
+        }
+        assert_eq!(ctrl.draft_cap(8), 3);
+        // After two consecutive 3/3 accepts in slim mode, recovers back to full 7.
+        ctrl.record(3, 3);
+        ctrl.record(3, 3);
+        assert_eq!(ctrl.draft_cap(8), 7);
+    }
 
     #[test]
     fn qwen4_dflash_burst_defaults_off_and_respects_overrides() {
