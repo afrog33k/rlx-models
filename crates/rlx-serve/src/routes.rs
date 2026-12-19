@@ -15,6 +15,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
+use rlx_runtime::lm::SnapshotWireFormat;
 use std::convert::Infallible;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -22,6 +23,8 @@ use tokio_stream::wrappers::ReceiverStream;
 pub struct SessionModelQuery {
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 pub async fn health() -> &'static str {
@@ -568,11 +571,13 @@ pub async fn session_export(
     Query(q): Query<SessionModelQuery>,
 ) -> Result<Response, ApiError> {
     let model = q.model.unwrap_or_default();
+    let fmt = SnapshotWireFormat::parse_str(q.format.as_deref().unwrap_or(""))
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let engine = st
         .backend
         .resolve(&model)
         .ok_or_else(|| ApiError::bad_request(format!("unknown model: {model}")))?;
-    let wire = tokio::task::spawn_blocking(move || engine.export_session_wire())
+    let wire = tokio::task::spawn_blocking(move || engine.export_session_wire_with_format(fmt))
         .await
         .map_err(|e| ApiError::internal(format!("join: {e}")))?
         .map_err(|e| ApiError::bad_request(format!("session export: {e}")))?;

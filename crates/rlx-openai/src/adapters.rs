@@ -86,7 +86,7 @@ pub mod qwen4exp {
     use rlx_qwen4exp::vision::{ImageSpan, VisionEncodeOutput, VisionEncoder, ple_vision_token};
     use rlx_qwen4exp::{QWEN4_BOS_TOKEN_ID, QWEN4_IM_END_TOKEN_ID};
     use rlx_runtime::LmRunner;
-    use rlx_runtime::lm::SessionSnapshot;
+    use rlx_runtime::lm::{SessionSnapshot, SnapshotWireFormat};
     use rlx_serve::engine::{
         ChatTemplateOptions, ChatTurn, Engine, FinishReason, GenRequest, ModelCard,
         SessionImportInfo, Sha256LruCache, SpecDecodeStats, SpecMetricsSnapshot, StreamItem,
@@ -1114,10 +1114,10 @@ pub mod qwen4exp {
             });
         }
 
-        fn export_session_wire(&self) -> Result<Vec<u8>> {
+        fn export_session_wire_with_format(&self, fmt: SnapshotWireFormat) -> Result<Vec<u8>> {
             let runner = self.runner.lock().expect("dflash runner mutex poisoned");
             if let Some(snap) = runner.export_session() {
-                return Ok(snap.to_wire_bytes());
+                return Ok(snap.to_wire_bytes_with_format(fmt));
             }
             anyhow::bail!(
                 "session export: no active or parked session snapshot available to export"
@@ -1502,10 +1502,10 @@ pub mod qwen4exp {
             res
         }
 
-        fn export_session_wire(&self) -> Result<Vec<u8>> {
+        fn export_session_wire_with_format(&self, fmt: SnapshotWireFormat) -> Result<Vec<u8>> {
             let runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
             if let Some(snap) = runner.export_session() {
-                return Ok(snap.to_wire_bytes());
+                return Ok(snap.to_wire_bytes_with_format(fmt));
             }
             anyhow::bail!("session export returned None")
         }

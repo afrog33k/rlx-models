@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use rlx_runtime::kv_cache::LayerKvCache;
-use rlx_runtime::lm::{SessionExtraState, SessionSnapshot};
+use rlx_runtime::lm::{SessionExtraState, SessionSnapshot, SnapshotWireFormat};
 use rlx_serve::engine::{
     ChatTurn, Engine, FinishReason, GenRequest, ModelCard, SessionImportInfo, SpecDecodeStats,
     SpecMetricsSnapshot, StreamItem,
@@ -262,12 +262,12 @@ impl Engine for SessionMockEngine {
             spec_stats: None,
         });
     }
-    fn export_session_wire(&self) -> anyhow::Result<Vec<u8>> {
+    fn export_session_wire_with_format(&self, fmt: SnapshotWireFormat) -> anyhow::Result<Vec<u8>> {
         let guard = self.snap.lock().unwrap();
         let snap = guard
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no session"))?;
-        Ok(snap.to_wire_bytes())
+        Ok(snap.to_wire_bytes_with_format(fmt))
     }
     fn import_session_wire(&self, wire: &[u8]) -> anyhow::Result<SessionImportInfo> {
         let snap = SessionSnapshot::from_wire_bytes(wire)?;
@@ -395,6 +395,34 @@ async fn internal_session_export_import_http_loopback_bit_exact() {
     bad_req.extend_from_slice(bad);
     let (bad_status, _) = http_roundtrip_raw(dst_addr, bad_req).await;
     assert_eq!(bad_status, 400);
+
+    // 5. Compressed wire formats (?format=bf16 / q8) shrink payload and roundtrip via import.
+    for fmt_name in ["bf16", "q8"] {
+        let c_req = format!(
+            "POST /v1/internal/session/export?model=qwen4exp&format={fmt_name} HTTP/1.1\r\nHost: {src_addr}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (st_c, wire_c) = http_roundtrip_raw(src_addr, c_req.into_bytes()).await;
+        assert_eq!(st_c, 200);
+        assert!(wire_c.len() < wire.len(), "{fmt_name} should shrink wire payload");
+        let imp_c_hdr = format!(
+            "POST /v1/internal/session/import?model=qwen4exp HTTP/1.1\r\nHost: {dst_addr}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            wire_c.len()
+        );
+        let mut imp_c_req = imp_c_hdr.into_bytes();
+        imp_c_req.extend_from_slice(&wire_c);
+        let (st_imp_c, body_imp_c) = http_roundtrip_raw(dst_addr, imp_c_req).await;
+        assert_eq!(st_imp_c, 200);
+        let info_c: SessionImportInfo = serde_json::from_slice(&body_imp_c).unwrap();
+        assert_eq!(info_c.wire_bytes, wire_c.len());
+        assert_eq!(info_c.past_len, 2);
+    }
+
+    // 6. Invalid format query parameter returns HTTP 400.
+    let bad_fmt_req = format!(
+        "POST /v1/internal/session/export?model=qwen4exp&format=invalid HTTP/1.1\r\nHost: {src_addr}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    let (bad_fmt_status, _) = http_roundtrip_raw(src_addr, bad_fmt_req.into_bytes()).await;
+    assert_eq!(bad_fmt_status, 400);
 
     src_task.abort();
     dst_task.abort();

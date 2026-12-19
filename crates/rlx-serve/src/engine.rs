@@ -17,7 +17,7 @@ use rlx_core::lm_host_driven::HostDriven;
 use rlx_core::prompt_cache::{PromptCache, lower_current_thread_priority};
 use rlx_qwen3::SampleOpts;
 use rlx_qwen3::sampling::{apply_logit_bias, sample_token_with_history, softmax_logits};
-use rlx_runtime::lm::{LmRunner, SessionExtraState, SessionSnapshot};
+use rlx_runtime::lm::{LmRunner, SessionExtraState, SessionSnapshot, SnapshotWireFormat};
 use rlx_text::{ChatTemplate, StreamingDetokenizer, TokenizerHandle};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -743,9 +743,16 @@ pub trait Engine: Send + Sync {
     fn decode_token(&self, id: u32) -> String;
     /// Run one request to completion, pushing items to `emit`. Blocking.
     fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool);
-    /// Export the active or parked session snapshot in raw `RLXQ4SN1` binary format.
+    /// Export the active or parked session snapshot in raw `RLXQ4SN1` binary format (`F32`).
     fn export_session_wire(&self) -> Result<Vec<u8>> {
-        anyhow::bail!("session export is unsupported by this engine")
+        self.export_session_wire_with_format(SnapshotWireFormat::F32)
+    }
+    /// Export the active or parked session snapshot in `RLXQ4SN1` binary format using `fmt`.
+    fn export_session_wire_with_format(&self, fmt: SnapshotWireFormat) -> Result<Vec<u8>> {
+        if fmt == SnapshotWireFormat::F32 {
+            anyhow::bail!("session export is unsupported by this engine")
+        }
+        anyhow::bail!("compressed session export ({fmt:?}) is unsupported by this engine")
     }
     /// Import a raw `RLXQ4SN1` binary session snapshot into this engine's runner.
     fn import_session_wire(&self, _wire: &[u8]) -> Result<SessionImportInfo> {
@@ -1458,17 +1465,17 @@ impl Engine for SingleEngine {
         }
     }
 
-    fn export_session_wire(&self) -> Result<Vec<u8>> {
+    fn export_session_wire_with_format(&self, fmt: SnapshotWireFormat) -> Result<Vec<u8>> {
         let runner = self.runner.lock().expect("runner mutex poisoned");
         if let Some(snap) = self.export_using_pool(runner.as_ref()) {
-            let wire = snap.to_wire_bytes();
+            let wire = snap.to_wire_bytes_with_format(fmt);
             self.pool.recycle_snapshot(snap);
             return Ok(wire);
         }
         drop(runner);
         let park = self.park.lock().expect("park mutex poisoned");
         if let Some(ref snap) = park.untiered_park {
-            return Ok(snap.to_wire_bytes());
+            return Ok(snap.to_wire_bytes_with_format(fmt));
         }
         anyhow::bail!("no active or parked session snapshot available to export")
     }
