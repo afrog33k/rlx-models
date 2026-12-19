@@ -45,8 +45,8 @@ use rlx_core::weight_map::WeightMap;
 use rlx_qwen4exp::synth::fill;
 use rlx_qwen4exp::vit::{
     IMAGE_INPUT, VISION_ROPE_COS_INPUT, VISION_ROPE_SIN_INPUT, VisionConfig,
-    build_qwen4exp_vision_flow, spatial_merge_gather_idx, vision_position_hw, vision_rope_tables,
-    vision_tensor_shapes,
+    build_qwen4exp_vision_flow, build_qwen4exp_vision_flow_f16, spatial_merge_gather_idx,
+    vision_position_hw, vision_rope_tables, vision_tensor_shapes,
 };
 use rlx_qwen35::{MmProjConfig, MmProjWeights, VisionBlockWeights};
 use rlx_runtime::Device;
@@ -326,4 +326,63 @@ fn the_merge_permutation_and_the_position_table_agree() {
             );
         }
     }
+}
+
+/// Fused non-causal `Op::Attention` must match explicit `Q@K^T + softmax + P@V`
+/// at Qwen4 ViT's exact `head_dim = 72`.
+#[test]
+fn vision_sdpa_matches_explicit_matmul_for_dh72() {
+    let mut c = cfg();
+    c.n_embd = 144;
+    c.n_head = 2; // head_dim = 72
+    c.n_layer = 2;
+    c.n_ff = 64;
+    c.validate().unwrap();
+
+    let (w_img, h_img) = (16usize, 16usize);
+    let t = tensors(&c);
+    let position_hw = vision_position_hw(&c, w_img, h_img);
+    let (cos, sin) = vision_rope_tables(&c, &position_hw);
+    let img: Vec<f32> = (0..3 * h_img * w_img)
+        .map(|i| ((i as f32) * 0.023).sin() * 0.7)
+        .collect();
+
+    let run_with_sdpa = |flag: &str| -> Vec<f32> {
+        let _guard = rlx_ir::env::scoped("RLX_QWEN4EXP_VISION_SDPA", flag);
+        let mut w = WeightMap::from_tensors(t.clone());
+        let built = build_qwen4exp_vision_flow_f16(&c, &mut w, w_img, h_img, true)
+            .expect("build vision f16 tower");
+        compile_built(built, dev())
+            .expect("compile vision f16 tower")
+            .run(&[
+                (IMAGE_INPUT, img.as_slice()),
+                (VISION_ROPE_COS_INPUT, cos.as_slice()),
+                (VISION_ROPE_SIN_INPUT, sin.as_slice()),
+            ])
+            .pop()
+            .expect("vision output")
+    };
+
+    let explicit = run_with_sdpa("0");
+    let fused = run_with_sdpa("1");
+    assert_eq!(explicit.len(), fused.len());
+    assert!(fused.iter().all(|v| v.is_finite()));
+    let sd = {
+        let m = explicit.iter().sum::<f32>() / explicit.len() as f32;
+        (explicit.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / explicit.len() as f32).sqrt()
+    };
+    assert!(
+        sd > 1e-4,
+        "the explicit output is degenerate (sd {sd}); nothing would be compared"
+    );
+    let max_abs = explicit
+        .iter()
+        .zip(&fused)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_abs / sd < 2e-3,
+        "fused ViT Op::Attention diverged from explicit matmul at dh=72: max_abs={max_abs}, sd={sd}, rel={:.3e}",
+        max_abs / sd
+    );
 }
