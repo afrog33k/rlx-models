@@ -707,6 +707,10 @@ pub struct DflashDrafterState {
     pub calibrator_words: Vec<f64>,
 }
 
+/// Batched prefill chunk width used when `DflashDrafter::inject` processes
+/// at least 64 rows at once (turns ~149 sequential inject pairs into ~19).
+const PREFILL_INJECT_CHUNK: usize = 64;
+
 /// The drafter: three graphs, a KV cache, and the block-proposal step.
 pub struct DflashDrafter {
     cfg: DflashConfig,
@@ -715,6 +719,8 @@ pub struct DflashDrafter {
     chunk: usize,
     encoder: CompiledGraph,
     inject: CompiledGraph,
+    /// Optional wider `(prefill_chunk, encoder, inject)` pair for long tap injections.
+    prefill_inject: Option<(usize, CompiledGraph, CompiledGraph)>,
     /// Decoder per cache bucket, ascending (`block = cfg.block_size`, e.g. 8).
     decoders: Vec<(usize, CompiledGraph, DecoderOutputs)>,
     /// Optional burst decoders (`block = max_block_size`, e.g. 16), ascending.
@@ -783,6 +789,31 @@ impl DflashDrafter {
             build_kv_inject_graph_with_rocm_opts(&cfg, &mut w, 1, chunk, rocm_fused, &mut packed)?;
         let mut inject = Session::new(device).compile(g);
         bind(&mut inject, p, &packed, &w, None)?;
+
+        let mut prefill_inject = if opts.max_context >= PREFILL_INJECT_CHUNK
+            && PREFILL_INJECT_CHUNK > chunk
+        {
+            let mut p_enc_packed = HashMap::new();
+            let (pg_enc, pp_enc) =
+                build_encoder_graph(&cfg, &mut w, 1, PREFILL_INJECT_CHUNK, &mut p_enc_packed)?;
+            let mut p_enc = Session::new(device).compile(pg_enc);
+            bind(&mut p_enc, pp_enc, &p_enc_packed, &w, None)?;
+
+            let mut p_inj_packed = HashMap::new();
+            let (pg_inj, pp_inj) = build_kv_inject_graph_with_rocm_opts(
+                &cfg,
+                &mut w,
+                1,
+                PREFILL_INJECT_CHUNK,
+                rocm_fused,
+                &mut p_inj_packed,
+            )?;
+            let mut p_inj = Session::new(device).compile(pg_inj);
+            bind(&mut p_inj, pp_inj, &p_inj_packed, &w, None)?;
+            Some((PREFILL_INJECT_CHUNK, p_enc, p_inj))
+        } else {
+            None
+        };
         // Bucket ladder: one decoder per power-of-two cache capacity, or a single
         // O(1) modular ring bucket at `ring_cap = sliding_window` when `max_context > w`.
         let mut decoders = Vec::new();
@@ -839,7 +870,7 @@ impl DflashDrafter {
         let kv_handle_names: Vec<String> = (0..cfg.num_hidden_layers)
             .flat_map(|i| [format!("past_k_{i}"), format!("past_v_{i}")])
             .collect();
-        let resident_kv = matches!(device, Device::Rocm | Device::Cuda)
+        let resident_kv = matches!(device, Device::Rocm | Device::Cuda | Device::Metal)
             && !rlx_ir::env::flag("RLX_DFLASH_NO_RESIDENT_KV")
             && inject.prepare_resident_gpu_handle("dflash_fused")
             && decoders.iter_mut().all(|(_, dec, _)| {
@@ -852,6 +883,12 @@ impl DflashDrafter {
                     .iter()
                     .all(|n| dec.prepare_resident_gpu_handle(n))
             });
+        if resident_kv
+            && let Some((_, _, p_inj)) = prefill_inject.as_mut()
+            && !p_inj.prepare_resident_gpu_handle("dflash_fused")
+        {
+            prefill_inject = None;
+        }
 
         let host_selector_codebooks = if opts.host_embed && cfg.dflash2.is_some() {
             let (prev, _) = w
@@ -886,6 +923,7 @@ impl DflashDrafter {
             chunk,
             encoder,
             inject,
+            prefill_inject,
             decoders,
             burst_decoders,
             cache: vec![Vec::new(); n_layers * 2],
@@ -1040,13 +1078,22 @@ impl DflashDrafter {
             if self.n_past == 0 {
                 vec![Vec::new(); self.cfg.num_hidden_layers * 2]
             } else {
-                let cap = bucket_for(self.n_past, self.opts.min_bucket);
+                let cap = if self.rolling_window {
+                    self.ring_cap
+                } else {
+                    bucket_for(self.n_past, self.opts.min_bucket)
+                };
                 let dec = self
                     .decoders
                     .iter()
                     .find(|(c, _, _)| *c == cap)
                     .map(|(_, d, _)| d)?;
-                let need = self.n_past * kv_dim;
+                let need_rows = if self.rolling_window {
+                    self.n_past.min(self.ring_cap)
+                } else {
+                    self.n_past
+                };
+                let need = need_rows * kv_dim;
                 let mut out = Vec::with_capacity(self.kv_handle_names.len());
                 for name in &self.kv_handle_names {
                     let mut v = dec.read_gpu_handle(name)?;
@@ -1085,7 +1132,12 @@ impl DflashDrafter {
         {
             return false;
         }
-        let need = state.n_past * kv_dim;
+        let need_rows = if self.rolling_window {
+            state.n_past.min(self.ring_cap)
+        } else {
+            state.n_past
+        };
+        let need = need_rows * kv_dim;
         if state.cache.iter().any(|c| c.len() != need) {
             return false;
         }
@@ -1152,28 +1204,39 @@ impl DflashDrafter {
             0
         };
 
-        for start in (0..rows).step_by(self.chunk) {
-            let n = (rows - start).min(self.chunk);
-            if self.rolling_window && cur_past + n <= keep_from {
-                cur_past += n;
+        let mut start = 0usize;
+        while start < rows {
+            if self.rolling_window && cur_past < keep_from {
+                let skip = (keep_from - cur_past).min(rows - start);
+                start += skip;
+                cur_past += skip;
                 continue;
             }
-            let mut padded = vec![0f32; self.chunk * tap_dim];
+            let (c_width, enc, inj, n) = if rows - start >= PREFILL_INJECT_CHUNK
+                && let Some((p_chunk, p_enc, p_inj)) = self.prefill_inject.as_mut()
+            {
+                (*p_chunk, p_enc, p_inj, *p_chunk)
+            } else {
+                (
+                    self.chunk,
+                    &mut self.encoder,
+                    &mut self.inject,
+                    (rows - start).min(self.chunk),
+                )
+            };
+            let mut padded = vec![0f32; c_width * tap_dim];
             padded[..n * tap_dim].copy_from_slice(&taps[start * tap_dim..(start + n) * tap_dim]);
 
-            let positions: Vec<usize> = (0..self.chunk).map(|i| cur_past + i).collect();
+            let positions: Vec<usize> = (0..c_width).map(|i| cur_past + i).collect();
             let (cos, sin) = rope_tables(&positions, self.cfg.head_dim, self.cfg.rope_theta);
 
             if self.resident_kv {
-                self.encoder
-                    .run_read_outputs(&[("dflash_taps", padded.as_slice())], Some(&[]));
-                if !self.inject.copy_outputs_to_handles_from(
-                    &self.encoder,
-                    &[("dflash_fused", 0, 0, 0, self.chunk * h)],
-                ) {
+                enc.run_read_outputs(&[("dflash_taps", padded.as_slice())], Some(&[]));
+                if !inj.copy_outputs_to_handles_from(enc, &[("dflash_fused", 0, 0, 0, c_width * h)])
+                {
                     bail!("dflash: D2D copy encoder -> inject failed");
                 }
-                self.inject.run_read_outputs(
+                inj.run_read_outputs(
                     &[("rope_cos", cos.as_slice()), ("rope_sin", sin.as_slice())],
                     Some(&[]),
                 );
@@ -1206,12 +1269,12 @@ impl DflashDrafter {
                         }
                     }
                     for (_, dec, _) in &mut self.decoders {
-                        if !dec.copy_outputs_to_handles_from(&self.inject, &items) {
+                        if !dec.copy_outputs_to_handles_from(inj, &items) {
                             bail!("dflash: D2D copy inject -> rolling decoder KV cache failed");
                         }
                     }
                     for (_, dec, _) in &mut self.burst_decoders {
-                        if !dec.copy_outputs_to_handles_from(&self.inject, &items) {
+                        if !dec.copy_outputs_to_handles_from(inj, &items) {
                             bail!(
                                 "dflash: D2D copy inject -> rolling burst decoder KV cache failed"
                             );
@@ -1226,27 +1289,22 @@ impl DflashDrafter {
                         .map(|(slot, name)| (name.as_str(), cur_past * kv_dim, slot, 0, span))
                         .collect();
                     for (cap, dec, _) in &mut self.decoders {
-                        if cur_past + n <= *cap
-                            && !dec.copy_outputs_to_handles_from(&self.inject, &items)
-                        {
+                        if cur_past + n <= *cap && !dec.copy_outputs_to_handles_from(inj, &items) {
                             bail!("dflash: D2D copy inject -> decoder KV cache failed");
                         }
                     }
                     for (cap, dec, _) in &mut self.burst_decoders {
-                        if cur_past + n <= *cap
-                            && !dec.copy_outputs_to_handles_from(&self.inject, &items)
-                        {
+                        if cur_past + n <= *cap && !dec.copy_outputs_to_handles_from(inj, &items) {
                             bail!("dflash: D2D copy inject -> burst decoder KV cache failed");
                         }
                     }
                 }
             } else {
-                let fused = self
-                    .encoder
+                let fused = enc
                     .run(&[("dflash_taps", padded.as_slice())])
                     .remove(0);
 
-                let out = self.inject.run(&[
+                let out = inj.run(&[
                     ("dflash_fused", fused.as_slice()),
                     ("rope_cos", cos.as_slice()),
                     ("rope_sin", sin.as_slice()),
@@ -1273,6 +1331,7 @@ impl DflashDrafter {
                     }
                 }
             }
+            start += n;
             cur_past += n;
         }
 
@@ -2637,5 +2696,67 @@ mod tests {
         assert_eq!(restored_toks, want_toks);
         let min_len = cold_toks.len().min(restored_toks.len());
         assert_eq!(&cold_toks[..min_len], &restored_toks[..min_len]);
+    }
+
+    #[test]
+    fn batched_prefill_inject_and_rolling_window_session_roundtrip() {
+        let mut cfg = crate::builder::tests::cfg(None);
+        cfg.block_size = 4;
+        cfg.sliding_window = Some(64);
+        cfg.target_layers = vec![0, 1];
+        let tap_dim = cfg.fused_input_dim();
+        let rows = 150usize;
+        let taps: Vec<f32> = (0..(rows * tap_dim))
+            .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+
+        // Reference: inject in chunk-sized steps so `prefill_inject` (64) is never triggered.
+        let mut w_ref = crate::builder::tests::synth(&cfg);
+        let mut d_ref = DflashDrafter::new(
+            cfg.clone(),
+            &mut w_ref,
+            DrafterOptions {
+                device: Device::Cpu,
+                max_context: 256,
+                min_bucket: 64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(d_ref.prefill_inject.is_some());
+        let step_chunk = d_ref.chunk;
+        for start in (0..rows).step_by(step_chunk) {
+            let end = (start + step_chunk).min(rows);
+            d_ref.inject(&taps[start * tap_dim..end * tap_dim]).unwrap();
+        }
+        let (ref_toks, _) = d_ref.propose(7).unwrap();
+
+        // Batched inject (rows = 150 triggers skip + 64-wide prefill_inject + tail).
+        let mut w_batched = crate::builder::tests::synth(&cfg);
+        let mut d_batched = DflashDrafter::new(
+            cfg,
+            &mut w_batched,
+            DrafterOptions {
+                device: Device::Cpu,
+                max_context: 256,
+                min_bucket: 64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(d_batched.rolling_window);
+        d_batched.inject(&taps).unwrap();
+        let (batched_toks, _) = d_batched.propose(7).unwrap();
+        assert_eq!(batched_toks, ref_toks);
+
+        // Rolling-window export/restore round-trip when `n_past > ring_cap`.
+        let snap = d_batched.export_session_state().expect("rolling export");
+        assert_eq!(snap.n_past, rows);
+        assert_eq!(snap.cache[0].len(), 64 * d_batched.cfg.kv_proj_dim());
+        let (want_next, _) = d_batched.propose(9).unwrap();
+        d_batched.reset();
+        assert!(d_batched.restore_session_state(&snap));
+        let (got_next, _) = d_batched.propose(9).unwrap();
+        assert_eq!(got_next, want_next);
     }
 }

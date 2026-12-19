@@ -1130,6 +1130,7 @@ impl Qwen4DflashTarget {
         &mut self,
         anchor: u32,
         draft: &[u32],
+        need_raw_logits: bool,
     ) -> Result<(TargetStep, Option<Vec<f32>>)> {
         let t0 = Instant::now();
         let mut batch = Vec::with_capacity(1 + draft.len());
@@ -1151,7 +1152,8 @@ impl Qwen4DflashTarget {
             });
         }
         let need_taps = batch.len() * self.tap_width;
-        let raw_logits = (!argmax_logits).then(|| logits_or_toks[..batch.len() * vocab].to_vec());
+        let raw_logits = (need_raw_logits && !argmax_logits)
+            .then(|| logits_or_toks[..batch.len() * vocab].to_vec());
         self.verify_ms += t0.elapsed().as_secs_f64() * 1e3;
         self.last_step = Some((start_pos, batch));
         Ok((
@@ -1174,7 +1176,7 @@ impl DflashTarget for Qwen4DflashTarget {
     }
 
     fn step(&mut self, anchor: u32, draft: &[u32]) -> Result<TargetStep> {
-        Ok(self.step_with_logits(anchor, draft)?.0)
+        Ok(self.step_with_logits(anchor, draft, false)?.0)
     }
 
     fn rollback(&mut self, keep: usize) -> Result<()> {
@@ -1368,7 +1370,8 @@ impl Qwen4DflashRunner {
             };
 
             let use_lazy_gdn = rocm_fused && !rlx_ir::env::flag("RLX_QWEN4_NO_LAZY_GDN");
-            let use_gpu_argmax = rocm_fused && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
+            let use_gpu_argmax = (rocm_fused || opts.device == rlx_runtime::Device::Metal)
+                && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
             let verify_opts = DecodeStepOpts {
                 host_embed: opts.host_embed,
                 resident_kv: true,
@@ -2660,7 +2663,9 @@ impl Qwen4DflashRunner {
                 self.target.prefetch_ple(&vtoks);
             }
 
-            let (step, verify_logits) = self.target.step_with_logits(anchor, &draft)?;
+            let (step, verify_logits) =
+                self.target
+                    .step_with_logits(anchor, &draft, schema.is_some())?;
             let (accepted, bonus) = if let Some(sc) = schema.as_deref_mut() {
                 let raw = verify_logits.as_deref().ok_or_else(|| {
                     anyhow::anyhow!(

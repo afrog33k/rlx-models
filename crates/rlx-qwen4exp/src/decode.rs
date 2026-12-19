@@ -1322,16 +1322,24 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
                 let mut gb = HirMut::new(emit.hir());
                 let out_head = if argmax_logits {
                     let rows = if last_row_logits { 1 } else { chunk };
-                    gb.add_node(
-                        Op::Sample {
-                            top_k: 0,
-                            top_p: 1.0,
-                            temperature: 1.0,
-                            seed: 0,
-                        },
-                        vec![y],
-                        Shape::new(&[rows], f),
-                    )
+                    if rocm_fused_ops {
+                        gb.add_node(
+                            Op::Sample {
+                                top_k: 0,
+                                top_p: 1.0,
+                                temperature: 1.0,
+                                seed: 0,
+                            },
+                            vec![y],
+                            Shape::new(&[rows], f),
+                        )
+                    } else {
+                        gb.add_node(
+                            Op::TopK { k: 1 },
+                            vec![y],
+                            Shape::new(&[rows, 1], f),
+                        )
+                    }
                 } else {
                     y
                 };
@@ -1577,7 +1585,8 @@ impl DecodeSession {
     pub(crate) fn record_mrope_positions(&mut self, start_slot: usize, sections: &[[usize; 4]]) {
         if self.slot_mrope.len() < start_slot {
             let old_len = self.slot_mrope.len();
-            self.slot_mrope.reserve(start_slot - old_len + sections.len());
+            self.slot_mrope
+                .reserve(start_slot - old_len + sections.len());
             for slot in old_len..start_slot {
                 self.slot_mrope.push(slot.saturating_sub(self.mrope_delta));
             }
@@ -1601,7 +1610,6 @@ fn mrope_pos_from(slot_mrope: &[usize], mrope_delta: usize, slot: usize) -> usiz
 }
 
 impl DecodeSession {
-
     /// Bytes of state moved in+out per token — the portability tax of threading
     /// state through I/O instead of mutating it in place.
     pub fn state_bytes(&self) -> usize {
