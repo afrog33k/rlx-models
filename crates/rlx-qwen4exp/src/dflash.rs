@@ -565,15 +565,19 @@ impl Qwen4DflashTarget {
                 self.cap
             );
         }
+        let prof = rlx_ir::env::flag("RLX_DFLASH_PROF");
+        let t_bind = Instant::now();
         self.bind_resident_handles()?;
         let use_burst = self.burst_verify.is_some() && real > self.block_size;
         self.switch_verify_mode(use_burst)?;
+        let bind_ms = if prof { t_bind.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
 
         let active_chunk = if use_burst {
             max_chunk
         } else {
             self.block_size
         };
+        let t_ple = Instant::now();
         self.verify_toks[..active_chunk].fill(self.cfg.ple_eos_token_id);
         match ple_toks_override {
             Some(ple_src) => self.verify_toks[..real].copy_from_slice(&ple_src[..real]),
@@ -611,6 +615,8 @@ impl Qwen4DflashTarget {
         );
         let toks_copy = self.verify_toks[..active_chunk].to_vec();
         let ple_bufs = self.ple_inputs(&toks_copy)?;
+        let ple_ms = if prof { t_ple.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
+        let t_prep = Instant::now();
         let host_embeds = match host_embeds_override {
             Some(embs) => {
                 let hidden = self.cfg.hidden_size;
@@ -666,6 +672,7 @@ impl Qwen4DflashTarget {
         } else {
             None
         };
+        let prep_ms = if prof { t_prep.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
 
         let (active_graph, active_layout) = if use_burst {
             let (bg, bl, _) = self
@@ -680,7 +687,15 @@ impl Qwen4DflashTarget {
         let taps_idx = active_layout
             .taps_out_index
             .context("qwen4exp(dflash): verify graph missing taps output")?;
+        let t_gpu = Instant::now();
         let mut outs = active_graph.run_read_outputs(&inputs, Some(&[0, taps_idx]));
+        let gpu_ms = if prof { t_gpu.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
+        if prof {
+            eprintln!(
+                "[rlx-dflash-chunk-prof] pos={} real={} bind_ms={:.2} ple_ms={:.2} prep_ms={:.2} gpu_ms={:.2}",
+                start_pos, real, bind_ms, ple_ms, prep_ms, gpu_ms
+            );
+        }
         if outs.len() != 2 {
             bail!(
                 "qwen4exp(dflash): expected 2 verify outputs, got {}",
@@ -990,6 +1005,10 @@ impl Qwen4DflashTarget {
             }
         }
         if verify_from < prompt.len() {
+            if !self.session.layout.verify_resident || self.session.chunk() != self.block_size {
+                self.session
+                    .set_chunk(self.verify_layout.clone(), self.block_size)?;
+            }
             let hidden = self.cfg.hidden_size;
             let verify_step = self
                 .burst_verify
@@ -1619,6 +1638,8 @@ impl Qwen4DflashRunner {
     /// and DFlash2 drafter state (`n_past`, drafter KV, verbatim context ring, burst/RNG)
     /// into a [`SessionSnapshot`], reusing `recycle` buffers when provided.
     pub fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
+        let prof = rlx_ir::env::flag("RLX_DFLASH_PROF");
+        let t0 = Instant::now();
         let t = &self.target;
         if t.consumed == 0
             || t.tokens.len() != t.consumed
@@ -1748,7 +1769,7 @@ impl Qwen4DflashRunner {
             ],
             last_logits: None,
         };
-        Some(SessionSnapshot::with_extra(
+        let snap = SessionSnapshot::with_extra(
             rlx_runtime::kv_cache::LayerKvCache {
                 past_len: n,
                 layers_k,
@@ -1757,7 +1778,14 @@ impl Qwen4DflashRunner {
             },
             t.tokens.clone(),
             extra,
-        ))
+        );
+        if prof {
+            eprintln!(
+                "[rlx-dflash-snap-prof] op=export total_ms={:.2} bind_ms=0.00",
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Some(snap)
     }
 
     /// Snapshot both target and DFlash2 drafter state into a [`SessionSnapshot`].
@@ -1768,6 +1796,8 @@ impl Qwen4DflashRunner {
 
     /// Restore both target and DFlash2 drafter state from a [`SessionSnapshot`].
     pub fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
+        let prof = rlx_ir::env::flag("RLX_DFLASH_PROF");
+        let t0 = Instant::now();
         let Some(ref extra) = snap.extra else {
             return false;
         };
@@ -1969,7 +1999,9 @@ impl Qwen4DflashRunner {
         self.target.gdn_state_base = scalar("gdn_state_base").unwrap_or(0) as usize;
         self.target.gdn_unflushed = scalar("gdn_unflushed").unwrap_or(0) as usize;
 
+        let mut bind_ms = 0.0f64;
         if was_bound {
+            let tb = Instant::now();
             if self
                 .target
                 .session
@@ -2060,8 +2092,18 @@ impl Qwen4DflashRunner {
                 }
             }
             self.target.handles_bound = true;
+            if prof {
+                bind_ms = tb.elapsed().as_secs_f64() * 1e3;
+            }
         } else {
             self.target.handles_bound = false;
+        }
+        if prof {
+            eprintln!(
+                "[rlx-dflash-snap-prof] op=restore total_ms={:.2} bind_ms={:.2}",
+                t0.elapsed().as_secs_f64() * 1e3,
+                bind_ms
+            );
         }
         true
     }
