@@ -396,8 +396,8 @@ async fn internal_session_export_import_http_loopback_bit_exact() {
     let (bad_status, _) = http_roundtrip_raw(dst_addr, bad_req).await;
     assert_eq!(bad_status, 400);
 
-    // 5. Compressed wire formats (?format=bf16 / q8) shrink payload and roundtrip via import.
-    for fmt_name in ["bf16", "q8"] {
+    // 5. Compressed wire formats (?format=bf16 / q8 / hybrid) shrink payload and roundtrip via import.
+    for fmt_name in ["bf16", "q8", "hybrid"] {
         let c_req = format!(
             "POST /v1/internal/session/export?model=qwen4exp&format={fmt_name} HTTP/1.1\r\nHost: {src_addr}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
         );

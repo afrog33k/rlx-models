@@ -749,6 +749,9 @@ impl Qwen4DflashTarget {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(64);
         let mut verify_from = 0usize;
+        let mut prof_chunks = 0usize;
+        let mut prof_verify_ms = 0.0f64;
+        let mut prof_commit_ms = 0.0f64;
         if prompt.len() > short_min
             && let Some((mut prefill_graph, prefill_layout, chunk)) = self.prefill.take()
         {
@@ -995,14 +998,17 @@ impl Qwen4DflashTarget {
                 .unwrap_or(self.block_size);
             let mut at = verify_from;
             while at < prompt.len() {
+                prof_chunks += 1;
                 let real = (prompt.len() - at).min(verify_step);
                 let batch = &prompt[at..at + real];
                 let start_pos = self.session.position();
                 let ple_slice = ple_tokens_all.map(|p| &p[at..at + real]);
                 let emb_slice = host_embeds_all.map(|e| &e[at * hidden..(at + real) * hidden]);
                 let pos_slice = sections_all.map(|s| &s[at..at + real]);
+                let tv = Instant::now();
                 let (logits_or_toks, taps, argmax_logits) =
                     self.run_verify_chunk_batch(batch, ple_slice, emb_slice, pos_slice)?;
+                prof_verify_ms += tv.elapsed().as_secs_f64() * 1e3;
                 if argmax_logits {
                     first_tok = logits_or_toks[real - 1] as u32;
                 } else {
@@ -1010,7 +1016,9 @@ impl Qwen4DflashTarget {
                     last_logits = logits_or_toks[row_off..row_off + self.cfg.vocab_size].to_vec();
                     first_tok = argmax_u32(&last_logits);
                 }
+                let tc = Instant::now();
                 self.commit_resident(start_pos, batch)?;
+                prof_commit_ms += tc.elapsed().as_secs_f64() * 1e3;
                 let chunk_end = at + real;
                 if chunk_end > keep_start {
                     let s_tok = keep_start.saturating_sub(at);
@@ -1025,7 +1033,20 @@ impl Qwen4DflashTarget {
                     .set_mrope_delta(self.consumed.saturating_sub(self.mrope_pos));
             }
         }
-        self.prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
+        let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.prefill_ms += total_ms;
+        if rlx_ir::env::flag("RLX_DFLASH_PROF") {
+            eprintln!(
+                "[rlx-dflash-prefill-prof] prompt_len={} short_min={} verify_from={} chunks={} verify_ms={:.2} commit_ms={:.2} total_ms={:.2}",
+                prompt.len(),
+                short_min,
+                verify_from,
+                prof_chunks,
+                prof_verify_ms,
+                prof_commit_ms,
+                total_ms,
+            );
+        }
         Ok((
             TargetStep {
                 dists: vec![SparseDist {
@@ -1649,7 +1670,7 @@ impl Qwen4DflashRunner {
                     format!("gdn.{gi}.scan"),
                     crate::decode::take_f32_buf(recycle, &s),
                 ));
-                if t.verify_layout.lazy_gdn_ring {
+                if t.verify_layout.lazy_gdn_ring && t.gdn_unflushed > 0 {
                     let r = active_graph.read_gpu_handle(&t.names.gdn_ring[gi])?;
                     tensors.push((
                         format!("gdn.{gi}.ring"),
@@ -1839,11 +1860,12 @@ impl Qwen4DflashRunner {
             calibrator_words,
         };
 
+        let gdn_unflushed = scalar("gdn_unflushed").unwrap_or(0) as usize;
         let n_gdn = self.target.names.gdn.len();
         let n_ple = self.target.names.ple.len();
         let mut gdn_conv: Vec<&[f32]> = Vec::with_capacity(n_gdn);
         let mut gdn_scan: Vec<&[f32]> = Vec::with_capacity(n_gdn);
-        let mut gdn_ring: Vec<&[f32]> = Vec::with_capacity(n_gdn);
+        let mut gdn_ring: Vec<Option<&[f32]>> = Vec::with_capacity(n_gdn);
         for gi in 0..n_gdn {
             let ck = format!("gdn.{gi}.conv");
             let sk = format!("gdn.{gi}.scan");
@@ -1867,15 +1889,18 @@ impl Qwen4DflashRunner {
             gdn_scan.push(s);
             if was_bound && self.target.verify_layout.lazy_gdn_ring {
                 let rk = format!("gdn.{gi}.ring");
-                let Some(r) = extra
+                if let Some(r) = extra
                     .tensors
                     .iter()
                     .find(|(k, _)| k == &rk)
                     .map(|(_, v)| v.as_slice())
-                else {
+                {
+                    gdn_ring.push(Some(r));
+                } else if gdn_unflushed == 0 {
+                    gdn_ring.push(None);
+                } else {
                     return false;
-                };
-                gdn_ring.push(r);
+                }
             }
         }
         let mut ple_conv: Vec<&[f32]> = Vec::with_capacity(n_ple);
@@ -1985,13 +2010,20 @@ impl Qwen4DflashRunner {
                 {
                     return false;
                 }
-                if self.target.verify_layout.lazy_gdn_ring
-                    && !self
-                        .target
-                        .verify
-                        .bind_gpu_handle(&self.target.names.gdn_ring[gi], gdn_ring[gi])
-                {
-                    return false;
+                if self.target.verify_layout.lazy_gdn_ring {
+                    let bound = match gdn_ring[gi] {
+                        Some(ring) => self
+                            .target
+                            .verify
+                            .bind_gpu_handle(&self.target.names.gdn_ring[gi], ring),
+                        None => self
+                            .target
+                            .verify
+                            .bind_gpu_handle_zeroed(&self.target.names.gdn_ring[gi]),
+                    };
+                    if !bound {
+                        return false;
+                    }
                 }
                 if let Some((b_verify, _, _)) = self.target.burst_verify.as_mut() {
                     if !b_verify.bind_gpu_handle(&self.target.names.gdn[gi][0], gdn_conv[gi])
@@ -1999,10 +2031,17 @@ impl Qwen4DflashRunner {
                     {
                         return false;
                     }
-                    if self.target.verify_layout.lazy_gdn_ring
-                        && !b_verify.bind_gpu_handle(&self.target.names.gdn_ring[gi], gdn_ring[gi])
-                    {
-                        return false;
+                    if self.target.verify_layout.lazy_gdn_ring {
+                        let bound = match gdn_ring[gi] {
+                            Some(ring) => {
+                                b_verify.bind_gpu_handle(&self.target.names.gdn_ring[gi], ring)
+                            }
+                            None => b_verify
+                                .bind_gpu_handle_zeroed(&self.target.names.gdn_ring[gi]),
+                        };
+                        if !bound {
+                            return false;
+                        }
                     }
                 }
             }

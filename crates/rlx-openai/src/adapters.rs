@@ -1078,12 +1078,8 @@ pub mod qwen4exp {
         fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
             let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
             let n = runner.position();
-            let can_continue = n > 0
-                && self
-                    .imported_session
-                    .load(std::sync::atomic::Ordering::Acquire)
-                && req.prompt_ids.len() > n
-                && runner.tokens() == &req.prompt_ids[..n];
+            let can_continue =
+                n > 0 && req.prompt_ids.len() > n && runner.tokens() == &req.prompt_ids[..n];
             self.imported_session
                 .store(false, std::sync::atomic::Ordering::Release);
             let prompt_tokens = req.prompt_ids.len();
@@ -1294,12 +1290,8 @@ pub mod qwen4exp {
         fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
             let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
             let n = runner.position();
-            let can_continue = n > 0
-                && self
-                    .imported_session
-                    .load(std::sync::atomic::Ordering::Acquire)
-                && req.prompt_ids.len() > n
-                && runner.tokens() == &req.prompt_ids[..n];
+            let can_continue =
+                n > 0 && req.prompt_ids.len() > n && runner.tokens() == &req.prompt_ids[..n];
             self.imported_session
                 .store(false, std::sync::atomic::Ordering::Release);
             let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
