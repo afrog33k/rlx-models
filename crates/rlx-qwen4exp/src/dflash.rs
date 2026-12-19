@@ -1659,6 +1659,14 @@ impl Qwen4DflashRunner {
         let n_attn = t.names.attn.len();
         let mut layers_k = Vec::with_capacity(n_attn);
         let mut layers_v = Vec::with_capacity(n_attn);
+        let take_owned = |recycle: &mut Vec<Vec<f32>>, mut owned: Vec<f32>, len: usize| -> Vec<f32> {
+            if recycle.is_empty() {
+                owned.truncate(len);
+                owned
+            } else {
+                crate::decode::take_f32_buf(recycle, &owned[..len])
+            }
+        };
         for ai in 0..n_attn {
             if t.handles_bound {
                 let k = active_graph.read_gpu_handle(&t.names.attn[ai][0])?;
@@ -1666,8 +1674,8 @@ impl Qwen4DflashRunner {
                 if k.len() < span || v.len() < span {
                     return None;
                 }
-                layers_k.push(crate::decode::take_f32_buf(recycle, &k[..span]));
-                layers_v.push(crate::decode::take_f32_buf(recycle, &v[..span]));
+                layers_k.push(take_owned(recycle, k, span));
+                layers_v.push(take_owned(recycle, v, span));
             } else {
                 let (k, v) = t.session.attn_cache(ai);
                 if k.len() < span || v.len() < span {
@@ -1683,20 +1691,14 @@ impl Qwen4DflashRunner {
             if t.handles_bound {
                 let c = active_graph.read_gpu_handle(&t.names.gdn[gi][0])?;
                 let s = active_graph.read_gpu_handle(&t.names.gdn[gi][1])?;
-                tensors.push((
-                    format!("gdn.{gi}.conv"),
-                    crate::decode::take_f32_buf(recycle, &c),
-                ));
-                tensors.push((
-                    format!("gdn.{gi}.scan"),
-                    crate::decode::take_f32_buf(recycle, &s),
-                ));
+                let c_len = c.len();
+                let s_len = s.len();
+                tensors.push((format!("gdn.{gi}.conv"), take_owned(recycle, c, c_len)));
+                tensors.push((format!("gdn.{gi}.scan"), take_owned(recycle, s, s_len)));
                 if t.verify_layout.lazy_gdn_ring && t.gdn_unflushed > 0 {
                     let r = active_graph.read_gpu_handle(&t.names.gdn_ring[gi])?;
-                    tensors.push((
-                        format!("gdn.{gi}.ring"),
-                        crate::decode::take_f32_buf(recycle, &r),
-                    ));
+                    let r_len = r.len();
+                    tensors.push((format!("gdn.{gi}.ring"), take_owned(recycle, r, r_len)));
                 }
             } else {
                 tensors.push((
@@ -1712,10 +1714,8 @@ impl Qwen4DflashRunner {
         for pi in 0..t.names.ple.len() {
             if t.handles_bound {
                 let p = active_graph.read_gpu_handle(&t.names.ple[pi])?;
-                tensors.push((
-                    format!("ple.{pi}.conv"),
-                    crate::decode::take_f32_buf(recycle, &p),
-                ));
+                let p_len = p.len();
+                tensors.push((format!("ple.{pi}.conv"), take_owned(recycle, p, p_len)));
             } else {
                 tensors.push((
                     format!("ple.{pi}.conv"),
@@ -1725,11 +1725,10 @@ impl Qwen4DflashRunner {
         }
 
         let dflash = self.drafter.export_session_state()?;
-        for (slot, kv) in dflash.cache.iter().enumerate() {
-            tensors.push((
-                format!("dflash.kv.{slot}"),
-                crate::decode::take_f32_buf(recycle, kv),
-            ));
+        let dflash_kv_slots = dflash.cache.len() as u64;
+        for (slot, kv) in dflash.cache.into_iter().enumerate() {
+            let kv_len = kv.len();
+            tensors.push((format!("dflash.kv.{slot}"), take_owned(recycle, kv, kv_len)));
         }
 
         let cal_u32: Vec<u32> = dflash
@@ -1760,7 +1759,7 @@ impl Qwen4DflashRunner {
                 ("gdn_unflushed".to_string(), t.gdn_unflushed as u64),
                 ("dflash.n_past".to_string(), dflash.n_past as u64),
                 ("dflash.kv_dim".to_string(), dflash.kv_dim as u64),
-                ("dflash.kv_slots".to_string(), dflash.cache.len() as u64),
+                ("dflash.kv_slots".to_string(), dflash_kv_slots),
                 ("dflash.burst_in".to_string(), u64::from(dflash.burst_in)),
                 (
                     "dflash.burst_streak".to_string(),
