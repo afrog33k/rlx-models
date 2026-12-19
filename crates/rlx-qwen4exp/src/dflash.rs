@@ -786,7 +786,7 @@ impl Qwen4DflashTarget {
             } else {
                 prompt.len()
             };
-            let tail_threshold = tail_chunk.map(|tc| tc * 2).unwrap_or(0);
+            let tail_threshold = tail_chunk.unwrap_or(0);
             let gpu_qsa_kv = prefill_slot.1.gpu_lowered_qsa_kv;
             let qsa_hnames: Vec<String> = if gpu_qsa_kv {
                 let layout = &prefill_slot.1;
