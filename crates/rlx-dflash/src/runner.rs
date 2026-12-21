@@ -501,6 +501,7 @@ impl VerbatimLookup {
 
     pub fn clear(&mut self) {
         self.history.clear();
+        self.min_match = 3;
     }
 
     pub fn push(&mut self, toks: &[u32]) {
@@ -514,6 +515,17 @@ impl VerbatimLookup {
     pub fn set_history(&mut self, toks: &[u32]) {
         self.history.clear();
         self.history.extend_from_slice(toks);
+        self.min_match = 3;
+    }
+
+    /// Adapt `min_match` upward on false-positive hits (`accepted < 2`) up to 5,
+    /// and relax back to 3 on strong verbatim hits (`accepted >= 4`).
+    pub fn record_outcome(&mut self, accepted: usize) {
+        if accepted < 2 {
+            self.min_match = (self.min_match + 1).min(5);
+        } else if accepted >= 4 {
+            self.min_match = 3;
+        }
     }
 
     /// Match the longest recent suffix `[min_match..=max_match]` ending at `anchor`
@@ -747,6 +759,7 @@ pub struct DflashDrafter {
     burst_state: BurstState,
     /// Rolling `k=15` prompt/history verbatim matcher.
     verbatim: VerbatimLookup,
+    last_was_verbatim: bool,
     /// Online logistic acceptance calibrator and most recent draft margins.
     calibrator: OnlineAcceptCalibrator,
     last_margins: Vec<f32>,
@@ -938,6 +951,7 @@ impl DflashDrafter {
             scratch,
             burst_state,
             verbatim,
+            last_was_verbatim: false,
             calibrator: OnlineAcceptCalibrator::default(),
             last_margins: Vec::new(),
             max_block,
@@ -1022,6 +1036,15 @@ impl DflashDrafter {
     }
 
     pub fn notify_accepted(&mut self, draft_len: usize, accepted: usize) {
+        if self.last_was_verbatim {
+            self.last_was_verbatim = false;
+            self.verbatim.record_outcome(accepted);
+            if accepted >= 2 {
+                self.burst_state.record(draft_len, accepted);
+            }
+            self.last_margins.clear();
+            return;
+        }
         self.burst_state.record(draft_len, accepted);
         if self.opts.online_cal && !self.last_margins.is_empty() {
             self.calibrator.observe_round(&self.last_margins, accepted);
@@ -1066,6 +1089,7 @@ impl DflashDrafter {
         self.n_past = 0;
         self.burst_state.reset();
         self.verbatim.clear();
+        self.last_was_verbatim = false;
         self.calibrator.reset();
         self.last_margins.clear();
     }
@@ -1168,6 +1192,7 @@ impl DflashDrafter {
         }
         self.n_past = state.n_past;
         self.verbatim.set_history(&state.verbatim_history);
+        self.last_was_verbatim = false;
         self.burst_state
             .restore_parts(state.burst_in, state.burst_streak);
         self.rng = Philox4x32::from_state_words(state.rng_words);
@@ -1366,6 +1391,7 @@ impl DflashDrafter {
         }
 
         // k=15 verbatim prompt/history lookup ahead of neural drafting (greedy parity).
+        self.last_was_verbatim = false;
         let verbatim_disabled = std::env::var("RLX_DFLASH_NO_VERBATIM")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
@@ -1374,6 +1400,7 @@ impl DflashDrafter {
             if let Some(v_draft) = self.verbatim.match_tokens(anchor, max_k)
                 && v_draft.len() >= self.opts.n_min
             {
+                self.last_was_verbatim = true;
                 self.last_margins.clear();
                 return Ok((v_draft, Vec::new()));
             }
@@ -2382,6 +2409,26 @@ mod tests {
         b.record(15, 2);
         assert!(!b.is_burst());
         assert_eq!(b.active_block(), 8);
+    }
+
+    #[test]
+    fn verbatim_backoff_raises_min_match_on_miss_and_recovers_on_hit() {
+        let mut v = VerbatimLookup::new(15);
+        assert_eq!(v.min_match, 3);
+        v.record_outcome(0);
+        assert_eq!(v.min_match, 4);
+        v.record_outcome(1);
+        assert_eq!(v.min_match, 5);
+        v.record_outcome(0);
+        assert_eq!(v.min_match, 5);
+        v.record_outcome(3);
+        assert_eq!(v.min_match, 5);
+        v.record_outcome(4);
+        assert_eq!(v.min_match, 3);
+        v.record_outcome(0);
+        assert_eq!(v.min_match, 4);
+        v.clear();
+        assert_eq!(v.min_match, 3);
     }
 
     #[test]

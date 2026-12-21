@@ -209,11 +209,17 @@ impl AdaptiveVerifyController {
         if !self.enabled || drafted == 0 {
             return;
         }
-        self.ema_accept = 0.7 * self.ema_accept + 0.3 * (accepted as f64);
+        let eff_accept = if drafted <= 3 && accepted == drafted {
+            6.0
+        } else {
+            accepted as f64
+        };
+        self.ema_accept = 0.7 * self.ema_accept + 0.3 * eff_accept;
         if self.prefer_slim {
             if self.probe_countdown == 0 {
                 if accepted >= 4 {
                     self.prefer_slim = false;
+                    self.ema_accept = self.ema_accept.max(4.5);
                     self.low_streak = 0;
                     self.full_streak = 0;
                 } else {
@@ -223,6 +229,7 @@ impl AdaptiveVerifyController {
                 self.full_streak += 1;
                 if self.full_streak >= 2 {
                     self.prefer_slim = false;
+                    self.ema_accept = self.ema_accept.max(4.5);
                     self.low_streak = 0;
                     self.full_streak = 0;
                     self.probe_countdown = 0;
@@ -2913,7 +2920,13 @@ impl Qwen4DflashRunner {
         while out.len() < n_new && self.target.consumed < self.target.cap {
             let room = self.target.cap - self.target.consumed;
             let remaining = n_new - out.len();
-            let draft_cap = adaptive.draft_cap(self.target.block_size);
+            let max_block = self
+                .target
+                .burst_verify
+                .as_ref()
+                .map(|(_, _, c)| *c)
+                .unwrap_or(self.target.block_size);
+            let draft_cap = adaptive.draft_cap(max_block);
             let draft_limit = room
                 .saturating_sub(1)
                 .min(remaining.saturating_sub(1))
@@ -3065,6 +3078,20 @@ mod tests {
         ctrl.record(3, 3);
         ctrl.record(3, 3);
         assert_eq!(ctrl.draft_cap(8), 7);
+        // Single accepted=3 out of 7 after recovery must not immediately drop back into slim.
+        ctrl.record(7, 3);
+        assert_eq!(ctrl.draft_cap(8), 7);
+    }
+
+    #[test]
+    fn adaptive_verify_controller_respects_burst_block_size() {
+        let disabled = AdaptiveVerifyController::new(false);
+        assert_eq!(disabled.draft_cap(8), 7);
+        assert_eq!(disabled.draft_cap(16), 15);
+
+        let enabled = AdaptiveVerifyController::new(true);
+        assert_eq!(enabled.draft_cap(8), 7);
+        assert_eq!(enabled.draft_cap(16), 15);
     }
 
     #[test]

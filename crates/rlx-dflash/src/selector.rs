@@ -398,23 +398,19 @@ impl VerifyCostModel {
         )
     }
 
-    /// Hardware-calibrated preset for Apple M2 Ultra (60 GPU cores, 800 GB/s,
-    /// Metal 3.2, UD-IQ4_XS + DFlash2: `m=1 ~6.3ms`, `m=4 ~25.0ms`, `m=8 ~41.0ms`).
+    /// Hardware-calibrated preset for Apple M2 Ultra (76 GPU cores, 800 GB/s,
+    /// Metal 3.2, Wave 30.2 UD-IQ4_XS + DFlash2: `m<=4 ~28.5ms`, `m=8 ~35.0ms`,
+    /// `m=16 ~52.7ms`, `draft ~3.8ms`).
     pub fn m2_ultra() -> Self {
-        const C0_BASE: f32 = 6.32;
-        let mut model = Self::from_anchors(
-            &[
-                (1, 1.00),
-                (2, 2.85),
-                (4, 3.96),
-                (8, 6.49),
-                (12, 8.60),
-                (16, 10.60),
+        Self {
+            costs: [
+                1.00, 1.00, 1.00, 1.00, 1.23, 1.23, 1.23, 1.23, 1.85, 1.85, 1.85, 1.85, 1.85,
+                1.85, 1.85, 1.85,
             ],
-            0.80,
-        );
-        model.c0_base_ms = C0_BASE;
-        model
+            draft_overhead: 0.13,
+            c0_base_ms: 28.5,
+            qsa_slope_ms: 0.0,
+        }
     }
 
     /// Hardware-calibrated preset for AMD Strix Halo (`gfx1151`), using
@@ -502,6 +498,8 @@ impl VerifyCostModel {
                     .is_some_and(|a| a.starts_with("gfx115"));
                 if is_strix {
                     Self::strix_halo()
+                } else if cfg!(target_os = "macos") {
+                    Self::m2_ultra()
                 } else {
                     Self::r9700()
                 }
@@ -1717,5 +1715,16 @@ mod tests {
             &dec_hi.blocks[0].tokens[..dec_lo.blocks[0].tokens.len()],
             dec_lo.blocks[0].tokens.as_slice()
         );
+    }
+
+    #[test]
+    fn m2_ultra_bucket_flat_selects_full_slim_or_base_buckets() {
+        let cfg = RatePruneConfig::default();
+        let m2u = VerifyCostModel::m2_ultra();
+        let uncertain = [0.60, 0.50, 0.40, 0.30, 0.25, 0.20, 0.15];
+        assert_eq!(cfg.optimal_k(&uncertain, &m2u, 512), 3);
+
+        let confident = [0.95; 7];
+        assert_eq!(cfg.optimal_k(&confident, &m2u, 512), 7);
     }
 }
