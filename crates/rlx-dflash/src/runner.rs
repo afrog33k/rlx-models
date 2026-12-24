@@ -77,8 +77,8 @@ use rlx_runtime::spec_decode::{AcceptDecision, SparseDist, speculative_accept_sp
 use rlx_runtime::{CompiledGraph, Device, Session};
 
 use crate::builder::{
-    DecoderOutputs, ShortlistPlan, build_decoder_graph_with_rocm_windowed, build_encoder_graph,
-    build_kv_inject_graph_with_rocm_opts, rope_tables,
+    DecoderOutputs, ShortlistPlan, build_decoder_graph_with_rocm_windowed,
+    build_enc_kv_inject_graph_with_rocm_opts, rope_tables,
 };
 use crate::config::{DflashConfig, hf_to_dflash_name};
 use crate::selector::{
@@ -264,23 +264,139 @@ impl Default for DrafterOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftWeightQuant {
+    None,
+    Q8_0,
+    Q4K,
+}
+
+impl DraftWeightQuant {
+    fn from_env() -> Self {
+        match rlx_ir::env::var("RLX_DFLASH_WEIGHT_QUANT") {
+            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "none" | "f32" | "0" | "off" | "false" => Self::None,
+                "q4_k" | "q4k" => Self::Q4K,
+                _ => Self::Q8_0,
+            },
+            None => Self::Q8_0,
+        }
+    }
+}
+
+fn is_dflash_linear_proj(key: &str) -> bool {
+    if matches!(key, "fc.weight" | "selector_hidden.weight") {
+        return true;
+    }
+    let Some(rest) = key.strip_prefix("blk.") else {
+        return false;
+    };
+    let Some((_, tail)) = rest.split_once('.') else {
+        return false;
+    };
+    matches!(
+        tail,
+        "attn_q.weight"
+            | "attn_k.weight"
+            | "attn_v.weight"
+            | "attn_output.weight"
+            | "ffn_gate.weight"
+            | "ffn_up.weight"
+            | "ffn_down.weight"
+            | "attn_conv_proj.weight"
+            | "ffn_conv_proj.weight"
+    )
+}
+
+fn transpose_2d_f32(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        let src_row = &data[r * cols..(r + 1) * cols];
+        for (c, &v) in src_row.iter().enumerate() {
+            out[c * rows + r] = v;
+        }
+    }
+    out
+}
+
 /// Adapts an HF safetensors drafter [`WeightLoader`] via [`hf_to_dflash_name`],
 /// optionally forwarding `"output.weight"` from a target [`WeightLoader`] so
-/// quantized LM heads remain packed instead of expanding to F32.
+/// quantized LM heads remain packed instead of expanding to F32, and packing
+/// 2D drafter projections on load (`RLX_DFLASH_WEIGHT_QUANT`, default `q8_0`).
 pub struct HfDflashLoader {
     draft: Box<dyn WeightLoader>,
     target: Option<Box<dyn WeightLoader>>,
     map: HashMap<String, String>,
+    packed_draft: HashMap<String, (rlx_ir::quant::QuantScheme, Vec<usize>, Vec<u8>)>,
+    fallback_f32: HashMap<String, (Vec<f32>, Vec<usize>)>,
 }
 
 impl HfDflashLoader {
     pub fn new(draft: Box<dyn WeightLoader>, target: Option<Box<dyn WeightLoader>>) -> Self {
-        let map = draft
+        Self::with_quant(draft, target, DraftWeightQuant::from_env())
+    }
+
+    fn with_quant(
+        mut draft: Box<dyn WeightLoader>,
+        target: Option<Box<dyn WeightLoader>>,
+        quant: DraftWeightQuant,
+    ) -> Self {
+        let map: HashMap<String, String> = draft
             .remaining_keys()
             .into_iter()
             .filter_map(|k| hf_to_dflash_name(&k).map(|v| (v, k)))
             .collect();
-        Self { draft, target, map }
+        let mut packed_draft = HashMap::new();
+        let mut fallback_f32 = HashMap::new();
+        if let Some((ggml_ty, scheme, k_align)) = match quant {
+            DraftWeightQuant::None => None,
+            DraftWeightQuant::Q8_0 => Some((
+                rlx_gguf::GgmlType::Q8_0,
+                rlx_ir::quant::QuantScheme::GgufQ8_0,
+                128usize,
+            )),
+            DraftWeightQuant::Q4K => Some((
+                rlx_gguf::GgmlType::Q4K,
+                rlx_ir::quant::QuantScheme::GgufQ4K,
+                256usize,
+            )),
+        } {
+            let mut total_bytes = 0usize;
+            for (dflash_key, hf_key) in &map {
+                if !is_dflash_linear_proj(dflash_key) {
+                    continue;
+                }
+                if let Ok((data, shape)) = draft.take(hf_key) {
+                    let can_pack = shape.len() == 2
+                        && shape[1] >= k_align
+                        && shape[1].is_multiple_of(k_align)
+                        && data.len() == shape[0] * shape[1];
+                    if can_pack
+                        && let Ok(bytes) = rlx_gguf::quantize::quantize(&data, ggml_ty)
+                    {
+                        total_bytes += bytes.len();
+                        packed_draft.insert(dflash_key.clone(), (scheme, shape, bytes));
+                    } else {
+                        fallback_f32.insert(dflash_key.clone(), (data, shape));
+                    }
+                }
+            }
+            if rlx_ir::env::flag("RLX_DFLASH_PROF") {
+                eprintln!(
+                    "[rlx-dflash] quantized {} HF drafter projections to {:?} ({:.1} MiB packed)",
+                    packed_draft.len(),
+                    quant,
+                    total_bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+        Self {
+            draft,
+            target,
+            map,
+            packed_draft,
+            fallback_f32,
+        }
     }
 
     fn src(&self, key: &str) -> Result<&str> {
@@ -308,6 +424,9 @@ impl WeightLoader for HfDflashLoader {
         {
             return tgt.take("output.weight");
         }
+        if let Some(v) = self.fallback_f32.remove(key) {
+            return Ok(v);
+        }
         let s = self.src(key)?.to_string();
         self.draft.take(&s)
     }
@@ -316,6 +435,13 @@ impl WeightLoader for HfDflashLoader {
             && let Some(ref mut tgt) = self.target
         {
             return tgt.take_transposed("output.weight");
+        }
+        if let Some((data, shape)) = self.fallback_f32.remove(key) {
+            if shape.len() == 2 {
+                let (r, c) = (shape[0], shape[1]);
+                return Ok((transpose_2d_f32(&data, r, c), vec![c, r]));
+            }
+            return Ok((data, shape));
         }
         let s = self.src(key)?.to_string();
         self.draft.take_transposed(&s)
@@ -327,7 +453,9 @@ impl WeightLoader for HfDflashLoader {
                 .as_ref()
                 .and_then(|t| t.packed_meta("output.weight"));
         }
-        None
+        self.packed_draft
+            .get(key)
+            .map(|(scheme, shape, _)| (*scheme, shape.clone()))
     }
     fn tensor_bytes_borrowed(&self, key: &str) -> Option<&[u8]> {
         if key == "output.weight" {
@@ -336,7 +464,7 @@ impl WeightLoader for HfDflashLoader {
                 .as_ref()
                 .and_then(|t| t.tensor_bytes_borrowed("output.weight"));
         }
-        None
+        self.packed_draft.get(key).map(|(_, _, bytes)| bytes.as_slice())
     }
     fn read_tensor_bytes_into(&self, key: &str, buf: &mut Vec<u8>) -> Result<bool> {
         if key == "output.weight"
@@ -723,16 +851,15 @@ pub struct DflashDrafterState {
 /// at least 64 rows at once (turns ~149 sequential inject pairs into ~19).
 const PREFILL_INJECT_CHUNK: usize = 64;
 
-/// The drafter: three graphs, a KV cache, and the block-proposal step.
+/// The drafter: fused encoder+inject graph, decoder buckets, and a KV cache.
 pub struct DflashDrafter {
     cfg: DflashConfig,
     opts: DrafterOptions,
-    /// Positions injected per encoder/inject call. Short batches zero-pad.
+    /// Positions injected per fused encoder/inject call. Short batches zero-pad.
     chunk: usize,
-    encoder: CompiledGraph,
     inject: CompiledGraph,
-    /// Optional wider `(prefill_chunk, encoder, inject)` pair for long tap injections.
-    prefill_inject: Option<(usize, CompiledGraph, CompiledGraph)>,
+    /// Optional wider `(prefill_chunk, enc_inject)` pair for long tap injections.
+    prefill_inject: Option<(usize, CompiledGraph)>,
     /// Decoder per cache bucket, ascending (`block = cfg.block_size`, e.g. 8).
     decoders: Vec<(usize, CompiledGraph, DecoderOutputs)>,
     /// Optional burst decoders (`block = max_block_size`, e.g. 16), ascending.
@@ -786,34 +913,29 @@ impl DflashDrafter {
         }
         let mut w = ReplayLoader::new(weights);
         let device = opts.device;
-        let chunk = cfg.block_size + 1;
+        let chunk = cfg.block_size;
 
         let rocm_fused = matches!(device, Device::Rocm | Device::Cuda)
             && !rlx_ir::env::flag("RLX_DFLASH_ROCM_FUSED_DISABLE");
 
         let max_block = opts.max_block_size.max(cfg.block_size);
         let mut packed = HashMap::new();
-        let (g, p) = build_encoder_graph(&cfg, &mut w, 1, chunk, &mut packed)?;
-        let mut encoder = Session::new(device).compile(g);
-        bind(&mut encoder, p, &packed, &w, None)?;
-
-        let mut packed = HashMap::new();
-        let (g, p) =
-            build_kv_inject_graph_with_rocm_opts(&cfg, &mut w, 1, chunk, rocm_fused, &mut packed)?;
+        let (g, p) = build_enc_kv_inject_graph_with_rocm_opts(
+            &cfg,
+            &mut w,
+            1,
+            chunk,
+            rocm_fused,
+            &mut packed,
+        )?;
         let mut inject = Session::new(device).compile(g);
         bind(&mut inject, p, &packed, &w, None)?;
 
-        let mut prefill_inject = if opts.max_context >= PREFILL_INJECT_CHUNK
+        let prefill_inject = if opts.max_context >= PREFILL_INJECT_CHUNK
             && PREFILL_INJECT_CHUNK > chunk
         {
-            let mut p_enc_packed = HashMap::new();
-            let (pg_enc, pp_enc) =
-                build_encoder_graph(&cfg, &mut w, 1, PREFILL_INJECT_CHUNK, &mut p_enc_packed)?;
-            let mut p_enc = Session::new(device).compile(pg_enc);
-            bind(&mut p_enc, pp_enc, &p_enc_packed, &w, None)?;
-
             let mut p_inj_packed = HashMap::new();
-            let (pg_inj, pp_inj) = build_kv_inject_graph_with_rocm_opts(
+            let (pg_inj, pp_inj) = build_enc_kv_inject_graph_with_rocm_opts(
                 &cfg,
                 &mut w,
                 1,
@@ -823,7 +945,7 @@ impl DflashDrafter {
             )?;
             let mut p_inj = Session::new(device).compile(pg_inj);
             bind(&mut p_inj, pp_inj, &p_inj_packed, &w, None)?;
-            Some((PREFILL_INJECT_CHUNK, p_enc, p_inj))
+            Some((PREFILL_INJECT_CHUNK, p_inj))
         } else {
             None
         };
@@ -885,7 +1007,6 @@ impl DflashDrafter {
             .collect();
         let resident_kv = matches!(device, Device::Rocm | Device::Cuda | Device::Metal)
             && !rlx_ir::env::flag("RLX_DFLASH_NO_RESIDENT_KV")
-            && inject.prepare_resident_gpu_handle("dflash_fused")
             && decoders.iter_mut().all(|(_, dec, _)| {
                 kv_handle_names
                     .iter()
@@ -896,12 +1017,6 @@ impl DflashDrafter {
                     .iter()
                     .all(|n| dec.prepare_resident_gpu_handle(n))
             });
-        if resident_kv
-            && let Some((_, _, p_inj)) = prefill_inject.as_mut()
-            && !p_inj.prepare_resident_gpu_handle("dflash_fused")
-        {
-            prefill_inject = None;
-        }
 
         let host_selector_codebooks = if opts.host_embed && cfg.dflash2.is_some() {
             let (prev, _) = w
@@ -934,7 +1049,6 @@ impl DflashDrafter {
             cfg,
             opts,
             chunk,
-            encoder,
             inject,
             prefill_inject,
             decoders,
@@ -1221,7 +1335,6 @@ impl DflashDrafter {
         }
         let rows = taps.len() / tap_dim;
         let kv_dim = self.cfg.kv_proj_dim();
-        let h = self.cfg.hidden_size;
         let mut cur_past = self.n_past;
         let keep_from = if self.rolling_window {
             (cur_past + rows).saturating_sub(self.ring_cap)
@@ -1237,17 +1350,12 @@ impl DflashDrafter {
                 cur_past += skip;
                 continue;
             }
-            let (c_width, enc, inj, n) = if rows - start >= PREFILL_INJECT_CHUNK
-                && let Some((p_chunk, p_enc, p_inj)) = self.prefill_inject.as_mut()
+            let (c_width, inj, n) = if rows - start >= PREFILL_INJECT_CHUNK
+                && let Some((p_chunk, p_inj)) = self.prefill_inject.as_mut()
             {
-                (*p_chunk, p_enc, p_inj, *p_chunk)
+                (*p_chunk, p_inj, *p_chunk)
             } else {
-                (
-                    self.chunk,
-                    &mut self.encoder,
-                    &mut self.inject,
-                    (rows - start).min(self.chunk),
-                )
+                (self.chunk, &mut self.inject, (rows - start).min(self.chunk))
             };
             let mut padded = vec![0f32; c_width * tap_dim];
             padded[..n * tap_dim].copy_from_slice(&taps[start * tap_dim..(start + n) * tap_dim]);
@@ -1256,13 +1364,12 @@ impl DflashDrafter {
             let (cos, sin) = rope_tables(&positions, self.cfg.head_dim, self.cfg.rope_theta);
 
             if self.resident_kv {
-                enc.run_read_outputs(&[("dflash_taps", padded.as_slice())], Some(&[]));
-                if !inj.copy_outputs_to_handles_from(enc, &[("dflash_fused", 0, 0, 0, c_width * h)])
-                {
-                    bail!("dflash: D2D copy encoder -> inject failed");
-                }
                 inj.run_read_outputs(
-                    &[("rope_cos", cos.as_slice()), ("rope_sin", sin.as_slice())],
+                    &[
+                        ("dflash_taps", padded.as_slice()),
+                        ("rope_cos", cos.as_slice()),
+                        ("rope_sin", sin.as_slice()),
+                    ],
                     Some(&[]),
                 );
                 if self.rolling_window {
@@ -1325,12 +1432,8 @@ impl DflashDrafter {
                     }
                 }
             } else {
-                let fused = enc
-                    .run(&[("dflash_taps", padded.as_slice())])
-                    .remove(0);
-
                 let out = inj.run(&[
-                    ("dflash_fused", fused.as_slice()),
+                    ("dflash_taps", padded.as_slice()),
                     ("rope_cos", cos.as_slice()),
                     ("rope_sin", sin.as_slice()),
                 ]);
@@ -2518,7 +2621,7 @@ mod tests {
 
     #[test]
     fn rolling_window_ring_cache_matches_unrolled_sliding_window_cpu_parity() {
-        use crate::builder::{build_kv_inject_graph, rope_tables};
+        use crate::builder::{build_encoder_graph, build_kv_inject_graph, rope_tables};
         use crate::runner::DflashDrafter;
 
         let mut cfg = crate::builder::tests::cfg(None);
@@ -2805,5 +2908,141 @@ mod tests {
         assert!(d_batched.restore_session_state(&snap));
         let (got_next, _) = d_batched.propose(9).unwrap();
         assert_eq!(got_next, want_next);
+    }
+
+    #[test]
+    fn hf_dflash_loader_quantizes_linear_projections_to_q8_0_and_q4k() {
+        use rlx_ir::GraphExt;
+
+        struct MemLoader(HashMap<String, (Vec<f32>, Vec<usize>)>);
+        impl WeightLoader for MemLoader {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn take(&mut self, key: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+                self.0
+                    .remove(key)
+                    .with_context(|| format!("missing test tensor {key}"))
+            }
+            fn take_transposed(&mut self, key: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+                let (data, shape) = self.take(key)?;
+                if shape.len() == 2 {
+                    Ok((transpose_2d_f32(&data, shape[0], shape[1]), vec![shape[1], shape[0]]))
+                } else {
+                    Ok((data, shape))
+                }
+            }
+            fn remaining_keys(&self) -> Vec<String> {
+                self.0.keys().cloned().collect()
+            }
+        }
+
+        let make_synth = || {
+            let mut m = HashMap::new();
+            let fc: Vec<f32> = (0..16 * 256)
+                .map(|i| (((i * 23 + 5) % 199) as f32 - 99.0) * 0.01)
+                .collect();
+            let qproj: Vec<f32> = (0..16 * 256)
+                .map(|i| (((i * 19 + 11) % 179) as f32 - 89.0) * 0.01)
+                .collect();
+            let norm: Vec<f32> = (0..256).map(|i| 1.0 + (i as f32) * 0.001).collect();
+            let pred: Vec<f32> = (0..32 * 256)
+                .map(|i| (((i * 7 + 3) % 113) as f32 - 56.0) * 0.01)
+                .collect();
+            m.insert("fc.weight".to_string(), (fc, vec![16, 256]));
+            m.insert(
+                "model.layers.0.self_attn.q_proj.weight".to_string(),
+                (qproj, vec![16, 256]),
+            );
+            m.insert(
+                "model.layers.0.input_layernorm.weight".to_string(),
+                (norm, vec![256]),
+            );
+            m.insert(
+                "candidate_selector.predecessor_codebook".to_string(),
+                (pred, vec![32, 256]),
+            );
+            m
+        };
+
+        // 1. Default Q8_0 packs linear projections while keeping norms & codebooks F32.
+        let mut q8_loader = HfDflashLoader::with_quant(
+            Box::new(MemLoader(make_synth())),
+            None,
+            DraftWeightQuant::Q8_0,
+        );
+        assert_eq!(
+            q8_loader.packed_meta("fc.weight"),
+            Some((rlx_ir::quant::QuantScheme::GgufQ8_0, vec![16, 256]))
+        );
+        assert_eq!(
+            q8_loader.packed_meta("blk.0.attn_q.weight"),
+            Some((rlx_ir::quant::QuantScheme::GgufQ8_0, vec![16, 256]))
+        );
+        assert!(q8_loader.packed_meta("blk.0.attn_norm.weight").is_none());
+        assert!(q8_loader.packed_meta("selector_predecessor.weight").is_none());
+
+        // CPU DequantMatMul parity check for quantized `fc.weight` vs dense F32.
+        let packed_fc = q8_loader.tensor_bytes_borrowed("fc.weight").unwrap().to_vec();
+        let (fc_f32, _) = MemLoader(make_synth()).take_transposed("fc.weight").unwrap();
+        let x: Vec<f32> = (0..4 * 256)
+            .map(|i| (((i * 13 + 7) % 151) as f32 - 75.0) * 0.01)
+            .collect();
+        let mut g_ref = rlx_ir::Graph::new("fc_f32");
+        let gx = g_ref.input("x", rlx_ir::Shape::new(&[4, 256], DType::F32));
+        let gw = g_ref.param("w", rlx_ir::Shape::new(&[256, 16], DType::F32));
+        let gy = g_ref.mm(gx, gw);
+        g_ref.set_outputs(vec![gy]);
+        let mut c_ref = Session::new(Device::Cpu).compile(g_ref);
+        c_ref.set_param("w", &fc_f32);
+        let y_ref = c_ref.run(&[("x", x.as_slice())]).remove(0);
+
+        let mut g_q8 = rlx_ir::Graph::new("fc_q8");
+        let qx = g_q8.input("x", rlx_ir::Shape::new(&[4, 256], DType::F32));
+        let qw = g_q8.param("w", rlx_ir::Shape::new(&[packed_fc.len()], DType::U8));
+        let qy = g_q8.add_node(
+            rlx_ir::op::Op::DequantMatMul {
+                scheme: rlx_ir::quant::QuantScheme::GgufQ8_0,
+            },
+            vec![qx, qw],
+            rlx_ir::Shape::new(&[4, 16], DType::F32),
+        );
+        g_q8.set_outputs(vec![qy]);
+        let mut c_q8 = Session::new(Device::Cpu).compile(g_q8);
+        c_q8.set_param_typed("w", &packed_fc, DType::U8);
+        let y_q8 = c_q8.run(&[("x", x.as_slice())]).remove(0);
+        let peak = y_ref.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let max_abs = y_ref
+            .iter()
+            .zip(&y_q8)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs <= 5e-2 && max_abs <= 1e-2 * (1.0 + peak),
+            "Q8_0 DequantMatMul max_abs={max_abs} peak={peak}"
+        );
+
+        let (_, norm_shape) = q8_loader.take("blk.0.attn_norm.weight").unwrap();
+        assert_eq!(norm_shape, vec![256]);
+        let (_, pred_shape) = q8_loader.take("selector_predecessor.weight").unwrap();
+        assert_eq!(pred_shape, vec![32, 256]);
+
+        // 2. Q4K via env var packs projections to GgufQ4K.
+        let q4_loader = {
+            let _q = rlx_ir::env::scoped("RLX_DFLASH_WEIGHT_QUANT", "q4_k");
+            HfDflashLoader::new(Box::new(MemLoader(make_synth())), None)
+        };
+        assert_eq!(
+            q4_loader.packed_meta("fc.weight"),
+            Some((rlx_ir::quant::QuantScheme::GgufQ4K, vec![16, 256]))
+        );
+
+        // 3. None via env var leaves all projections unpacked F32.
+        let none_loader = {
+            let _q = rlx_ir::env::scoped("RLX_DFLASH_WEIGHT_QUANT", "none");
+            HfDflashLoader::new(Box::new(MemLoader(make_synth())), None)
+        };
+        assert!(none_loader.packed_meta("fc.weight").is_none());
+        assert!(none_loader.packed_meta("blk.0.attn_q.weight").is_none());
     }
 }

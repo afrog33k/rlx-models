@@ -527,18 +527,59 @@ impl Qwen4DflashTarget {
             VerifyBucket::Burst if self.burst_verify.is_none() => return Ok(()),
             _ => {}
         }
-        let names: Vec<&str> = self
-            .resident_handle_names
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let kv_prefix_bytes = self.consumed * kv_w * std::mem::size_of::<f32>();
+        let gdn_ring_stride =
+            2 * self.cfg.n_v_heads() * self.cfg.ssm_state_size + self.cfg.n_v_heads();
+        let gdn_ring_cap_bytes = if self.gdn_unflushed == 0 {
+            0
+        } else if self.gdn_state_base + self.gdn_unflushed <= GDN_SCAN_RING_SLOTS {
+            (self.gdn_state_base + self.gdn_unflushed)
+                * gdn_ring_stride
+                * std::mem::size_of::<f32>()
+        } else {
+            usize::MAX
+        };
+        let mut items: Vec<(&str, usize)> = Vec::with_capacity(self.resident_handle_names.len());
+        if !self.verify_layout.gpu_lowered_qsa_kv {
+            for ai in 0..self.names.attn.len() {
+                items.push((self.names.attn[ai][0].as_str(), kv_prefix_bytes));
+                items.push((self.names.attn[ai][1].as_str(), kv_prefix_bytes));
+            }
+        } else {
+            for ai in 0..self.names.attn.len() {
+                if self.verify_layout.kv_quant == KvQuantMode::Int8 {
+                    items.push((self.names.attn_q[ai][0].as_str(), usize::MAX));
+                    items.push((self.names.attn_q[ai][1].as_str(), usize::MAX));
+                    items.push((self.names.attn_scale[ai][0].as_str(), usize::MAX));
+                    items.push((self.names.attn_scale[ai][1].as_str(), usize::MAX));
+                } else {
+                    items.push((self.names.attn[ai][0].as_str(), usize::MAX));
+                    items.push((self.names.attn[ai][1].as_str(), usize::MAX));
+                }
+                if self.verify_layout.qsa_long_ctx {
+                    items.push((self.names.idx_pooled[ai].as_str(), usize::MAX));
+                    items.push((self.names.idx_tail[ai].as_str(), usize::MAX));
+                }
+            }
+        }
+        for (gi, g) in self.names.gdn.iter().enumerate() {
+            items.push((g[0].as_str(), usize::MAX));
+            items.push((g[1].as_str(), usize::MAX));
+            if self.verify_layout.lazy_gdn_ring {
+                items.push((self.names.gdn_ring[gi].as_str(), gdn_ring_cap_bytes));
+            }
+        }
+        for p in &self.names.ple {
+            items.push((p.as_str(), usize::MAX));
+        }
         let src_bucket = self.active_verify_bucket;
         let t_sw = Instant::now();
         let (ok, new_layout, new_chunk) = match (src_bucket, target_bucket) {
             (VerifyBucket::Base, VerifyBucket::Burst) => {
                 let (b_verify, b_layout, b_chunk) = self.burst_verify.as_mut().unwrap();
                 (
-                    b_verify.copy_gpu_handles_from(&self.verify, &names),
+                    b_verify.copy_gpu_handles_capped_from(&self.verify, &items),
                     b_layout.clone(),
                     *b_chunk,
                 )
@@ -546,7 +587,7 @@ impl Qwen4DflashTarget {
             (VerifyBucket::Burst, VerifyBucket::Base) => {
                 let (b_verify, _, _) = self.burst_verify.as_ref().unwrap();
                 (
-                    self.verify.copy_gpu_handles_from(b_verify, &names),
+                    self.verify.copy_gpu_handles_capped_from(b_verify, &items),
                     self.verify_layout.clone(),
                     self.block_size,
                 )
@@ -554,7 +595,7 @@ impl Qwen4DflashTarget {
             (VerifyBucket::Base, VerifyBucket::Slim) => {
                 let (s_verify, s_layout, s_chunk) = self.slim_verify.as_mut().unwrap();
                 (
-                    s_verify.copy_gpu_handles_from(&self.verify, &names),
+                    s_verify.copy_gpu_handles_capped_from(&self.verify, &items),
                     s_layout.clone(),
                     *s_chunk,
                 )
@@ -562,7 +603,7 @@ impl Qwen4DflashTarget {
             (VerifyBucket::Slim, VerifyBucket::Base) => {
                 let (s_verify, _, _) = self.slim_verify.as_ref().unwrap();
                 (
-                    self.verify.copy_gpu_handles_from(s_verify, &names),
+                    self.verify.copy_gpu_handles_capped_from(s_verify, &items),
                     self.verify_layout.clone(),
                     self.block_size,
                 )
@@ -571,7 +612,7 @@ impl Qwen4DflashTarget {
                 let s_verify = &self.slim_verify.as_ref().unwrap().0;
                 let (b_verify, b_layout, b_chunk) = self.burst_verify.as_mut().unwrap();
                 (
-                    b_verify.copy_gpu_handles_from(s_verify, &names),
+                    b_verify.copy_gpu_handles_capped_from(s_verify, &items),
                     b_layout.clone(),
                     *b_chunk,
                 )
@@ -580,7 +621,7 @@ impl Qwen4DflashTarget {
                 let b_verify = &self.burst_verify.as_ref().unwrap().0;
                 let (s_verify, s_layout, s_chunk) = self.slim_verify.as_mut().unwrap();
                 (
-                    s_verify.copy_gpu_handles_from(b_verify, &names),
+                    s_verify.copy_gpu_handles_capped_from(b_verify, &items),
                     s_layout.clone(),
                     *s_chunk,
                 )
