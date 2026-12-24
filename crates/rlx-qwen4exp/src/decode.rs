@@ -652,8 +652,8 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
     if verify_resident && scan_mode != ScanState::Portable {
         bail!("qwen4exp: verify_resident requires ScanState::Portable input handles");
     }
-    if lazy_gdn_ring && (!verify_resident || !rocm_fused_ops) {
-        bail!("qwen4exp: lazy_gdn_ring requires verify_resident and rocm_fused_ops");
+    if lazy_gdn_ring && !verify_resident {
+        bail!("qwen4exp: lazy_gdn_ring requires verify_resident");
     }
     for &tl in &tap_layers {
         if tl > cfg.num_hidden_layers

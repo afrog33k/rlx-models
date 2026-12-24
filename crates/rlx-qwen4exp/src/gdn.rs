@@ -460,8 +460,25 @@ pub fn emit_gdn_with_state_lazy_opts(
             let mut gb = HirMut::new(emit.hir());
             gb.reshape_(qkv, vec![1, si, conv_dim as i64])
         };
-        let (conv_silu, next_conv, padded_conv) = match state {
-            Some(st) => carried_conv1d_with_padded_opts(
+        let (conv_silu, next_conv, padded_conv) = match (state, lazy_ring) {
+            (Some(st), Some(lr)) => {
+                ensure_qwen4_fused_ops_registered();
+                let conv_out = carried_conv1d_ring(
+                    emit,
+                    &format!("{prefix}.ssm_conv1d.weight"),
+                    qkv3,
+                    st.conv,
+                    lr.ctrl,
+                    s,
+                    conv_dim,
+                    d.conv_kernel,
+                    1,
+                    false,
+                    lr.conv_slots,
+                )?;
+                (conv_out, Some(st.conv), None)
+            }
+            (Some(st), None) => carried_conv1d_with_padded_opts(
                 emit,
                 &format!("{prefix}.ssm_conv1d.weight"),
                 qkv3,
@@ -476,7 +493,7 @@ pub fn emit_gdn_with_state_lazy_opts(
                 save_checkpoints,
                 use_rocm_conv,
             )?,
-            None => (
+            (None, _) => (
                 depthwise_causal_conv1d(
                     emit,
                     &format!("{prefix}.ssm_conv1d.weight"),

@@ -1578,7 +1578,8 @@ impl Qwen4DflashRunner {
                 None
             };
 
-            let use_lazy_gdn = rocm_fused && !rlx_ir::env::flag("RLX_QWEN4_NO_LAZY_GDN");
+            let use_lazy_gdn = (rocm_fused || opts.device == rlx_runtime::Device::Metal)
+                && !rlx_ir::env::flag("RLX_QWEN4_NO_LAZY_GDN");
             let use_gpu_argmax = (rocm_fused || opts.device == rlx_runtime::Device::Metal)
                 && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
             let verify_opts = DecodeStepOpts {

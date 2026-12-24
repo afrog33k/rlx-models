@@ -192,6 +192,17 @@ pub fn emit_moe_with(
     });
 
     let mut gb = HirMut::new(emit.hir());
+    // ── shared expert gate+up SwiGLU right next to sg_lin/su_lin so the
+    // fusion pass sees consecutive thunks before routed MoE reuses h2d's slot ──
+    let got = gb.shape(sg_lin).dim(1).unwrap_static();
+    if got != d.shared_ffn {
+        anyhow::bail!(
+            "qwen4exp: {prefix}.ffn_gate_shexp projects to {got}, but \
+             shared_expert_intermediate_size is {}",
+            d.shared_ffn
+        );
+    }
+    let sh = emit_swiglu2(&mut gb, sg_lin, su_lin, fused_gpu_ops);
     let (top_idx, top_probs) = emit_router_from_logits(&mut gb, logits, d);
 
     let prepared = banks.prepare(&mut gb);
@@ -251,19 +262,7 @@ pub fn emit_moe_with(
         RoutedOut::Summed(acc.expect("top_k >= 1"))
     };
 
-    // ── shared expert, gated by its own scalar ──
-    // The shared projections' width comes from the weights, so check it against
-    // the config: a transposed `ffn_gate_shexp` still multiplies cleanly and
-    // would only show up as a wrong answer.
-    let got = gb.shape(sg_lin).dim(1).unwrap_static();
-    if got != d.shared_ffn {
-        anyhow::bail!(
-            "qwen4exp: {prefix}.ffn_gate_shexp projects to {got}, but \
-             shared_expert_intermediate_size is {}",
-            d.shared_ffn
-        );
-    }
-    let sh = emit_swiglu2(&mut gb, sg_lin, su_lin, fused_gpu_ops);
+    // ── shared expert gate (scalar) ──
     let gw = gb.reshape_(shared_gate_w, vec![d.hidden as i64, 1]);
     let sgate_raw = gb.mm(h2d, gw); // [rows, 1]
     let sgate_act = match routed {
