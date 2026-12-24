@@ -139,7 +139,7 @@ use crate::config::{PleHash, Qwen4ExpConfig};
 use crate::decode::{
     DecodeLayout, DecodeNames, DecodeSession, DecodeStepOpts, GDN_CONV_RING_SLOTS,
     GDN_RING_CTRL_INPUT, GDN_SCAN_RING_SLOTS, LAST_ROW_INPUT, ScanState,
-    build_qwen4exp_step_flow_with_rocm_fused, commit_qsa_kv_gpu_step,
+    build_qwen4exp_step_flow_with_gpu_ops, commit_qsa_kv_gpu_step,
 };
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
 use crate::ple::{GgufPleRows, PleRowSource, RamPleRows, ngram_embeddings_batch, ple_embed_input};
@@ -1548,6 +1548,7 @@ impl Qwen4DflashRunner {
         let scope = next_param_scope(gguf);
         let fused = crate::common::qwen4_fused_ops_for(opts.device);
         let rocm_fused = crate::common::qwen4_rocm_fused_ops_for(opts.device);
+        let gpu_qsa_kv = crate::common::qwen4_gpu_qsa_kv_for(opts.device);
 
         let mut target_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
 
@@ -1603,7 +1604,7 @@ impl Qwen4DflashRunner {
             };
             let (verify_built, verify_layout) =
                 with_weight_source(&cfg, verify_loader_ref, opts.packed, |src| {
-                    build_qwen4exp_step_flow_with_rocm_fused(
+                    build_qwen4exp_step_flow_with_gpu_ops(
                         &cfg,
                         src,
                         cap,
@@ -1613,6 +1614,7 @@ impl Qwen4DflashRunner {
                         verify_opts.clone(),
                         fused,
                         rocm_fused,
+                        gpu_qsa_kv,
                     )
                 })?;
             let verify_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {
@@ -1644,7 +1646,7 @@ impl Qwen4DflashRunner {
                         };
                     let (pre_built, pre_layout) =
                         with_weight_source(&cfg, pre_loader_ref, opts.packed, |src| {
-                            build_qwen4exp_step_flow_with_rocm_fused(
+                            build_qwen4exp_step_flow_with_gpu_ops(
                                 &cfg,
                                 src,
                                 cap,
@@ -1654,6 +1656,7 @@ impl Qwen4DflashRunner {
                                 pre_opts,
                                 fused,
                                 rocm_fused,
+                                gpu_qsa_kv,
                             )
                         })?;
                     let pre_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {
@@ -1690,7 +1693,7 @@ impl Qwen4DflashRunner {
                 };
                 let (s_built, s_layout) =
                     with_weight_source(&cfg, slim_loader_ref, opts.packed, |src| {
-                        build_qwen4exp_step_flow_with_rocm_fused(
+                        build_qwen4exp_step_flow_with_gpu_ops(
                             &cfg,
                             src,
                             cap,
@@ -1700,6 +1703,7 @@ impl Qwen4DflashRunner {
                             verify_opts.clone(),
                             fused,
                             rocm_fused,
+                            gpu_qsa_kv,
                         )
                     })?;
                 let s_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {
@@ -1722,7 +1726,7 @@ impl Qwen4DflashRunner {
                 };
                 let (b_built, b_layout) =
                     with_weight_source(&cfg, burst_loader_ref, opts.packed, |src| {
-                        build_qwen4exp_step_flow_with_rocm_fused(
+                        build_qwen4exp_step_flow_with_gpu_ops(
                             &cfg,
                             src,
                             cap,
@@ -1732,6 +1736,7 @@ impl Qwen4DflashRunner {
                             verify_opts.clone(),
                             fused,
                             rocm_fused,
+                            gpu_qsa_kv,
                         )
                     })?;
                 let b_compiled = rlx_runtime::with_param_sharing_scope(&scope, || {

@@ -626,13 +626,43 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
     fused_gpu_ops: bool,
     rocm_fused_ops: bool,
 ) -> Result<(BuiltModel, DecodeLayout)> {
+    build_qwen4exp_step_flow_with_gpu_ops(
+        cfg,
+        weights,
+        cap,
+        chunk,
+        output,
+        scan_mode,
+        opts,
+        fused_gpu_ops,
+        rocm_fused_ops,
+        rocm_fused_ops,
+    )
+}
+
+/// [`build_qwen4exp_step_flow_with_rocm_fused`] with independent control over
+/// GPU-lowered QSA long-context / Int8 KV ops (`gpu_qsa_kv_ops`), allowing Metal
+/// to enable GPU-resident QSA + Int8 KV without ROCm-only ops.
+#[allow(clippy::too_many_arguments)]
+pub fn build_qwen4exp_step_flow_with_gpu_ops(
+    cfg: &Qwen4ExpConfig,
+    weights: &mut dyn WeightSource,
+    cap: usize,
+    chunk: usize,
+    output: OutputKind,
+    scan_mode: ScanState,
+    opts: DecodeStepOpts,
+    fused_gpu_ops: bool,
+    rocm_fused_ops: bool,
+    gpu_qsa_kv_ops: bool,
+) -> Result<(BuiltModel, DecodeLayout)> {
     let host_embed = opts.host_embed;
     let qsa_long_ctx = opts.qsa_long_ctx;
     let kv_quant = opts.kv_quant;
     let verify_resident = opts.verify_resident;
     let lazy_gdn_ring = opts.lazy_gdn_ring;
     let argmax_logits = opts.argmax_logits && matches!(output, OutputKind::Logits);
-    let gpu_lowered_qsa_kv = rocm_fused_ops && (qsa_long_ctx || kv_quant == KvQuantMode::Int8);
+    let gpu_lowered_qsa_kv = gpu_qsa_kv_ops && (qsa_long_ctx || kv_quant == KvQuantMode::Int8);
     let resident_kv = if gpu_lowered_qsa_kv {
         true
     } else if kv_quant == KvQuantMode::Int8 || qsa_long_ctx {
@@ -644,9 +674,9 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
     let last_row_logits = opts.last_row_logits && chunk > 1 && matches!(output, OutputKind::Logits);
     let tap_layers = opts.tap_layers.clone();
     cfg.validate()?;
-    if verify_resident && (qsa_long_ctx || kv_quant == KvQuantMode::Int8) && !rocm_fused_ops {
+    if verify_resident && (qsa_long_ctx || kv_quant == KvQuantMode::Int8) && !gpu_qsa_kv_ops {
         bail!(
-            "qwen4exp: verify_resident GPU handles for qsa_long_ctx / int8 KV require ROCm fused ops"
+            "qwen4exp: verify_resident GPU handles for qsa_long_ctx / int8 KV require GPU QSA/KV fused ops"
         );
     }
     if verify_resident && scan_mode != ScanState::Portable {

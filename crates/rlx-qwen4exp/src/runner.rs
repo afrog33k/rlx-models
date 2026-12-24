@@ -81,7 +81,7 @@ use crate::attention::KvQuantMode;
 use crate::config::{PleHash, Qwen4ExpConfig};
 use crate::decode::{
     DecodeNames, DecodeSession, DecodeStepOpts, LAST_ROW_INPUT, ScanState,
-    build_qwen4exp_step_flow_with_rocm_fused, commit_qsa_kv_gpu_step,
+    build_qwen4exp_step_flow_with_gpu_ops, commit_qsa_kv_gpu_step,
 };
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
 use crate::merged::SplitMergedSource;
@@ -595,12 +595,13 @@ impl Qwen4ExpRunner {
         };
 
         let rocm_fused_ops = crate::common::qwen4_rocm_fused_ops_for(opts.device);
+        let gpu_qsa_kv_ops = crate::common::qwen4_gpu_qsa_kv_for(opts.device);
         let use_gpu_argmax = opts.argmax_decode
             && opts.mtp.is_none()
             && rocm_fused_ops
             && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
         let gpu_lowered_qsa_kv =
-            rocm_fused_ops && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);
+            gpu_qsa_kv_ops && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);
         let resident_kv = if gpu_lowered_qsa_kv {
             true
         } else {
@@ -665,6 +666,7 @@ impl Qwen4ExpRunner {
                 dec_opts,
                 crate::common::qwen4_fused_ops_for(opts.device),
                 crate::common::qwen4_rocm_fused_ops_for(opts.device),
+                gpu_qsa_kv_ops,
             )?;
             let scope = next_param_scope(path);
             let mut r = Self::assemble(cfg, &opts, cap, built, 1, &scope)?;
@@ -697,6 +699,7 @@ impl Qwen4ExpRunner {
                 pre_opts,
                 crate::common::qwen4_fused_ops_for(opts.device),
                 crate::common::qwen4_rocm_fused_ops_for(opts.device),
+                gpu_qsa_kv_ops,
             )?;
             let compiled = rlx_runtime::with_param_sharing_scope(&me.scope, || {
                 compile_built(model, opts.device)
@@ -764,6 +767,7 @@ impl Qwen4ExpRunner {
                 verify_opts,
                 crate::common::qwen4_fused_ops_for(opts.device),
                 crate::common::qwen4_rocm_fused_ops_for(opts.device),
+                gpu_qsa_kv_ops,
             )?;
             let verify_compiled = rlx_runtime::with_param_sharing_scope(&me.scope, || {
                 compile_built(verify_model, opts.device)
@@ -914,8 +918,9 @@ impl Qwen4ExpRunner {
         }
         let cap = Self::resolve_cap(&cfg, &opts)?;
         let scan = resolve_scan(&opts);
-        let gpu_lowered_qsa_kv = crate::common::qwen4_rocm_fused_ops_for(opts.device)
-            && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);
+        let gpu_qsa_kv_ops = crate::common::qwen4_gpu_qsa_kv_for(opts.device);
+        let gpu_lowered_qsa_kv =
+            gpu_qsa_kv_ops && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);
         let resident_kv = if gpu_lowered_qsa_kv {
             true
         } else {
@@ -931,7 +936,7 @@ impl Qwen4ExpRunner {
             None
         };
         let mut split = SplitMergedSource::new(&cfg, weights);
-        let built = build_qwen4exp_step_flow_with_rocm_fused(
+        let built = build_qwen4exp_step_flow_with_gpu_ops(
             &cfg,
             &mut split,
             cap,
@@ -952,6 +957,7 @@ impl Qwen4ExpRunner {
             },
             crate::common::qwen4_fused_ops_for(opts.device),
             crate::common::qwen4_rocm_fused_ops_for(opts.device),
+            gpu_qsa_kv_ops,
         )?;
         let scope = next_param_scope(Path::new("source"));
         let mut runner = Self::assemble(cfg, &opts, cap, built, 1, &scope)?;
@@ -984,8 +990,9 @@ impl Qwen4ExpRunner {
         }
         let cap = Self::resolve_cap(&cfg, &opts)?;
         let scan = resolve_scan(&opts);
-        let gpu_lowered_qsa_kv = crate::common::qwen4_rocm_fused_ops_for(opts.device)
-            && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);
+        let gpu_qsa_kv_ops = crate::common::qwen4_gpu_qsa_kv_for(opts.device);
+        let gpu_lowered_qsa_kv =
+            gpu_qsa_kv_ops && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);
         let resident_kv = if gpu_lowered_qsa_kv {
             true
         } else {
@@ -1003,7 +1010,7 @@ impl Qwen4ExpRunner {
         let mut split_dec = SplitMergedSource::new(&cfg, decode_weights);
         let fused_gpu_ops = crate::common::qwen4_fused_ops_for(opts.device);
         let rocm_fused_ops = crate::common::qwen4_rocm_fused_ops_for(opts.device);
-        let decode = build_qwen4exp_step_flow_with_rocm_fused(
+        let decode = build_qwen4exp_step_flow_with_gpu_ops(
             &cfg,
             &mut split_dec,
             cap,
@@ -1024,9 +1031,10 @@ impl Qwen4ExpRunner {
             },
             fused_gpu_ops,
             rocm_fused_ops,
+            gpu_qsa_kv_ops,
         )?;
         let mut split_pre = SplitMergedSource::new(&cfg, prefill_weights);
-        let (pmodel, plarge) = build_qwen4exp_step_flow_with_rocm_fused(
+        let (pmodel, plarge) = build_qwen4exp_step_flow_with_gpu_ops(
             &cfg,
             &mut split_pre,
             cap,
@@ -1047,6 +1055,7 @@ impl Qwen4ExpRunner {
             },
             fused_gpu_ops,
             rocm_fused_ops,
+            gpu_qsa_kv_ops,
         )?;
         let scope = next_param_scope(Path::new("sources"));
         let mut me = Self::assemble(cfg, &opts, cap, decode, 1, &scope)?;
@@ -1940,9 +1949,10 @@ impl Qwen4ExpRunner {
         opts: DecodeStepOpts,
         fused_gpu_ops: bool,
         rocm_fused_ops: bool,
+        gpu_qsa_kv_ops: bool,
     ) -> Result<(rlx_flow::BuiltModel, crate::decode::DecodeLayout)> {
         with_weight_source(cfg, loader, packed, |src| {
-            build_qwen4exp_step_flow_with_rocm_fused(
+            build_qwen4exp_step_flow_with_gpu_ops(
                 cfg,
                 src,
                 cap,
@@ -1952,6 +1962,7 @@ impl Qwen4ExpRunner {
                 opts,
                 fused_gpu_ops,
                 rocm_fused_ops,
+                gpu_qsa_kv_ops,
             )
         })
     }
