@@ -598,7 +598,7 @@ impl Qwen4ExpRunner {
         let gpu_qsa_kv_ops = crate::common::qwen4_gpu_qsa_kv_for(opts.device);
         let use_gpu_argmax = opts.argmax_decode
             && opts.mtp.is_none()
-            && rocm_fused_ops
+            && (rocm_fused_ops || opts.device == rlx_runtime::Device::Metal)
             && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
         let gpu_lowered_qsa_kv =
             gpu_qsa_kv_ops && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);

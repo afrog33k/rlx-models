@@ -263,6 +263,14 @@ pub struct SpecMetricsSnapshot {
     pub last_accepted_tokens: u64,
     pub last_verify_steps: u64,
     pub last_acceptance_length: f64,
+    pub draft_ms_total: f64,
+    pub verify_ms_total: f64,
+    pub commit_ms_total: f64,
+    pub inject_ms_total: f64,
+    pub bucket_switches_total: u64,
+    pub bucket_switch_ms_total: f64,
+    pub slim_rounds_total: u64,
+    pub base_rounds_total: u64,
 }
 
 /// One item in the generation stream.

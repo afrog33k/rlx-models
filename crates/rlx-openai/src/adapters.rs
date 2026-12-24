@@ -770,6 +770,14 @@ pub mod qwen4exp {
                 m.last_accepted_tokens = dflash_stats.accepted as u64;
                 m.last_verify_steps = dflash_stats.rounds as u64;
                 m.last_acceptance_length = dflash_stats.al;
+                m.draft_ms_total += dflash_stats.draft_ms;
+                m.verify_ms_total += dflash_stats.verify_ms;
+                m.commit_ms_total += dflash_stats.commit_ms;
+                m.inject_ms_total += dflash_stats.inject_ms;
+                m.bucket_switches_total += dflash_stats.bucket_switches as u64;
+                m.bucket_switch_ms_total += dflash_stats.bucket_switch_ms;
+                m.slim_rounds_total += dflash_stats.slim_rounds as u64;
+                m.base_rounds_total += dflash_stats.base_rounds as u64;
             }
             if let (Some(dir), Some(taps)) = (&self.tap_export_dir, exported_taps) {
                 let seq = self.tap_seq.fetch_add(1, Ordering::Relaxed);

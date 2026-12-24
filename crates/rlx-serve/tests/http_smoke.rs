@@ -477,6 +477,14 @@ impl Engine for DflashMockEngine {
             last_accepted_tokens: 3,
             last_verify_steps: 2,
             last_acceptance_length: 2.5,
+            draft_ms_total: 12.5,
+            verify_ms_total: 60.0,
+            commit_ms_total: 1.5,
+            inject_ms_total: 2.0,
+            bucket_switches_total: 1,
+            bucket_switch_ms_total: 3.5,
+            slim_rounds_total: 1,
+            base_rounds_total: 3,
         })
     }
 }
@@ -572,6 +580,14 @@ async fn dflash_spec_stats_in_usage_sse_and_metrics() {
         "rlx_dflash_last_accepted_tokens",
         "rlx_dflash_last_verify_steps",
         "rlx_dflash_last_acceptance_length",
+        "rlx_dflash_draft_ms_total",
+        "rlx_dflash_verify_ms_total",
+        "rlx_dflash_commit_ms_total",
+        "rlx_dflash_inject_ms_total",
+        "rlx_dflash_bucket_switches_total",
+        "rlx_dflash_bucket_switch_ms_total",
+        "rlx_dflash_slim_rounds_total",
+        "rlx_dflash_base_rounds_total",
     ] {
         assert!(
             m_text.contains(&format!("{metric}{{model=\"qwen4-dflash\"}}")),

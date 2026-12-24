@@ -163,6 +163,10 @@ pub struct Qwen4DflashStats {
     pub verify_ms: f64,
     pub commit_ms: f64,
     pub inject_ms: f64,
+    pub bucket_switches: usize,
+    pub bucket_switch_ms: f64,
+    pub slim_rounds: usize,
+    pub base_rounds: usize,
     pub warm_tok_s: f64,
     pub tap_shift: usize,
     pub capture_layers: Vec<usize>,
@@ -290,6 +294,10 @@ struct Qwen4DflashTarget {
     prefill_ms: f64,
     verify_ms: f64,
     commit_ms: f64,
+    bucket_switches: usize,
+    bucket_switch_ms: f64,
+    slim_rounds: usize,
+    base_rounds: usize,
 }
 
 impl Qwen4DflashTarget {
@@ -525,6 +533,7 @@ impl Qwen4DflashTarget {
             .map(String::as_str)
             .collect();
         let src_bucket = self.active_verify_bucket;
+        let t_sw = Instant::now();
         let (ok, new_layout, new_chunk) = match (src_bucket, target_bucket) {
             (VerifyBucket::Base, VerifyBucket::Burst) => {
                 let (b_verify, b_layout, b_chunk) = self.burst_verify.as_mut().unwrap();
@@ -587,6 +596,8 @@ impl Qwen4DflashTarget {
         }
         self.session.set_chunk(new_layout, new_chunk)?;
         self.active_verify_bucket = target_bucket;
+        self.bucket_switches += 1;
+        self.bucket_switch_ms += t_sw.elapsed().as_secs_f64() * 1e3;
         Ok(())
     }
 
@@ -1356,6 +1367,11 @@ impl Qwen4DflashTarget {
         let raw_logits = (need_raw_logits && !argmax_logits)
             .then(|| logits_or_toks[..batch.len() * vocab].to_vec());
         self.verify_ms += t0.elapsed().as_secs_f64() * 1e3;
+        match self.active_verify_bucket {
+            VerifyBucket::Slim => self.slim_rounds += 1,
+            VerifyBucket::Base => self.base_rounds += 1,
+            VerifyBucket::Burst => {}
+        }
         self.last_step = Some((start_pos, batch));
         Ok((
             TargetStep {
@@ -1877,6 +1893,10 @@ impl Qwen4DflashRunner {
                 prefill_ms: 0.0,
                 verify_ms: 0.0,
                 commit_ms: 0.0,
+                bucket_switches: 0,
+                bucket_switch_ms: 0.0,
+                slim_rounds: 0,
+                base_rounds: 0,
             },
             target_layers,
             tap_shift,
@@ -1949,6 +1969,10 @@ impl Qwen4DflashRunner {
         self.target.prefill_ms = 0.0;
         self.target.verify_ms = 0.0;
         self.target.commit_ms = 0.0;
+        self.target.bucket_switches = 0;
+        self.target.bucket_switch_ms = 0.0;
+        self.target.slim_rounds = 0;
+        self.target.base_rounds = 0;
         Ok(())
     }
 
@@ -2775,6 +2799,10 @@ impl Qwen4DflashRunner {
                     verify_ms: 0.0,
                     commit_ms: 0.0,
                     inject_ms: 0.0,
+                    bucket_switches: 0,
+                    bucket_switch_ms: 0.0,
+                    slim_rounds: 0,
+                    base_rounds: 0,
                     warm_tok_s: 0.0,
                     tap_shift: self.tap_shift,
                     capture_layers: self.capture_layers.clone(),
@@ -2786,6 +2814,12 @@ impl Qwen4DflashRunner {
         if !continue_from_live {
             self.drafter.reset();
         }
+        let verify_ms0 = self.target.verify_ms;
+        let commit_ms0 = self.target.commit_ms;
+        let bucket_switches0 = self.target.bucket_switches;
+        let bucket_switch_ms0 = self.target.bucket_switch_ms;
+        let slim_rounds0 = self.target.slim_rounds;
+        let base_rounds0 = self.target.base_rounds;
         let keep_rows = if capture_taps {
             None
         } else {
@@ -2912,9 +2946,13 @@ impl Qwen4DflashRunner {
                     acceptance_rate: 0.0,
                     prefill_ms: self.target.prefill_ms,
                     draft_ms,
-                    verify_ms: self.target.verify_ms,
-                    commit_ms: self.target.commit_ms,
+                    verify_ms: (self.target.verify_ms - verify_ms0).max(0.0),
+                    commit_ms: (self.target.commit_ms - commit_ms0).max(0.0),
                     inject_ms,
+                    bucket_switches: self.target.bucket_switches.saturating_sub(bucket_switches0),
+                    bucket_switch_ms: (self.target.bucket_switch_ms - bucket_switch_ms0).max(0.0),
+                    slim_rounds: self.target.slim_rounds.saturating_sub(slim_rounds0),
+                    base_rounds: self.target.base_rounds.saturating_sub(base_rounds0),
                     warm_tok_s: 0.0,
                     tap_shift: self.tap_shift,
                     capture_layers: self.capture_layers.clone(),
@@ -3036,7 +3074,9 @@ impl Qwen4DflashRunner {
             }
         }
 
-        let decode_s = (draft_ms + self.target.verify_ms + self.target.commit_ms + inject_ms) / 1e3;
+        let req_verify_ms = (self.target.verify_ms - verify_ms0).max(0.0);
+        let req_commit_ms = (self.target.commit_ms - commit_ms0).max(0.0);
+        let decode_s = (draft_ms + req_verify_ms + req_commit_ms + inject_ms) / 1e3;
         let warm_tok_s = if decode_s > 0.0 {
             out.len().saturating_sub(1) as f64 / decode_s
         } else {
@@ -3055,9 +3095,13 @@ impl Qwen4DflashRunner {
                 acceptance_rate: stats.acceptance_rate(),
                 prefill_ms: self.target.prefill_ms,
                 draft_ms,
-                verify_ms: self.target.verify_ms,
-                commit_ms: self.target.commit_ms,
+                verify_ms: req_verify_ms,
+                commit_ms: req_commit_ms,
                 inject_ms,
+                bucket_switches: self.target.bucket_switches.saturating_sub(bucket_switches0),
+                bucket_switch_ms: (self.target.bucket_switch_ms - bucket_switch_ms0).max(0.0),
+                slim_rounds: self.target.slim_rounds.saturating_sub(slim_rounds0),
+                base_rounds: self.target.base_rounds.saturating_sub(base_rounds0),
                 warm_tok_s,
                 tap_shift: self.tap_shift,
                 capture_layers: self.capture_layers.clone(),

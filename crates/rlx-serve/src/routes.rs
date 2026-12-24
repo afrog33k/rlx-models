@@ -176,6 +176,42 @@ pub async fn metrics(State(st): State<AppState>) -> Response {
             s.last_acceptance_length
         );
     }
+    for (metric, help, mtype) in [
+        ("rlx_dflash_draft_ms_total", "Total DFlash draft phase time in ms.", "counter"),
+        ("rlx_dflash_verify_ms_total", "Total DFlash target verify phase time in ms.", "counter"),
+        ("rlx_dflash_commit_ms_total", "Total DFlash KV/state commit phase time in ms.", "counter"),
+        ("rlx_dflash_inject_ms_total", "Total DFlash drafter tap-inject phase time in ms.", "counter"),
+        ("rlx_dflash_bucket_switch_ms_total", "Total DFlash verify bucket switch blit time in ms.", "counter"),
+    ] {
+        let _ = writeln!(body, "# HELP {metric} {help}\n# TYPE {metric} {mtype}");
+        for s in &snaps {
+            let m = escape_prom_label(&s.model);
+            let val = match metric {
+                "rlx_dflash_draft_ms_total" => s.draft_ms_total,
+                "rlx_dflash_verify_ms_total" => s.verify_ms_total,
+                "rlx_dflash_commit_ms_total" => s.commit_ms_total,
+                "rlx_dflash_inject_ms_total" => s.inject_ms_total,
+                _ => s.bucket_switch_ms_total,
+            };
+            let _ = writeln!(body, "{metric}{{model=\"{m}\"}} {val:.6}");
+        }
+    }
+    for (metric, help, mtype) in [
+        ("rlx_dflash_bucket_switches_total", "Total DFlash verify bucket transitions.", "counter"),
+        ("rlx_dflash_slim_rounds_total", "Total DFlash rounds run on slim bucket.", "counter"),
+        ("rlx_dflash_base_rounds_total", "Total DFlash rounds run on base bucket.", "counter"),
+    ] {
+        let _ = writeln!(body, "# HELP {metric} {help}\n# TYPE {metric} {mtype}");
+        for s in &snaps {
+            let m = escape_prom_label(&s.model);
+            let val = match metric {
+                "rlx_dflash_bucket_switches_total" => s.bucket_switches_total,
+                "rlx_dflash_slim_rounds_total" => s.slim_rounds_total,
+                _ => s.base_rounds_total,
+            };
+            let _ = writeln!(body, "{metric}{{model=\"{m}\"}} {val}");
+        }
+    }
 
     let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut().insert(
