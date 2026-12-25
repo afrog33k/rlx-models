@@ -999,7 +999,7 @@ impl DflashDrafter {
             if rolling_window || cap >= opts.max_context {
                 break;
             }
-            cap *= 2;
+            cap = (cap * 2).min(opts.max_context);
         }
 
         let kv_handle_names: Vec<String> = (0..cfg.num_hidden_layers)
@@ -1208,6 +1208,16 @@ impl DflashDrafter {
         self.last_margins.clear();
     }
 
+    #[inline]
+    fn active_bucket(&self) -> usize {
+        if self.rolling_window {
+            self.ring_cap
+        } else {
+            bucket_for(self.n_past, self.opts.min_bucket)
+                .min(self.opts.max_context.max(self.opts.min_bucket))
+        }
+    }
+
     /// Snapshot the drafter's KV cache, `n_past`, verbatim context ring history,
     /// burst state, and RNG state for multi-turn session parking.
     pub fn export_session_state(&self) -> Option<DflashDrafterState> {
@@ -1216,11 +1226,7 @@ impl DflashDrafter {
             if self.n_past == 0 {
                 vec![Vec::new(); self.cfg.num_hidden_layers * 2]
             } else {
-                let cap = if self.rolling_window {
-                    self.ring_cap
-                } else {
-                    bucket_for(self.n_past, self.opts.min_bucket)
-                };
+                let cap = self.active_bucket();
                 let dec = self
                     .decoders
                     .iter()
@@ -1515,11 +1521,7 @@ impl DflashDrafter {
         } else {
             self.cfg.block_size
         };
-        let cap = if self.rolling_window {
-            self.ring_cap
-        } else {
-            bucket_for(self.n_past, self.opts.min_bucket)
-        };
+        let cap = self.active_bucket();
         let pool = if use_burst {
             &mut self.burst_decoders
         } else {
@@ -3044,5 +3046,57 @@ mod tests {
         };
         assert!(none_loader.packed_meta("fc.weight").is_none());
         assert!(none_loader.packed_meta("blk.0.attn_q.weight").is_none());
+    }
+
+    #[test]
+    fn non_power_of_two_bucket_ladder_clamps_to_max_context_cleanly() {
+        let cfg = crate::builder::tests::cfg(None);
+        let tap_dim = cfg.fused_input_dim();
+        let mut w_multi = crate::builder::tests::synth(&cfg);
+        let mut d_multi = DflashDrafter::new(
+            cfg.clone(),
+            &mut w_multi,
+            DrafterOptions {
+                device: Device::Cpu,
+                max_context: 300,
+                min_bucket: 64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let caps: Vec<usize> = d_multi.decoders.iter().map(|(c, _, _)| *c).collect();
+        assert_eq!(caps, vec![64, 128, 256, 300]);
+
+        let mut w_ref = crate::builder::tests::synth(&cfg);
+        let mut d_ref = DflashDrafter::new(
+            cfg,
+            &mut w_ref,
+            DrafterOptions {
+                device: Device::Cpu,
+                max_context: 300,
+                min_bucket: 300,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            d_ref.decoders.iter().map(|(c, _, _)| *c).collect::<Vec<_>>(),
+            vec![300]
+        );
+
+        for (step, n_rows) in [(0usize, 10usize), (1usize, 60usize), (2usize, 70usize), (3usize, 130usize)] {
+            let taps: Vec<f32> = (0..(n_rows * tap_dim))
+                .map(|i| (((i * 11 + step * 7 + 3) % 41) as f32 - 20.0) * 0.015)
+                .collect();
+            d_multi.inject(&taps).unwrap();
+            d_ref.inject(&taps).unwrap();
+            let (tm, _) = d_multi.propose(5).unwrap();
+            let (tr, _) = d_ref.propose(5).unwrap();
+            assert_eq!(tm, tr, "mismatch at step {step} (n_past={})", d_multi.n_past());
+        }
+        let snap_m = d_multi.export_session_state().expect("multi export");
+        let snap_r = d_ref.export_session_state().expect("ref export");
+        assert_eq!(snap_m.n_past, snap_r.n_past);
+        assert_eq!(snap_m.cache, snap_r.cache);
     }
 }

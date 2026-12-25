@@ -1599,6 +1599,16 @@ impl Qwen4DflashRunner {
             && cap > w
         {
             w
+        } else if let Some(raw_min) = rlx_ir::env::var("RLX_DFLASH_MIN_BUCKET")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+        {
+            raw_min.min(cap)
+        } else if opts.device == rlx_runtime::Device::Metal
+            && opts.host_embed
+            && dflash_window.is_none_or(|w| cap <= w)
+        {
+            256usize.min(cap)
         } else {
             cap
         };
