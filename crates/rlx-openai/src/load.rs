@@ -35,6 +35,10 @@ pub struct EngineSpec {
     pub single_sequence: bool,
     pub prefill_chunk: Option<usize>,
     pub dflash: Option<PathBuf>,
+    pub dflash_tap_layers: Option<String>,
+    pub dflash_taps_from: Option<PathBuf>,
+    pub dflash_tap_window: Option<usize>,
+    pub short_prefill_max: Option<usize>,
     pub mmproj: Option<PathBuf>,
     pub cap: Option<usize>,
     pub qsa_long_ctx: bool,
@@ -64,6 +68,10 @@ impl EngineSpec {
             single_sequence: false,
             prefill_chunk: None,
             dflash: None,
+            dflash_tap_layers: None,
+            dflash_taps_from: None,
+            dflash_tap_window: None,
+            short_prefill_max: None,
             mmproj: None,
             cap: None,
             qsa_long_ctx: false,
@@ -266,6 +274,18 @@ fn reject_qwen4_only_flags(spec: &EngineSpec) -> Result<()> {
     }
     if spec.dflash.is_some() {
         bail!("--dflash is only supported for --engine qwen4exp");
+    }
+    if spec.dflash_tap_layers.is_some() {
+        bail!("--dflash-tap-layers is only supported for --engine qwen4exp");
+    }
+    if spec.dflash_taps_from.is_some() {
+        bail!("--dflash-taps-from is only supported for --engine qwen4exp");
+    }
+    if spec.dflash_tap_window.is_some() {
+        bail!("--dflash-tap-window is only supported for --engine qwen4exp");
+    }
+    if spec.short_prefill_max.is_some() {
+        bail!("--short-prefill-max is only supported for --engine qwen4exp");
     }
     if spec.mmproj.is_some() {
         bail!("--mmproj is only supported for --engine qwen4exp");
@@ -641,6 +661,86 @@ fn resolve_qwen4_qsa_long_ctx(
 }
 
 #[cfg(feature = "qwen4exp")]
+const QWEN4_DEFAULT_DFLASH_TARGET_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
+
+#[cfg(feature = "qwen4exp")]
+fn resolve_qwen4_dflash_tap_layers(
+    dflash_tap_layers: Option<&str>,
+    dflash_taps_from: Option<&Path>,
+    num_hidden_layers: usize,
+    tap_shift: usize,
+) -> Result<Vec<usize>> {
+    let target_layers: Vec<usize> = if let Some(raw) = dflash_tap_layers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+            return Ok(Vec::new());
+        } else if trimmed.eq_ignore_ascii_case("auto") {
+            QWEN4_DEFAULT_DFLASH_TARGET_LAYERS.to_vec()
+        } else {
+            let mut parsed = Vec::new();
+            for part in trimmed.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let idx: usize = p
+                    .parse()
+                    .with_context(|| format!("invalid layer index {p:?} in --dflash-tap-layers"))?;
+                parsed.push(idx);
+            }
+            if parsed.is_empty() {
+                bail!("--dflash-tap-layers produced an empty layer list");
+            }
+            parsed
+        }
+    } else if let Some(path) = dflash_taps_from {
+        let cfg_path = if path.is_dir() {
+            path.join("config.json")
+        } else {
+            path.to_path_buf()
+        };
+        let raw = std::fs::read_to_string(&cfg_path)
+            .with_context(|| format!("reading --dflash-taps-from config {}", cfg_path.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing --dflash-taps-from config {}", cfg_path.display()))?;
+        let arr = val
+            .get("dflash_config")
+            .and_then(|d| d.get("target_layers"))
+            .or_else(|| val.get("target_layers"))
+            .and_then(serde_json::Value::as_array)
+            .with_context(|| {
+                format!(
+                    "--dflash-taps-from {} missing target_layers array",
+                    cfg_path.display()
+                )
+            })?;
+        let mut parsed = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let l = entry
+                .as_u64()
+                .with_context(|| format!("non-integer target_layer in {}", cfg_path.display()))?;
+            parsed.push(l as usize);
+        }
+        if parsed.is_empty() {
+            bail!("--dflash-taps-from {} has empty target_layers", cfg_path.display());
+        }
+        parsed
+    } else {
+        return Ok(Vec::new());
+    };
+
+    let capture_layers: Vec<usize> = target_layers.iter().map(|&l| l + tap_shift).collect();
+    for &l in &capture_layers {
+        if l > num_hidden_layers {
+            bail!(
+                "qwen4exp: DFlash tap capture layer {l} (tap_shift={tap_shift}) > num_hidden_layers {num_hidden_layers}"
+            );
+        }
+    }
+    Ok(capture_layers)
+}
+
+#[cfg(feature = "qwen4exp")]
 fn parse_qwen4_kv_quant(kv_bits: u32) -> Result<rlx_qwen4exp::attention::KvQuantMode> {
     match kv_bits {
         0 => Ok(rlx_qwen4exp::attention::KvQuantMode::F32),
@@ -659,8 +759,8 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
     #[cfg(feature = "qwen4exp")]
     {
         use crate::adapters::qwen4exp::{
-            Qwen4DflashEngine, Qwen4ExpServeRunner, Qwen4ExpVisionEngine,
-            default_eos_ids_for_cfg, fallback_chat_template,
+            Qwen4DflashEngine, Qwen4ExpServeRunner, Qwen4ExpVisionEngine, default_eos_ids_for_cfg,
+            fallback_chat_template,
         };
         use rlx_qwen4exp::config::Qwen4ExpConfig;
         use rlx_qwen4exp::dflash::Qwen4DflashRunner;
@@ -787,8 +887,35 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         if spec.tap_export_dir.is_some() {
             bail!("--tap-export-dir requires --dflash DIR on --engine qwen4exp");
         }
+        if let Some(m) = spec.short_prefill_max {
+            opts = opts.short_prefill_max(m);
+        }
+        if let Some(w) = spec.dflash_tap_window {
+            opts = opts.tap_window(w);
+        }
+        if spec.dflash_tap_layers.is_some() || spec.dflash_taps_from.is_some() {
+            let cfg = Qwen4ExpConfig::from_gguf_path(&spec.weights)
+                .with_context(|| format!("qwen4exp: reading metadata from {:?}", spec.weights))?;
+            let tap_shift: usize = std::env::var("RLX_DFLASH_TAP_SHIFT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
+            let capture_layers = resolve_qwen4_dflash_tap_layers(
+                spec.dflash_tap_layers.as_deref(),
+                spec.dflash_taps_from.as_deref(),
+                cfg.num_hidden_layers,
+                tap_shift,
+            )?;
+            if !capture_layers.is_empty() {
+                eprintln!(
+                    "[rlx-openai] {}: target-only DFlash2 tap capture layers={capture_layers:?} (tap_shift={tap_shift}, window={})",
+                    spec.model_id, opts.tap_window
+                );
+                opts = opts.tap_layers(capture_layers);
+            }
+        }
         eprintln!(
-            "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}, single_sequence={}) as {}",
+            "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}, single_sequence={}, tap_layers={:?}, tap_window={}) as {}",
             spec.weights.display(),
             opts.cap,
             opts.prefill_chunk,
@@ -796,6 +923,8 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             opts.ple_ram_resident,
             opts.host_embed,
             spec.single_sequence,
+            opts.tap_layers,
+            opts.tap_window,
             spec.model_id
         );
         let runner = Qwen4ExpRunner::open(&spec.weights, opts).context("opening Qwen4ExpRunner")?;
@@ -926,5 +1055,33 @@ mod tests {
         assert_eq!(parse_qwen4_kv_quant(0).unwrap(), KvQuantMode::F32);
         assert_eq!(parse_qwen4_kv_quant(8).unwrap(), KvQuantMode::Int8);
         assert!(parse_qwen4_kv_quant(4).is_err());
+    }
+
+    #[cfg(feature = "qwen4exp")]
+    #[test]
+    fn resolve_qwen4_dflash_tap_layers_handles_auto_csv_and_config() {
+        assert_eq!(
+            resolve_qwen4_dflash_tap_layers(Some("auto"), None, 40, 1).unwrap(),
+            vec![20, 24, 28, 32, 36]
+        );
+        assert_eq!(
+            resolve_qwen4_dflash_tap_layers(Some("19, 23, 27, 31, 35"), None, 40, 1).unwrap(),
+            vec![20, 24, 28, 32, 36]
+        );
+        assert!(resolve_qwen4_dflash_tap_layers(Some("off"), None, 40, 1).unwrap().is_empty());
+        assert!(resolve_qwen4_dflash_tap_layers(Some("40"), None, 40, 1).is_err());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rlx_dflash_taps_from_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &tmp,
+            r#"{"dflash_config":{"target_layers":[1, 3, 5]}}"#,
+        )
+        .unwrap();
+        let got = resolve_qwen4_dflash_tap_layers(None, Some(&tmp), 40, 1).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(got, vec![2, 4, 6]);
     }
 }

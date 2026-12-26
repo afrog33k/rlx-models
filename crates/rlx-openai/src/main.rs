@@ -15,10 +15,14 @@
 
 mod adapters;
 mod load;
+mod push;
 
 use anyhow::{Context, Result, bail};
 use load::{EngineSpec, enabled_engine_kinds, load_engine};
-use rlx_serve::{ModelBackend, RegistryBackend, ServeConfig, build_router_with_config, serve_http};
+use rlx_serve::{
+    Engine, ModelBackend, RegistryBackend, ServeConfig, build_router_with_config, serve_http,
+};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 fn print_help() {
@@ -48,6 +52,15 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --single-sequence   Keep GatedDeltaNet scan state in-place on CPU/Metal/wgpu;
                       forbids reset() after the first request (qwen4exp).
   --dflash DIR        Enable DFlash2 speculative decoding using drafter dir/GGUF (qwen4exp).
+  --dflash-tap-layers auto|L0,L1,...
+                      Target-only prefill tap capture for remote DFlash2 decode (qwen4exp,
+                      zero drafter loaded; `auto` = 19,23,27,31,35 shifted by tap_shift).
+  --dflash-taps-from PATH
+                      Read target_layers from a DFlash2 config.json without loading weights.
+  --dflash-tap-window N
+                      Trailing target tap rows exported in RLXQ4SN1 (default 64).
+  --short-prefill-max N
+                      Override short-suffix prefill downshift threshold (qwen4exp).
   --mmproj PATH       Vision projector GGUF path (qwen4exp multimodal; implies --host-embed).
   --tap-export-dir DIR
                       Opt-in: write prefill + accepted verify-step taps per request
@@ -58,6 +71,9 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --internal-session-routes
                       Enable opt-in P/D session transfer routes
                       (/v1/internal/session/export, /v1/internal/session/import).
+  --session-push-port PORT
+                      Enable direct peer-to-peer session push (POST /v1/internal/session/push)
+                      and persistent binary RLXSNAP1 receiver on PORT.
 
 Shared flags may appear anywhere.
 
@@ -67,11 +83,21 @@ Prefer this binary over per-crate `--serve` / the Qwen3-only `rlx-serve` bin.
     );
 }
 
-fn parse_args(args: &[String]) -> Result<(String, u16, usize, bool, Vec<EngineSpec>)> {
+struct ParsedCli {
+    host: String,
+    port: u16,
+    max_tokens: usize,
+    internal_session_routes: bool,
+    session_push_port: Option<u16>,
+    engines: Vec<EngineSpec>,
+}
+
+fn parse_args(args: &[String]) -> Result<ParsedCli> {
     let mut host = "127.0.0.1".to_string();
     let mut port = 8080u16;
     let mut max_tokens = 256usize;
     let mut internal_session_routes = false;
+    let mut session_push_port: Option<u16> = None;
     let mut engines: Vec<EngineSpec> = Vec::new();
     let mut cur: Option<EngineSpec> = None;
 
@@ -265,6 +291,55 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, bool, Vec<EngineSp
                     .ok_or_else(|| anyhow::anyhow!("--dflash must follow --engine KIND"))?;
                 spec.dflash = Some(path.into());
             }
+            "--dflash-tap-layers" => {
+                i += 1;
+                let layers = args
+                    .get(i)
+                    .cloned()
+                    .context("--dflash-tap-layers requires auto or L0,L1,...")?;
+                let spec = cur.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("--dflash-tap-layers must follow --engine KIND")
+                })?;
+                spec.dflash_tap_layers = Some(layers);
+            }
+            "--dflash-taps-from" => {
+                i += 1;
+                let path = args
+                    .get(i)
+                    .cloned()
+                    .context("--dflash-taps-from requires PATH")?;
+                let spec = cur.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("--dflash-taps-from must follow --engine KIND")
+                })?;
+                spec.dflash_taps_from = Some(path.into());
+            }
+            "--dflash-tap-window" => {
+                i += 1;
+                let n: usize = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--dflash-tap-window requires a value"))?
+                    .parse()
+                    .context("--dflash-tap-window")?;
+                if n == 0 {
+                    bail!("--dflash-tap-window must be >= 1");
+                }
+                let spec = cur.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("--dflash-tap-window must follow --engine KIND")
+                })?;
+                spec.dflash_tap_window = Some(n);
+            }
+            "--short-prefill-max" => {
+                i += 1;
+                let n: usize = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--short-prefill-max requires a value"))?
+                    .parse()
+                    .context("--short-prefill-max")?;
+                let spec = cur.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("--short-prefill-max must follow --engine KIND")
+                })?;
+                spec.short_prefill_max = Some(n);
+            }
             "--mmproj" => {
                 i += 1;
                 let path = args.get(i).cloned().context("--mmproj requires PATH")?;
@@ -323,6 +398,18 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, bool, Vec<EngineSp
             "--internal-session-routes" => {
                 internal_session_routes = true;
             }
+            "--session-push-port" => {
+                i += 1;
+                let p: u16 = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--session-push-port requires PORT"))?
+                    .parse()
+                    .context("--session-push-port")?;
+                if p == 0 {
+                    bail!("--session-push-port must be >= 1");
+                }
+                session_push_port = Some(p);
+            }
             other => bail!("unknown arg {other} (see --help)"),
         }
         i += 1;
@@ -332,7 +419,14 @@ fn parse_args(args: &[String]) -> Result<(String, u16, usize, bool, Vec<EngineSp
     if engines.is_empty() {
         bail!("pass at least one `--engine KIND --weights PATH` (see --help)");
     }
-    Ok((host, port, max_tokens, internal_session_routes, engines))
+    Ok(ParsedCli {
+        host,
+        port,
+        max_tokens,
+        internal_session_routes,
+        session_push_port,
+        engines,
+    })
 }
 
 fn main() -> Result<()> {
@@ -350,11 +444,17 @@ async fn async_main() -> Result<()> {
         print_help();
         std::process::exit(2);
     }
-    let (host, port, max_tokens, internal_session_routes, specs) = parse_args(&args)?;
+    let cli = parse_args(&args)?;
 
     let mut registry = RegistryBackend::new();
-    for spec in &specs {
+    let mut engine_map: HashMap<String, Arc<dyn Engine>> = HashMap::new();
+    let mut default_model = String::new();
+    for spec in &cli.engines {
         let engine = load_engine(spec)?;
+        if default_model.is_empty() {
+            default_model = spec.model_id.clone();
+        }
+        engine_map.insert(spec.model_id.clone(), Arc::clone(&engine));
         registry = registry.register(engine);
     }
     let cards = registry.model_cards();
@@ -368,11 +468,16 @@ async fn async_main() -> Result<()> {
             .join(", ")
     );
 
+    if let Some(push_port) = cli.session_push_port {
+        push::spawn_session_push_server(&cli.host, push_port, engine_map, default_model)?;
+    }
+
     let app = build_router_with_config(
         Arc::new(registry),
-        ServeConfig::new(max_tokens).with_internal_session_routes(internal_session_routes),
+        ServeConfig::new(cli.max_tokens)
+            .with_internal_session_routes(cli.internal_session_routes),
     );
-    serve_http(app, &host, port).await
+    serve_http(app, &cli.host, cli.port).await
 }
 
 #[cfg(test)]
@@ -399,7 +504,8 @@ mod tests {
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-        let (_, _, _, _, specs) = parse_args(&args).expect("parse_args should succeed");
+        let cli = parse_args(&args).expect("parse_args should succeed");
+        let specs = cli.engines;
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].dflash.as_deref(), Some(Path::new("/tmp/dflash2")));
         assert_eq!(
@@ -430,11 +536,40 @@ mod tests {
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-        let (_, _, _, _, specs) = parse_args(&args).expect("parse_args should succeed");
+        let cli = parse_args(&args).expect("parse_args should succeed");
+        let specs = cli.engines;
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].cap, Some(16384));
         assert_eq!(specs[0].kv_bits, 8);
         assert!(specs[0].qsa_long_ctx);
         assert_eq!(specs[0].prefill_chunk, Some(64));
+    }
+
+    #[test]
+    fn parse_args_wires_target_only_taps_and_session_push_port() {
+        let args: Vec<String> = [
+            "--session-push-port",
+            "8330",
+            "--internal-session-routes",
+            "--engine",
+            "qwen4exp",
+            "--weights",
+            "/tmp/qwen4.gguf",
+            "--dflash-tap-layers",
+            "auto",
+            "--dflash-tap-window",
+            "64",
+            "--short-prefill-max",
+            "32",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let cli = parse_args(&args).expect("parse_args should succeed");
+        assert_eq!(cli.session_push_port, Some(8330));
+        assert!(cli.internal_session_routes);
+        assert_eq!(cli.engines[0].dflash_tap_layers.as_deref(), Some("auto"));
+        assert_eq!(cli.engines[0].dflash_tap_window, Some(64));
+        assert_eq!(cli.engines[0].short_prefill_max, Some(32));
     }
 }

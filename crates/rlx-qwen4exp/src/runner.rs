@@ -128,6 +128,10 @@ pub struct RunnerSnapshot {
     mrope_pos: usize,
     tokens: Vec<u32>,
     last_hc: Option<Vec<f32>>,
+    captured_taps: Vec<f32>,
+    captured_taps_start_pos: usize,
+    last_argmax_token: Option<u32>,
+    last_logits: Option<Vec<f32>>,
 }
 
 /// Outcome of one speculative MTP round (`draft K -> verify K+1 -> reconcile`).
@@ -189,6 +193,18 @@ pub struct RunnerOptions {
     pub qsa_long_ctx: bool,
     /// KV cache storage precision (`F32` or `Int8`).
     pub kv_quant: KvQuantMode,
+    /// Optional target capture layer indices (`target_layer + tap_shift`, e.g.
+    /// `[20, 24, 28, 32, 36]`) for lightweight target-only DFlash2 tap capture
+    /// without loading any drafter weights on the prefill node.
+    pub tap_layers: Vec<usize>,
+    /// Maximum number of trailing token tap rows retained in RAM and exported in
+    /// `RLXQ4SN1` (`dflash.taps`) when [`Self::tap_layers`] is non-empty (default `64`).
+    pub tap_window: usize,
+    /// Short-suffix prefill downshift threshold (`0` uses `RLX_QWEN4_SHORT_PREFILL_MAX`
+    /// or `16`). When `prefill_chunk > 1` and a continuation suffix has `<= threshold`
+    /// tokens, runs on the `chunk = 1` decode graph instead of padding into the large
+    /// prefill chunk (e.g. `512`).
+    pub short_prefill_max: usize,
 }
 
 impl RunnerOptions {
@@ -209,7 +225,29 @@ impl RunnerOptions {
             argmax_decode: false,
             qsa_long_ctx: false,
             kv_quant: KvQuantMode::F32,
+            tap_layers: Vec::new(),
+            tap_window: 64,
+            short_prefill_max: 0,
         }
+    }
+
+    /// Capture hidden-state taps at `capture_layers` (`target_layer + tap_shift`)
+    /// for disaggregated target-only prefill -> remote DFlash2 decode.
+    pub fn tap_layers(mut self, layers: Vec<usize>) -> Self {
+        self.tap_layers = layers;
+        self
+    }
+
+    /// Maximum trailing tap rows retained and exported in `RLXQ4SN1` (`>= 1`).
+    pub fn tap_window(mut self, window: usize) -> Self {
+        self.tap_window = window.max(1);
+        self
+    }
+
+    /// Override the short-suffix prefill downshift threshold (`0` = env/default `16`).
+    pub fn short_prefill_max(mut self, max_len: usize) -> Self {
+        self.short_prefill_max = max_len;
+        self
     }
 
     /// Enable position-ordered QSA long-context caching (`cap > indexer_budget`).
@@ -354,6 +392,22 @@ pub struct Qwen4ExpRunner {
     mtp: Option<MtpRunner>,
     /// Last trunk `hc_residual` (`[hc_dim]`), tracked when `mtp` is active.
     last_hc: Option<Vec<f32>>,
+    /// Rolling trailing target hidden-state taps `[rows * tap_width]` for
+    /// lightweight target-only P/D export (`dflash.taps`).
+    tap_window: usize,
+    tap_width: usize,
+    captured_taps: Vec<f32>,
+    captured_taps_start_pos: usize,
+    /// Greedy argmax token predicted at the end of the last prefill/decode step,
+    /// enabling zero-prefill single-turn P/D handoff on exact prompt match.
+    last_argmax_token: Option<u32>,
+    /// Optional last logits vector (exported when `RLX_SESSION_EXPORT_LOGITS=1`).
+    last_logits: Option<Vec<f32>>,
+    /// Configured short-suffix prefill downshift threshold (`0` = env/default).
+    short_prefill_max: usize,
+    /// Diagnostic counters for unit-testing prefill vs decode graph dispatch.
+    prefill_graph_calls: u64,
+    decode_graph_calls: u64,
 }
 
 pub(crate) fn next_param_scope(path: &Path) -> String {
@@ -610,6 +664,14 @@ impl Qwen4ExpRunner {
                 && opts.kv_quant == KvQuantMode::F32
                 && rlx_core::gpu_kv::device_supports_resident_kv_row_feed(opts.device)
         };
+        for &l in &opts.tap_layers {
+            if l > cfg.num_hidden_layers {
+                bail!(
+                    "qwen4exp: tap capture layer {l} exceeds num_hidden_layers {}",
+                    cfg.num_hidden_layers
+                );
+            }
+        }
         let dec_opts = DecodeStepOpts {
             host_embed: opts.host_embed,
             resident_kv,
@@ -618,7 +680,7 @@ impl Qwen4ExpRunner {
             lazy_gdn_ring: false,
             argmax_logits: use_gpu_argmax,
             last_row_logits: false,
-            tap_layers: Vec::new(),
+            tap_layers: opts.tap_layers.clone(),
             qsa_long_ctx: opts.qsa_long_ctx,
             kv_quant: opts.kv_quant,
         };
@@ -630,7 +692,7 @@ impl Qwen4ExpRunner {
             lazy_gdn_ring: false,
             argmax_logits: false,
             last_row_logits: opts.mtp.is_none(),
-            tap_layers: Vec::new(),
+            tap_layers: opts.tap_layers.clone(),
             qsa_long_ctx: opts.qsa_long_ctx,
             kv_quant: opts.kv_quant,
         };
@@ -935,6 +997,14 @@ impl Qwen4ExpRunner {
         } else {
             None
         };
+        for &l in &opts.tap_layers {
+            if l > cfg.num_hidden_layers {
+                bail!(
+                    "qwen4exp: tap capture layer {l} exceeds num_hidden_layers {}",
+                    cfg.num_hidden_layers
+                );
+            }
+        }
         let mut split = SplitMergedSource::new(&cfg, weights);
         let built = build_qwen4exp_step_flow_with_gpu_ops(
             &cfg,
@@ -951,7 +1021,7 @@ impl Qwen4ExpRunner {
                 lazy_gdn_ring: false,
                 argmax_logits: false,
                 last_row_logits: false,
-                tap_layers: Vec::new(),
+                tap_layers: opts.tap_layers.clone(),
                 qsa_long_ctx: opts.qsa_long_ctx,
                 kv_quant: opts.kv_quant,
             },
@@ -1007,6 +1077,14 @@ impl Qwen4ExpRunner {
         } else {
             None
         };
+        for &l in &opts.tap_layers {
+            if l > cfg.num_hidden_layers {
+                bail!(
+                    "qwen4exp: tap capture layer {l} exceeds num_hidden_layers {}",
+                    cfg.num_hidden_layers
+                );
+            }
+        }
         let mut split_dec = SplitMergedSource::new(&cfg, decode_weights);
         let fused_gpu_ops = crate::common::qwen4_fused_ops_for(opts.device);
         let rocm_fused_ops = crate::common::qwen4_rocm_fused_ops_for(opts.device);
@@ -1025,7 +1103,7 @@ impl Qwen4ExpRunner {
                 lazy_gdn_ring: false,
                 argmax_logits: false,
                 last_row_logits: false,
-                tap_layers: Vec::new(),
+                tap_layers: opts.tap_layers.clone(),
                 qsa_long_ctx: opts.qsa_long_ctx,
                 kv_quant: opts.kv_quant,
             },
@@ -1049,7 +1127,7 @@ impl Qwen4ExpRunner {
                 lazy_gdn_ring: false,
                 argmax_logits: false,
                 last_row_logits: true,
-                tap_layers: Vec::new(),
+                tap_layers: opts.tap_layers.clone(),
                 qsa_long_ctx: opts.qsa_long_ctx,
                 kv_quant: opts.kv_quant,
             },
@@ -1141,6 +1219,37 @@ impl Qwen4ExpRunner {
         self.ple_bytes_transferred
     }
 
+    /// Greedy argmax token predicted at the end of the most recent prefill or
+    /// decode step (or restored from an imported `RLXQ4SN1` snapshot).
+    pub fn pending_anchor(&self) -> Option<u32> {
+        self.last_argmax_token
+    }
+
+    /// Last full logits vector when available (restored or captured).
+    pub fn last_logits(&self) -> Option<&[f32]> {
+        self.last_logits.as_deref()
+    }
+
+    /// Trailing captured target hidden-state taps `(data, start_pos, tap_width)`.
+    pub fn captured_taps(&self) -> (&[f32], usize, usize) {
+        (
+            self.captured_taps.as_slice(),
+            self.captured_taps_start_pos,
+            self.tap_width,
+        )
+    }
+
+    /// Diagnostic `(prefill_graph_calls, decode_graph_calls)` counts.
+    pub fn graph_call_counts(&self) -> (u64, u64) {
+        (self.prefill_graph_calls, self.decode_graph_calls)
+    }
+
+    /// Reset diagnostic graph-call counters.
+    pub fn reset_graph_call_counts(&mut self) {
+        self.prefill_graph_calls = 0;
+        self.decode_graph_calls = 0;
+    }
+
     /// Clear the cache, the n-gram history, and any on-device GDN scan state.
     pub fn reset(&mut self) -> Result<()> {
         if self.scan == ScanState::InPlace {
@@ -1164,6 +1273,10 @@ impl Qwen4ExpRunner {
         self.conv_handles_dirty = true;
         self.prefill_kv_dirty = true;
         self.last_hc = None;
+        self.captured_taps.clear();
+        self.captured_taps_start_pos = 0;
+        self.last_argmax_token = None;
+        self.last_logits = None;
         Ok(())
     }
 
@@ -1175,6 +1288,10 @@ impl Qwen4ExpRunner {
             mrope_pos: self.mrope_pos,
             tokens: self.tokens.clone(),
             last_hc: self.last_hc.clone(),
+            captured_taps: self.captured_taps.clone(),
+            captured_taps_start_pos: self.captured_taps_start_pos,
+            last_argmax_token: self.last_argmax_token,
+            last_logits: self.last_logits.clone(),
         })
     }
 
@@ -1185,6 +1302,10 @@ impl Qwen4ExpRunner {
         self.mrope_pos = snap.mrope_pos;
         self.tokens.clone_from(&snap.tokens);
         self.last_hc = snap.last_hc.clone();
+        self.captured_taps.clone_from(&snap.captured_taps);
+        self.captured_taps_start_pos = snap.captured_taps_start_pos;
+        self.last_argmax_token = snap.last_argmax_token;
+        self.last_logits.clone_from(&snap.last_logits);
         self.kv_handles_dirty = true;
         self.conv_handles_dirty = true;
     }
@@ -1252,17 +1373,40 @@ impl Qwen4ExpRunner {
             ));
         }
 
+        let mut scalars = vec![
+            ("consumed".to_string(), n as u64),
+            ("mrope_pos".to_string(), self.mrope_pos as u64),
+        ];
+        if let Some(tok) = self.last_argmax_token {
+            scalars.push(("last_argmax_token".to_string(), tok as u64));
+        }
+        if self.tap_width > 0 && !self.captured_taps.is_empty() {
+            let rows = self.captured_taps.len() / self.tap_width;
+            if rows > 0 && rows * self.tap_width == self.captured_taps.len() {
+                tensors.push((
+                    "dflash.taps".to_string(),
+                    crate::decode::take_f32_buf(recycle, &self.captured_taps),
+                ));
+                scalars.push(("dflash.taps.rows".to_string(), rows as u64));
+                scalars.push(("dflash.taps.width".to_string(), self.tap_width as u64));
+                scalars.push((
+                    "dflash.taps.start_pos".to_string(),
+                    self.captured_taps_start_pos as u64,
+                ));
+            }
+        }
+        let export_logits = rlx_ir::env::flag("RLX_SESSION_EXPORT_LOGITS")
+            .then(|| self.last_logits.clone())
+            .flatten();
+
         let extra = SessionExtraState {
             tensors,
             u32_vecs: vec![(
                 "ple.history".to_string(),
                 self.session.ngram_history().to_vec(),
             )],
-            scalars: vec![
-                ("consumed".to_string(), n as u64),
-                ("mrope_pos".to_string(), self.mrope_pos as u64),
-            ],
-            last_logits: None,
+            scalars,
+            last_logits: export_logits,
         };
         Some(SessionSnapshot::with_extra(
             rlx_runtime::kv_cache::LayerKvCache {
@@ -1316,9 +1460,24 @@ impl Qwen4ExpRunner {
             return false;
         };
 
+        let scalar = |key: &str| -> Option<u64> {
+            extra
+                .scalars
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| *v)
+        };
         let n_gdn = self.names.gdn.len();
         let n_ple = self.names.ple.len();
-        let mut gdn_conv: Vec<&[f32]> = Vec::with_capacity(n_gdn);
+        let conv_dim = self.cfg.gdn_conv_dim();
+        let conv_hist = self.cfg.ssm_conv_kernel - 1;
+        let conv_w = conv_hist * conv_dim;
+        let ring_w = crate::decode::GDN_CONV_RING_SLOTS * conv_dim;
+        let saved_conv_write = scalar("gdn_conv_write")
+            .map(|v| v as usize)
+            .unwrap_or(conv_hist);
+        let mut unwrapped_conv: Vec<Vec<f32>> = Vec::new();
+        let mut gdn_conv_raw: Vec<&[f32]> = Vec::with_capacity(n_gdn);
         let mut gdn_scan: Vec<&[f32]> = Vec::with_capacity(n_gdn);
         for gi in 0..n_gdn {
             let ck = format!("gdn.{gi}.conv");
@@ -1339,9 +1498,25 @@ impl Qwen4ExpRunner {
             else {
                 return false;
             };
-            gdn_conv.push(c);
+            if c.len() == ring_w && ring_w > conv_w {
+                let Some(unwrapped) = crate::dflash::unwrap_gdn_conv_ring(
+                    c,
+                    conv_dim,
+                    conv_hist,
+                    saved_conv_write,
+                ) else {
+                    return false;
+                };
+                unwrapped_conv.push(unwrapped);
+            }
+            gdn_conv_raw.push(c);
             gdn_scan.push(s);
         }
+        let gdn_conv: Vec<&[f32]> = if unwrapped_conv.len() == n_gdn {
+            unwrapped_conv.iter().map(Vec::as_slice).collect()
+        } else {
+            gdn_conv_raw
+        };
         let mut ple_conv: Vec<&[f32]> = Vec::with_capacity(n_ple);
         for pi in 0..n_ple {
             let pk = format!("ple.{pi}.conv");
@@ -1384,17 +1559,34 @@ impl Qwen4ExpRunner {
         if let Some(rows) = self.ple.as_mut() {
             rows.reset_prefetch();
         }
-        let mrope_pos = extra
-            .scalars
-            .iter()
-            .find(|(k, _)| k == "mrope_pos")
-            .map(|(_, v)| *v as usize)
-            .unwrap_or(n);
+        let mrope_pos = scalar("mrope_pos").map(|v| v as usize).unwrap_or(n);
         self.session.set_mrope_delta(n.saturating_sub(mrope_pos));
         self.consumed = n;
         self.mrope_pos = mrope_pos;
         self.tokens.clone_from(&snap.tokens);
         self.last_hc = last_hc;
+        self.last_argmax_token = scalar("last_argmax_token").map(|v| v as u32);
+        self.last_logits = extra.last_logits.clone();
+        self.captured_taps.clear();
+        self.captured_taps_start_pos = n;
+        if self.tap_width > 0
+            && let Some(taps) = extra
+                .tensors
+                .iter()
+                .find(|(k, _)| k == "dflash.taps")
+                .map(|(_, v)| v.as_slice())
+            && taps.len().is_multiple_of(self.tap_width)
+        {
+            let rows = taps.len() / self.tap_width;
+            let start_pos = scalar("dflash.taps.start_pos")
+                .map(|v| v as usize)
+                .unwrap_or_else(|| n.saturating_sub(rows));
+            let keep = rows.min(self.tap_window.max(1));
+            let drop_rows = rows.saturating_sub(keep);
+            self.captured_taps
+                .extend_from_slice(&taps[drop_rows * self.tap_width..]);
+            self.captured_taps_start_pos = start_pos + drop_rows;
+        }
         self.kv_handles_dirty = true;
         self.conv_handles_dirty = true;
         true
@@ -1483,6 +1675,19 @@ impl Qwen4ExpRunner {
         )
     }
 
+    fn effective_short_prefill_max(&self) -> usize {
+        if self.short_prefill_max > 0 {
+            return self.short_prefill_max;
+        }
+        if let Some(v) = rlx_ir::env::var("RLX_QWEN4_SHORT_PREFILL_MAX")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            return v;
+        }
+        let chunk = self.prefill.as_ref().map(|g| g.chunk).unwrap_or(1);
+        if chunk >= 128 { 32 } else { 16 }
+    }
+
     fn run_prefill_with(
         &mut self,
         ids: &[u32],
@@ -1492,11 +1697,42 @@ impl Qwen4ExpRunner {
             bail!("qwen4exp: prefill needs at least one token");
         }
         let mut chunk = self.prefill.as_ref().map(|g| g.chunk).unwrap_or(1);
+        let short_max = self.effective_short_prefill_max();
         if chunk > 1 && self.scan == ScanState::InPlace && self.consumed > 0 {
             // Resident in-place GDN/KV state only carries the chunk-1 decode path
             // once tokens have already been consumed into the sequence.
             chunk = 1;
+        } else if chunk > 1 && self.mtp.is_none() && ids.len() <= short_max {
+            // Short continuation suffixes (e.g. disaggregated Turn-2 follow-ups)
+            // bypass the large padded prefill graph (e.g. chunk=512) and step on
+            // the chunk-1 decode graph instead.
+            chunk = 1;
         }
+
+        // For long text prompts whose final remainder is tiny (<= short_max),
+        // run full chunks on the prefill graph and finish the tail on chunk-1
+        // decode so we do not pay an extra full 512-token chunk for a few tokens.
+        let tail_split = if chunk > 1
+            && self.mtp.is_none()
+            && multimodal.is_none()
+            && ids.len() > chunk
+            && short_max > 0
+        {
+            let rem = ids.len() % chunk;
+            if rem > 0 && rem <= short_max {
+                Some(ids.len() - rem)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (prefill_ids, tail_ids) = match tail_split {
+            Some(split) => (&ids[..split], Some(&ids[split..])),
+            None => (ids, None),
+        };
+
         if chunk > 1 {
             let layout = self
                 .prefill_layout
@@ -1504,7 +1740,7 @@ impl Qwen4ExpRunner {
                 .expect("a chunked prefill graph always carries its layout");
             self.session.set_chunk(layout, chunk)?;
         }
-        let out = self.prefill_chunks_inner(ids, chunk, multimodal);
+        let mut out = self.prefill_chunks_inner(prefill_ids, chunk, multimodal);
         if chunk > 1 {
             if out.is_ok() && self.scan == ScanState::InPlace {
                 for (i, [_, scan_name]) in self.names.gdn.iter().enumerate() {
@@ -1550,12 +1786,36 @@ impl Qwen4ExpRunner {
             // session is never left parsing the wrong graph's output.
             self.session.set_chunk(self.layout.clone(), 1)?;
         }
+        if out.is_ok()
+            && let Some(tail) = tail_ids
+        {
+            out = self.prefill_chunks_inner(tail, 1, None);
+        }
         if self.mtp.is_none() {
+            if let Ok(ref logits) = out {
+                self.record_prediction(logits);
+            }
             return out;
         }
         let hc = out?;
         self.last_hc = Some(hc.clone());
-        self.run_head_1(&hc)
+        let logits = self.run_head_1(&hc)?;
+        self.record_prediction(&logits);
+        Ok(logits)
+    }
+
+    fn record_prediction(&mut self, logits_or_argmax: &[f32]) {
+        if self.layout.argmax_logits && logits_or_argmax.len() == 1 {
+            self.last_argmax_token = Some(logits_or_argmax[0] as u32);
+            self.last_logits = None;
+        } else if logits_or_argmax.len() == self.cfg.vocab_size {
+            self.last_argmax_token = Some(argmax(logits_or_argmax));
+            if rlx_ir::env::flag("RLX_SESSION_EXPORT_LOGITS") {
+                self.last_logits = Some(logits_or_argmax.to_vec());
+            } else {
+                self.last_logits = None;
+            }
+        }
     }
 
     fn prefill_chunks(&mut self, ids: &[u32], chunk: usize) -> Result<Vec<f32>> {
@@ -1637,7 +1897,10 @@ impl Qwen4ExpRunner {
     pub fn decode_argmax(&mut self, token: u32) -> Result<u32> {
         if self.layout.argmax_logits && self.mtp.is_none() {
             let out = self.step_on(StepGraph::Decode, &[token])?;
-            return Ok(out.first().copied().unwrap_or(0.0) as u32);
+            let tok = out.first().copied().unwrap_or(0.0) as u32;
+            self.last_argmax_token = Some(tok);
+            self.last_logits = None;
+            return Ok(tok);
         }
         let logits = self.decode_logits(token)?;
         Ok(argmax(&logits))
@@ -1647,10 +1910,13 @@ impl Qwen4ExpRunner {
     pub fn decode_logits(&mut self, token: u32) -> Result<Vec<f32>> {
         let out = self.step_on(StepGraph::Decode, &[token])?;
         if self.mtp.is_none() {
+            self.record_prediction(&out);
             return Ok(out);
         }
         self.last_hc = Some(out.clone());
-        self.run_head_1(&out)
+        let logits = self.run_head_1(&out)?;
+        self.record_prediction(&logits);
+        Ok(logits)
     }
 
     /// Run one speculative MTP round starting from `y0` (the last emitted token,
@@ -1988,6 +2254,8 @@ impl Qwen4ExpRunner {
         let ple_modules = (0..cfg.num_hidden_layers)
             .filter_map(|l| cfg.ple_layer_index(l))
             .collect();
+        let tap_width = layout.tap_width;
+        let tap_window = opts.tap_window.max(1);
         Ok(Qwen4ExpRunner {
             cfg,
             device: opts.device,
@@ -2012,6 +2280,15 @@ impl Qwen4ExpRunner {
             scope: scope.to_string(),
             mtp: None,
             last_hc: None,
+            tap_window,
+            tap_width,
+            captured_taps: Vec::new(),
+            captured_taps_start_pos: 0,
+            last_argmax_token: None,
+            last_logits: None,
+            short_prefill_max: opts.short_prefill_max,
+            prefill_graph_calls: 0,
+            decode_graph_calls: 0,
         })
     }
 
@@ -2263,13 +2540,20 @@ impl Qwen4ExpRunner {
                 .as_ref()
                 .is_some_and(|l| l.last_row_logits);
         let last_row_buf = [(real - 1) as f32];
+        let taps_idx = self.session.layout.taps_out_index;
+        let tap_width = self.tap_width;
+        match which {
+            StepGraph::Prefill => self.prefill_graph_calls += 1,
+            StepGraph::Decode => self.decode_graph_calls += 1,
+            StepGraph::Verify => {}
+        }
         let graph = match which {
             StepGraph::Decode => &mut self.decode,
             StepGraph::Prefill => self.prefill.as_mut().expect("chunked step without a graph"),
             StepGraph::Verify => &mut self.mtp.as_mut().expect("verify step without MTP").verify,
         };
 
-        let out = if use_resident_kv || use_resident_conv {
+        let (out, step_taps) = if use_resident_kv || use_resident_conv {
             if self.session.layout.gpu_lowered_qsa_kv {
                 self.session.prepare_qsa_gpu_ctrl(&self.cfg)?;
             } else if self.session.layout.qsa_long_ctx {
@@ -2297,11 +2581,25 @@ impl Qwen4ExpRunner {
             ));
             let write_pos = self.session.position();
             let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
-            let outs = graph.compiled.run_read_outputs(&inputs, Some(&[0]));
-            let packed = outs
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("qwen4exp: the step graph produced no output"))?;
-            let out = self.session.commit(packed)?.to_vec();
+            let (packed, taps_opt) = if let Some(tidx) = taps_idx {
+                let mut outs = graph.compiled.run_read_outputs(&inputs, Some(&[0, tidx]));
+                if outs.len() != 2 {
+                    bail!(
+                        "qwen4exp: expected 2 outputs with taps_out_index={tidx}, got {}",
+                        outs.len()
+                    );
+                }
+                let taps = outs.pop().unwrap();
+                let packed = outs.pop().unwrap();
+                (packed, Some(taps))
+            } else {
+                let mut outs = graph.compiled.run_read_outputs(&inputs, Some(&[0]));
+                let packed = outs
+                    .pop()
+                    .ok_or_else(|| anyhow::anyhow!("qwen4exp: the step graph produced no output"))?;
+                (packed, None)
+            };
+            let out = self.session.commit(&packed)?.to_vec();
             if self.session.layout.gpu_lowered_qsa_kv {
                 commit_qsa_kv_gpu_step(
                     &mut graph.compiled,
@@ -2315,7 +2613,39 @@ impl Qwen4ExpRunner {
             } else if use_resident_kv && !graph.compiled.feed_kv_row(0, write_pos, kv_w) {
                 bail!("qwen4exp: feed_kv_row failed at pos {write_pos}");
             }
-            out
+            (out, taps_opt)
+        } else if let Some(tidx) = taps_idx
+            && self.session.layout.kv_quant != KvQuantMode::Int8
+        {
+            if self.session.layout.qsa_long_ctx {
+                self.session.prepare_qsa_step(&self.cfg)?;
+            }
+            let mut inputs: Vec<(&str, &[f32])> = vec![
+                ("input_ids", ids.as_slice()),
+                (ROPE_COS_INPUT, cos.as_slice()),
+                (ROPE_SIN_INPUT, sin.as_slice()),
+            ];
+            if use_last_row {
+                inputs.push((LAST_ROW_INPUT, last_row_buf.as_slice()));
+            }
+            if let Some(embeds) = host_embeds.as_ref() {
+                inputs.push(("inputs_embeds", embeds.as_slice()));
+            }
+            for (name, buf) in &ple_bufs {
+                inputs.push((name.as_str(), buf.as_slice()));
+            }
+            inputs.extend(self.session.inputs_for_resident(&self.cfg, &self.names, true, true));
+            let mut outs = graph.compiled.run_read_outputs(&inputs, Some(&[0, tidx]));
+            if outs.len() != 2 {
+                bail!(
+                    "qwen4exp: expected 2 outputs with taps_out_index={tidx}, got {}",
+                    outs.len()
+                );
+            }
+            let taps = outs.pop().unwrap();
+            let packed = outs.pop().unwrap();
+            let out = self.session.commit(&packed)?.to_vec();
+            (out, Some(taps))
         } else {
             let mut extra_inputs: Vec<(&str, &[f32])> = vec![
                 ("input_ids", ids.as_slice()),
@@ -2331,9 +2661,28 @@ impl Qwen4ExpRunner {
             for (name, buf) in &ple_bufs {
                 extra_inputs.push((name.as_str(), buf.as_slice()));
             }
-            self.session
-                .run_step(&self.cfg, &self.names, &mut graph.compiled, &extra_inputs)?
+            let out = self.session
+                .run_step(&self.cfg, &self.names, &mut graph.compiled, &extra_inputs)?;
+            (out, None)
         };
+
+        if let Some(taps) = step_taps
+            && tap_width > 0
+            && taps.len() >= real * tap_width
+        {
+            if self.captured_taps.is_empty() {
+                self.captured_taps_start_pos = self.consumed;
+            }
+            self.captured_taps
+                .extend_from_slice(&taps[..real * tap_width]);
+            let max_elems = self.tap_window.max(1) * tap_width;
+            if self.captured_taps.len() > max_elems {
+                let excess_elems = self.captured_taps.len() - max_elems;
+                let excess_rows = excess_elems / tap_width;
+                self.captured_taps.drain(..excess_rows * tap_width);
+                self.captured_taps_start_pos += excess_rows;
+            }
+        }
 
         for &t in &toks[..real] {
             self.session.push_token(t);

@@ -618,6 +618,26 @@ pub mod qwen4exp {
         }
     }
 
+    fn return_snapshot_buffers(snap: SessionSnapshot, pool: &mut Vec<Vec<f32>>) {
+        const MAX_RECYCLE_BUFS: usize = 128;
+        let mut keep = |v: Vec<f32>| {
+            if pool.len() < MAX_RECYCLE_BUFS && v.capacity() > 0 {
+                pool.push(v);
+            }
+        };
+        for v in snap.kv.layers_k {
+            keep(v);
+        }
+        for v in snap.kv.layers_v {
+            keep(v);
+        }
+        if let Some(extra) = snap.extra {
+            for (_, v) in extra.tensors {
+                keep(v);
+            }
+        }
+    }
+
     /// Serves [`Qwen4DflashRunner`] over [`rlx_serve::Engine`] with streaming
     /// DFlash2 speculative decoding and `RLXQ4SN1` session export/import.
     pub struct Qwen4DflashEngine {
@@ -625,6 +645,7 @@ pub mod qwen4exp {
         vision: Option<Mutex<Qwen4VisionPipeline>>,
         prefix_kv: Mutex<VisionPrefixCache>,
         text_prefix_kv: Mutex<VisionPrefixCache>,
+        export_recycle: Mutex<Vec<Vec<f32>>>,
         model_id: String,
         eos_ids: Vec<u32>,
         tokenizer: TokenizerHandle,
@@ -652,6 +673,7 @@ pub mod qwen4exp {
                 vision: None,
                 prefix_kv: Mutex::new(VisionPrefixCache::new(VISION_KV_CACHE_CAP)),
                 text_prefix_kv: Mutex::new(VisionPrefixCache::new(VISION_KV_CACHE_CAP)),
+                export_recycle: Mutex::new(Vec::new()),
                 model_id,
                 eos_ids,
                 tokenizer,
@@ -1088,11 +1110,42 @@ pub mod qwen4exp {
         fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
             let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
             let n = runner.position();
+            let prompt_tokens = req.prompt_ids.len();
+            let exact_prompt =
+                n > 0 && prompt_tokens == n && runner.tokens() == req.prompt_ids.as_slice();
+            let single_engine_plus_one = n > 1
+                && prompt_tokens + 1 == n
+                && &runner.tokens()[..n - 1] == req.prompt_ids.as_slice();
             let can_continue =
-                n > 0 && req.prompt_ids.len() > n && runner.tokens() == &req.prompt_ids[..n];
+                n > 0 && prompt_tokens > n && runner.tokens() == &req.prompt_ids[..n];
             self.imported_session
                 .store(false, std::sync::atomic::Ordering::Release);
-            let prompt_tokens = req.prompt_ids.len();
+
+            // Zero-prefill single-turn disaggregated P/D handoff:
+            // - exact prompt match (n == P) with exported `last_argmax_token`
+            // - AR SingleEngine `max_tokens=1` match (n == P + 1, leading t0 already
+            //   committed and `last_argmax_token == t1`).
+            if req.json_schema.is_none()
+                && let Some(anchor) = runner.pending_anchor()
+            {
+                if exact_prompt {
+                    self.drive_dflash_stream(req, prompt_tokens, emit, |cb, _schema| {
+                        runner
+                            .generate_greedy_from_anchor(None, anchor, req.max_tokens, cb)
+                            .map(|(t, s)| (t, s, None))
+                    });
+                    return;
+                }
+                if single_engine_plus_one {
+                    let lead = runner.tokens()[n - 1];
+                    self.drive_dflash_stream(req, prompt_tokens, emit, |cb, _schema| {
+                        runner
+                            .generate_greedy_from_anchor(Some(lead), anchor, req.max_tokens, cb)
+                            .map(|(t, s)| (t, s, None))
+                    });
+                    return;
+                }
+            }
             if can_continue {
                 let suffix = &req.prompt_ids[n..];
                 self.drive_dflash_stream(req, prompt_tokens, emit, |cb, schema| {
@@ -1138,8 +1191,14 @@ pub mod qwen4exp {
 
         fn export_session_wire_with_format(&self, fmt: SnapshotWireFormat) -> Result<Vec<u8>> {
             let runner = self.runner.lock().expect("dflash runner mutex poisoned");
-            if let Some(snap) = runner.export_session() {
-                return Ok(snap.to_wire_bytes_with_format(fmt));
+            let mut pool = self
+                .export_recycle
+                .lock()
+                .expect("dflash export_recycle mutex poisoned");
+            if let Some(snap) = runner.export_session_into(&mut pool) {
+                let wire = snap.to_wire_bytes_with_format(fmt);
+                return_snapshot_buffers(snap, &mut pool);
+                return Ok(wire);
             }
             anyhow::bail!(
                 "session export: no active or parked session snapshot available to export"
@@ -1157,10 +1216,14 @@ pub mod qwen4exp {
             drop(runner);
             self.imported_session
                 .store(true, std::sync::atomic::Ordering::Release);
-            self.text_prefix_kv
-                .lock()
-                .expect("dflash text_prefix_kv mutex poisoned")
-                .insert(snap.tokens.clone(), Vec::new(), snap);
+            if std::env::var("RLX_DFLASH_CACHE_IMPORTS")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+            {
+                self.text_prefix_kv
+                    .lock()
+                    .expect("dflash text_prefix_kv mutex poisoned")
+                    .insert(snap.tokens.clone(), Vec::new(), snap);
+            }
             Ok(SessionImportInfo {
                 model: self.model_id.clone(),
                 tokens: tokens_len,
@@ -1185,6 +1248,7 @@ pub mod qwen4exp {
         runner: Mutex<Qwen4ExpRunner>,
         vision: Mutex<Qwen4VisionPipeline>,
         prefix_kv: Mutex<VisionPrefixCache>,
+        export_recycle: Mutex<Vec<Vec<f32>>>,
         model_id: String,
         eos_ids: Vec<u32>,
         tokenizer: TokenizerHandle,
@@ -1205,6 +1269,7 @@ pub mod qwen4exp {
                 runner: Mutex::new(runner),
                 vision: Mutex::new(Qwen4VisionPipeline::new(vision)),
                 prefix_kv: Mutex::new(VisionPrefixCache::new(VISION_KV_CACHE_CAP)),
+                export_recycle: Mutex::new(Vec::new()),
                 model_id,
                 eos_ids,
                 tokenizer,
@@ -1321,13 +1386,110 @@ pub mod qwen4exp {
         fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
             let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
             let n = runner.position();
+            let prompt_tokens = req.prompt_ids.len();
+            let exact_prompt =
+                n > 0 && prompt_tokens == n && runner.tokens() == req.prompt_ids.as_slice();
+            let single_engine_plus_one = n > 1
+                && prompt_tokens + 1 == n
+                && &runner.tokens()[..n - 1] == req.prompt_ids.as_slice();
             let can_continue =
-                n > 0 && req.prompt_ids.len() > n && runner.tokens() == &req.prompt_ids[..n];
+                n > 0 && prompt_tokens > n && runner.tokens() == &req.prompt_ids[..n];
             self.imported_session
                 .store(false, std::sync::atomic::Ordering::Release);
             let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
             let mut detok_fn = |id: u32| detok.push(id);
             let mut piece_fn = |id: u32| self.tokenizer.decode(&[id], true);
+
+            // Zero-prefill exact-match / SingleEngine n == P + 1 greedy continuation.
+            let is_plain_greedy = req.opts.temperature <= 0.0
+                && req.bias.is_empty()
+                && req.json_schema.is_none()
+                && req.want_logprobs.is_none();
+            if is_plain_greedy && (exact_prompt || single_engine_plus_one) {
+                if let Some(anchor) = runner.pending_anchor() {
+                    let lead = single_engine_plus_one.then(|| runner.tokens()[n - 1]);
+                    let mut emitted = String::new();
+                    let mut completion = 0usize;
+                    let mut finish = FinishReason::Length;
+                    let mut emit_tok = |tok: u32| -> Result<bool> {
+                        if req.stop_ids.contains(&tok) {
+                            finish = FinishReason::Stop;
+                            return Ok(false);
+                        }
+                        let delta = detok_fn(tok)?;
+                        completion += 1;
+                        let candidate = format!("{emitted}{delta}");
+                        if let Some(cut) = stop::first_stop(&candidate, &req.stop_strings) {
+                            let start = emitted.len().min(cut);
+                            let visible = &candidate[start..cut];
+                            if !visible.is_empty()
+                                && !emit(StreamItem::Token {
+                                    id: tok,
+                                    text: visible.to_string(),
+                                    logprob: None,
+                                })
+                            {
+                                return Ok(false);
+                            }
+                            finish = FinishReason::Stop;
+                            return Ok(false);
+                        }
+                        if !emit(StreamItem::Token {
+                            id: tok,
+                            text: delta,
+                            logprob: None,
+                        }) {
+                            return Ok(false);
+                        }
+                        emitted = candidate;
+                        Ok(completion < req.max_tokens)
+                    };
+                    if let Some(t0) = lead {
+                        match emit_tok(t0) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                emit(StreamItem::Done {
+                                    finish_reason: finish,
+                                    prompt_tokens,
+                                    completion_tokens: completion,
+                                    spec_stats: None,
+                                });
+                                return;
+                            }
+                            Err(e) => {
+                                emit(StreamItem::Error(e.to_string()));
+                                return;
+                            }
+                        }
+                    }
+                    let mut cur = anchor;
+                    loop {
+                        match emit_tok(cur) {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                emit(StreamItem::Error(e.to_string()));
+                                return;
+                            }
+                        }
+                        match runner.decode_argmax(cur) {
+                            Ok(next) => cur = next,
+                            Err(e) => {
+                                emit(StreamItem::Error(e.to_string()));
+                                return;
+                            }
+                        }
+                    }
+                    emit(StreamItem::Done {
+                        finish_reason: finish,
+                        prompt_tokens,
+                        completion_tokens: completion,
+                        spec_stats: None,
+                    });
+                    return;
+                }
+            }
+
             if can_continue {
                 match runner.prefill_logits(&req.prompt_ids[n..]) {
                     Ok(logits) => {
@@ -1527,8 +1689,14 @@ pub mod qwen4exp {
 
         fn export_session_wire_with_format(&self, fmt: SnapshotWireFormat) -> Result<Vec<u8>> {
             let runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
-            if let Some(snap) = runner.export_session() {
-                return Ok(snap.to_wire_bytes_with_format(fmt));
+            let mut pool = self
+                .export_recycle
+                .lock()
+                .expect("qwen4exp export_recycle mutex poisoned");
+            if let Some(snap) = runner.export_session_into(&mut pool) {
+                let wire = snap.to_wire_bytes_with_format(fmt);
+                return_snapshot_buffers(snap, &mut pool);
+                return Ok(wire);
             }
             anyhow::bail!("session export returned None")
         }

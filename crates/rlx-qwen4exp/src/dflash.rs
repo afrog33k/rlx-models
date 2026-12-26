@@ -149,6 +149,47 @@ use crate::runner::{
     path_str, with_weight_source,
 };
 
+/// Unwrap a `GDN_CONV_RING_SLOTS × conv_dim` lazy-ring conv buffer into linear
+/// chronological order `(hist_slots × conv_dim)` ending just before `conv_write`.
+pub(crate) fn unwrap_gdn_conv_ring(
+    ring: &[f32],
+    conv_dim: usize,
+    hist_slots: usize,
+    conv_write: usize,
+) -> Option<Vec<f32>> {
+    if conv_dim == 0
+        || hist_slots == 0
+        || hist_slots > GDN_CONV_RING_SLOTS
+        || ring.len() != GDN_CONV_RING_SLOTS * conv_dim
+    {
+        return None;
+    }
+    let write = conv_write % GDN_CONV_RING_SLOTS;
+    let mut out = vec![0.0f32; hist_slots * conv_dim];
+    for t in 0..hist_slots {
+        let slot = (write + GDN_CONV_RING_SLOTS - hist_slots + t) % GDN_CONV_RING_SLOTS;
+        out[t * conv_dim..(t + 1) * conv_dim]
+            .copy_from_slice(&ring[slot * conv_dim..(slot + 1) * conv_dim]);
+    }
+    Some(out)
+}
+
+/// Pack a chronological linear GDN conv buffer (`hist_slots × conv_dim`) into a
+/// `GDN_CONV_RING_SLOTS × conv_dim` lazy-ring buffer with write cursor at `hist_slots`.
+pub(crate) fn pack_gdn_conv_to_ring(
+    linear: &[f32],
+    conv_dim: usize,
+    hist_slots: usize,
+) -> Option<Vec<f32>> {
+    let need = hist_slots.checked_mul(conv_dim)?;
+    if conv_dim == 0 || hist_slots == 0 || hist_slots > GDN_CONV_RING_SLOTS || linear.len() != need {
+        return None;
+    }
+    let mut ring = vec![0.0f32; GDN_CONV_RING_SLOTS * conv_dim];
+    ring[..need].copy_from_slice(linear);
+    Some(ring)
+}
+
 /// Telemetry and acceptance statistics from [`Qwen4DflashRunner::generate_greedy`].
 #[derive(Debug, Clone)]
 pub struct Qwen4DflashStats {
@@ -291,6 +332,7 @@ struct Qwen4DflashTarget {
     verify_ids: Vec<f32>,
     verify_pos: Vec<[usize; 4]>,
     last_step: Option<(usize, Vec<u32>)>,
+    last_argmax_token: Option<u32>,
     prefill_ms: f64,
     verify_ms: f64,
     commit_ms: f64,
@@ -298,6 +340,34 @@ struct Qwen4DflashTarget {
     bucket_switch_ms: f64,
     slim_rounds: usize,
     base_rounds: usize,
+}
+
+fn copy_output_to_handle_or_cpu(
+    graph: &mut CompiledGraph,
+    device: rlx_runtime::Device,
+    handle: &str,
+    out_idx: usize,
+    src_off: usize,
+    dst_off: usize,
+    len: usize,
+) -> bool {
+    if graph.copy_output_to_handle(handle, out_idx, src_off, dst_off, len) {
+        return true;
+    }
+    if device != rlx_runtime::Device::Cpu {
+        return false;
+    }
+    let Some(out_vals) = graph.read_output_row(out_idx, 0, src_off + len) else {
+        return false;
+    };
+    let Some(mut dst_vals) = graph.read_gpu_handle(handle) else {
+        return false;
+    };
+    if dst_off + len > dst_vals.len() || src_off + len > out_vals.len() {
+        return false;
+    }
+    dst_vals[dst_off..dst_off + len].copy_from_slice(&out_vals[src_off..src_off + len]);
+    graph.bind_gpu_handle(handle, &dst_vals)
 }
 
 impl Qwen4DflashTarget {
@@ -391,6 +461,8 @@ impl Qwen4DflashTarget {
                 self.kv_handles_bound = true;
             }
         } else {
+            // Bind only the Base verify graph eagerly; `slim_verify` / `burst_verify`
+            // synchronize lazily via `switch_verify_bucket` on demand.
             for ai in 0..self.names.attn.len() {
                 let (k_buf, v_buf) = self.session.attn_cache(ai);
                 if !self.verify.bind_gpu_handle(&self.names.attn[ai][0], k_buf)
@@ -398,98 +470,48 @@ impl Qwen4DflashTarget {
                 {
                     bail!("qwen4exp(dflash): resident KV handle binding failed on layer {ai}");
                 }
-                if let Some((s_verify, _, _)) = self.slim_verify.as_mut()
-                    && (!s_verify.bind_gpu_handle(&self.names.attn[ai][0], k_buf)
-                        || !s_verify.bind_gpu_handle(&self.names.attn[ai][1], v_buf))
-                {
-                    bail!("qwen4exp(dflash): slim resident KV handle binding failed on layer {ai}");
-                }
-                if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
-                    && (!b_verify.bind_gpu_handle(&self.names.attn[ai][0], k_buf)
-                        || !b_verify.bind_gpu_handle(&self.names.attn[ai][1], v_buf))
-                {
-                    bail!(
-                        "qwen4exp(dflash): burst resident KV handle binding failed on layer {ai}"
-                    );
-                }
             }
             self.kv_handles_bound = true;
         }
+        let gdn_ring_stride =
+            2 * self.cfg.n_v_heads() * self.cfg.ssm_state_size + self.cfg.n_v_heads();
+        let mut zero_gdn_ring: Option<Vec<f32>> = None;
         for gi in 0..self.names.gdn.len() {
             if self.verify_layout.lazy_gdn_ring {
                 let gdn_conv_dim = self.cfg.gdn_conv_dim();
                 let mut conv_ring = vec![0.0f32; GDN_CONV_RING_SLOTS * gdn_conv_dim];
                 let hist = self.session.gdn_conv(gi);
                 conv_ring[..hist.len()].copy_from_slice(hist);
-                let gdn_ring_stride =
-                    2 * self.cfg.n_v_heads() * self.cfg.ssm_state_size + self.cfg.n_v_heads();
-                let gdn_ring = vec![0.0f32; GDN_SCAN_RING_SLOTS * gdn_ring_stride];
+                let ring_bound = self
+                    .verify
+                    .bind_gpu_handle_zeroed(&self.names.gdn_ring[gi])
+                    || {
+                        let zeros = zero_gdn_ring
+                            .get_or_insert_with(|| vec![0.0f32; GDN_SCAN_RING_SLOTS * gdn_ring_stride]);
+                        self.verify.bind_gpu_handle(&self.names.gdn_ring[gi], zeros)
+                    };
                 if !self
                     .verify
                     .bind_gpu_handle(&self.names.gdn[gi][0], &conv_ring)
                     || !self
                         .verify
                         .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi))
-                    || !self
-                        .verify
-                        .bind_gpu_handle(&self.names.gdn_ring[gi], &gdn_ring)
+                    || !ring_bound
                 {
                     bail!(
                         "qwen4exp(dflash): resident lazy-ring GDN handle binding failed on linear layer {gi}"
                     );
                 }
-                if let Some((s_verify, _, _)) = self.slim_verify.as_mut()
-                    && (!s_verify.bind_gpu_handle(&self.names.gdn[gi][0], &conv_ring)
-                        || !s_verify
-                            .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi))
-                        || !s_verify.bind_gpu_handle(&self.names.gdn_ring[gi], &gdn_ring))
-                {
-                    bail!(
-                        "qwen4exp(dflash): slim lazy-ring GDN handle binding failed on linear layer {gi}"
-                    );
-                }
-                if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
-                    && (!b_verify.bind_gpu_handle(&self.names.gdn[gi][0], &conv_ring)
-                        || !b_verify
-                            .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi))
-                        || !b_verify.bind_gpu_handle(&self.names.gdn_ring[gi], &gdn_ring))
-                {
-                    bail!(
-                        "qwen4exp(dflash): burst lazy-ring GDN handle binding failed on linear layer {gi}"
-                    );
-                }
-            } else {
-                if !self
+            } else if !self
+                .verify
+                .bind_gpu_handle(&self.names.gdn[gi][0], self.session.gdn_conv(gi))
+                || !self
                     .verify
-                    .bind_gpu_handle(&self.names.gdn[gi][0], self.session.gdn_conv(gi))
-                    || !self
-                        .verify
-                        .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi))
-                {
-                    bail!(
-                        "qwen4exp(dflash): resident GDN handle binding failed on linear layer {gi}"
-                    );
-                }
-                if let Some((s_verify, _, _)) = self.slim_verify.as_mut()
-                    && (!s_verify
-                        .bind_gpu_handle(&self.names.gdn[gi][0], self.session.gdn_conv(gi))
-                        || !s_verify
-                            .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi)))
-                {
-                    bail!(
-                        "qwen4exp(dflash): slim resident GDN handle binding failed on linear layer {gi}"
-                    );
-                }
-                if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
-                    && (!b_verify
-                        .bind_gpu_handle(&self.names.gdn[gi][0], self.session.gdn_conv(gi))
-                        || !b_verify
-                            .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi)))
-                {
-                    bail!(
-                        "qwen4exp(dflash): burst resident GDN handle binding failed on linear layer {gi}"
-                    );
-                }
+                    .bind_gpu_handle(&self.names.gdn[gi][1], self.session.gdn_scan(gi))
+            {
+                bail!(
+                    "qwen4exp(dflash): resident GDN handle binding failed on linear layer {gi}"
+                );
             }
         }
         for pi in 0..self.names.ple.len() {
@@ -499,21 +521,8 @@ impl Qwen4DflashTarget {
             {
                 bail!("qwen4exp(dflash): resident PLE handle binding failed on PLE layer {pi}");
             }
-            if let Some((s_verify, _, _)) = self.slim_verify.as_mut()
-                && !s_verify.bind_gpu_handle(&self.names.ple[pi], self.session.ple_conv(pi))
-            {
-                bail!(
-                    "qwen4exp(dflash): slim resident PLE handle binding failed on PLE layer {pi}"
-                );
-            }
-            if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
-                && !b_verify.bind_gpu_handle(&self.names.ple[pi], self.session.ple_conv(pi))
-            {
-                bail!(
-                    "qwen4exp(dflash): burst resident PLE handle binding failed on PLE layer {pi}"
-                );
-            }
         }
+        self.active_verify_bucket = VerifyBucket::Base;
         self.handles_bound = true;
         Ok(())
     }
@@ -683,6 +692,7 @@ impl Qwen4DflashTarget {
             }
         };
 
+        let device = self.device;
         if active_layout.lazy_gdn_ring {
             self.gdn_unflushed += commit;
             self.gdn_conv_write = (self.gdn_conv_write + commit) % GDN_CONV_RING_SLOTS;
@@ -690,7 +700,9 @@ impl Qwen4DflashTarget {
             for gi in 0..self.names.gdn.len() {
                 let conv_len = self.session.gdn_conv(gi).len();
                 let conv_out = active_layout.gdn_conv_out_indices[gi];
-                if !active_graph.copy_output_to_handle(
+                if !copy_output_to_handle_or_cpu(
+                    active_graph,
+                    device,
                     &self.names.gdn[gi][0],
                     conv_out,
                     commit * gdn_conv_dim,
@@ -703,7 +715,9 @@ impl Qwen4DflashTarget {
                 let scan_len = self.session.gdn_scan(gi).len();
                 let ckpt_out = active_layout.gdn_scan_ckpt_out_indices[gi];
                 let ckpt_src = active_layout.gdn_scan_out_elems + (commit - 1) * scan_len;
-                if !active_graph.copy_output_to_handle(
+                if !copy_output_to_handle_or_cpu(
+                    active_graph,
+                    device,
                     &self.names.gdn[gi][1],
                     ckpt_out,
                     ckpt_src,
@@ -718,7 +732,9 @@ impl Qwen4DflashTarget {
         for pi in 0..self.names.ple.len() {
             let ple_len = self.session.ple_conv(pi).len();
             let ple_out = active_layout.ple_conv_out_indices[pi];
-            if !active_graph.copy_output_to_handle(
+            if !copy_output_to_handle_or_cpu(
+                active_graph,
+                device,
                 &self.names.ple[pi],
                 ple_out,
                 commit * ple_conv_dim,
@@ -744,13 +760,17 @@ impl Qwen4DflashTarget {
                 let (k_out, v_out) = active_layout.kv_out_indices[ai];
                 let dst_off = start_pos * kv_w;
                 let span = commit * kv_w;
-                if !active_graph.copy_output_to_handle(
+                if !copy_output_to_handle_or_cpu(
+                    active_graph,
+                    device,
                     &self.names.attn[ai][0],
                     k_out,
                     0,
                     dst_off,
                     span,
-                ) || !active_graph.copy_output_to_handle(
+                ) || !copy_output_to_handle_or_cpu(
+                    active_graph,
+                    device,
                     &self.names.attn[ai][1],
                     v_out,
                     0,
@@ -1017,8 +1037,12 @@ impl Qwen4DflashTarget {
         let mut prof_verify_ms = 0.0f64;
         let mut prof_commit_ms = 0.0f64;
         if prompt.len() > short_min
-            && let Some(mut prefill_slot) = self.prefill.take()
+            && self.prefill.is_some()
         {
+            if self.handles_bound && self.active_verify_bucket != VerifyBucket::Base {
+                self.switch_verify_bucket(VerifyBucket::Base)?;
+            }
+            let mut prefill_slot = self.prefill.take().expect("prefill checked");
             let mut tail_slot = self.prefill_tail.take();
             let big_chunk = prefill_slot.2;
             let tail_chunk = tail_slot.as_ref().map(|(_, _, c)| *c);
@@ -1259,19 +1283,8 @@ impl Qwen4DflashTarget {
                     Err(anyhow::anyhow!(
                         "qwen4exp(dflash): D2D sync prefill -> verify QSA/KV handles failed"
                     ))
-                } else if let Some((s_verify, _, _)) = self.slim_verify.as_mut()
-                    && !s_verify.copy_gpu_handles_from(src_graph, &qsa_refs)
-                {
-                    Err(anyhow::anyhow!(
-                        "qwen4exp(dflash): D2D sync prefill -> slim verify QSA/KV handles failed"
-                    ))
-                } else if let Some((b_verify, _, _)) = self.burst_verify.as_mut()
-                    && !b_verify.copy_gpu_handles_from(src_graph, &qsa_refs)
-                {
-                    Err(anyhow::anyhow!(
-                        "qwen4exp(dflash): D2D sync prefill -> burst verify QSA/KV handles failed"
-                    ))
                 } else {
+                    self.active_verify_bucket = VerifyBucket::Base;
                     self.kv_handles_bound = true;
                     Ok(())
                 }
@@ -1354,6 +1367,7 @@ impl Qwen4DflashTarget {
         }
         let total_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.prefill_ms += total_ms;
+        self.last_argmax_token = Some(first_tok);
         if rlx_ir::env::flag("RLX_DFLASH_PROF") {
             eprintln!(
                 "[rlx-dflash-prefill-prof] prompt_len={} short_min={} verify_from={} chunks={} verify_ms={:.2} commit_ms={:.2} total_ms={:.2}",
@@ -1941,6 +1955,154 @@ impl Qwen4DflashRunner {
                 verify_ids: vec![0.0; max_verify_chunk],
                 verify_pos: vec![[0; 4]; max_verify_chunk],
                 last_step: None,
+                last_argmax_token: None,
+                prefill_ms: 0.0,
+                verify_ms: 0.0,
+                commit_ms: 0.0,
+                bucket_switches: 0,
+                bucket_switch_ms: 0.0,
+                slim_rounds: 0,
+                base_rounds: 0,
+            },
+            target_layers,
+            tap_shift,
+            capture_layers,
+        })
+    }
+
+    /// Construct a [`Qwen4DflashRunner`] directly from in-memory weight sources
+    /// (intended for deterministic synthetic tests and custom embedding harnesses).
+    pub fn from_sources(
+        cfg: Qwen4ExpConfig,
+        target_src: &mut dyn rlx_flow::WeightSource,
+        dflash_cfg: DflashConfig,
+        dflash_weights: &mut dyn rlx_core::weight_loader::WeightLoader,
+        ple: Option<Box<dyn PleRowSource + Send>>,
+        opts: RunnerOptions,
+        tap_shift: usize,
+    ) -> Result<Self> {
+        let target_layers = dflash_cfg.target_layers.clone();
+        let capture_layers: Vec<usize> = target_layers.iter().map(|&l| l + tap_shift).collect();
+        for &l in &capture_layers {
+            if l > cfg.num_hidden_layers {
+                bail!(
+                    "qwen4exp(dflash): capture layer {l} (tap_shift={tap_shift}) > num_hidden_layers {}",
+                    cfg.num_hidden_layers
+                );
+            }
+        }
+        let block_size = dflash_cfg.block_size;
+        let raw_cap = if opts.cap == 0 {
+            cfg.indexer_budget
+        } else {
+            opts.cap
+        };
+        let qsa_long_ctx = opts.qsa_long_ctx || raw_cap > cfg.indexer_budget;
+        let max_chunk = opts.prefill_chunk.max(block_size);
+        let cap = if qsa_long_ctx {
+            raw_cap
+        } else {
+            raw_cap.min(cfg.indexer_budget.saturating_sub(max_chunk).max(block_size))
+        };
+        let dflash_window = dflash_cfg.sliding_window;
+        let mut drafter_opts = DrafterOptions {
+            device: opts.device,
+            max_context: cap,
+            min_bucket: dflash_window.filter(|&w| cap > w).unwrap_or(cap),
+            host_embed: false,
+            max_block_size: 0,
+            ..Default::default()
+        };
+        drafter_opts.min_bucket = drafter_opts.min_bucket.max(1).min(cap);
+
+        let verify_opts = DecodeStepOpts {
+            host_embed: false,
+            resident_kv: true,
+            resident_conv: true,
+            verify_resident: true,
+            lazy_gdn_ring: false,
+            argmax_logits: false,
+            last_row_logits: false,
+            tap_layers: capture_layers.clone(),
+            qsa_long_ctx,
+            kv_quant: opts.kv_quant,
+        };
+        let (verify_built, verify_layout) = build_qwen4exp_step_flow_with_gpu_ops(
+            &cfg,
+            target_src,
+            cap,
+            block_size,
+            OutputKind::Logits,
+            ScanState::Portable,
+            verify_opts,
+            false,
+            false,
+            false,
+        )?;
+        let verify_compiled = compile_built(verify_built, opts.device)?;
+        let drafter = DflashDrafter::new(dflash_cfg, dflash_weights, drafter_opts)?;
+        let ple_modules: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter_map(|l| cfg.ple_layer_index(l))
+            .collect();
+        let ple_hashes: Vec<PleHash> = ple_modules
+            .iter()
+            .map(|&idx| PleHash::derive(&cfg, idx))
+            .collect();
+        let session = DecodeSession::with_chunk(&cfg, verify_layout.clone(), cap, block_size);
+        let names = DecodeNames::new(&cfg);
+        let tap_width = verify_layout.tap_width;
+        let mut resident_handle_names = Vec::new();
+        for ai in 0..names.attn.len() {
+            resident_handle_names.push(names.attn[ai][0].clone());
+            resident_handle_names.push(names.attn[ai][1].clone());
+        }
+        for g in &names.gdn {
+            resident_handle_names.push(g[0].clone());
+            resident_handle_names.push(g[1].clone());
+        }
+        for p in &names.ple {
+            resident_handle_names.push(p.clone());
+        }
+        let gdn_conv_write = cfg.ssm_conv_kernel - 1;
+        Ok(Self {
+            drafter,
+            target: Qwen4DflashTarget {
+                cfg,
+                cap,
+                block_size,
+                tap_width,
+                names,
+                session,
+                verify: verify_compiled,
+                verify_layout,
+                slim_verify: None,
+                burst_verify: None,
+                active_verify_bucket: VerifyBucket::Base,
+                resident_handle_names,
+                prefill: None,
+                prefill_tail: None,
+                ple,
+                ple_modules,
+                ple_hashes,
+                embed_host: None,
+                device: opts.device,
+                consumed: 0,
+                mrope_pos: 0,
+                tokens: Vec::new(),
+                handles_bound: false,
+                kv_handles_bound: false,
+                prefill_handles_prepared: false,
+                prefill_tail_handles_prepared: false,
+                dflash_window,
+                gdn_conv_write,
+                gdn_state_base: 0,
+                gdn_unflushed: 0,
+                gdn_ring_ctrl: [0.0; 5],
+                verify_toks: vec![0; block_size],
+                verify_ids: vec![0.0; block_size],
+                verify_pos: vec![[0; 4]; block_size],
+                last_step: None,
+                last_argmax_token: None,
                 prefill_ms: 0.0,
                 verify_ms: 0.0,
                 commit_ms: 0.0,
@@ -1957,6 +2119,27 @@ impl Qwen4DflashRunner {
 
     pub fn config(&self) -> &Qwen4ExpConfig {
         &self.target.cfg
+    }
+
+    /// Greedy argmax token predicted at the end of the most recent prefill/verify
+    /// step or restored from an imported `RLXQ4SN1` snapshot (`last_argmax_token`).
+    pub fn pending_anchor(&self) -> Option<u32> {
+        self.target.last_argmax_token
+    }
+
+    /// Number of context rows currently seeded in the DFlash2 drafter KV cache.
+    pub fn drafter_n_past(&self) -> usize {
+        self.drafter.n_past()
+    }
+
+    /// Unshifted DFlash2 target layer indices (`config.json::target_layers`).
+    pub fn target_layers(&self) -> &[usize] {
+        &self.target_layers
+    }
+
+    /// Shifted target capture layer indices (`target_layer + tap_shift`).
+    pub fn capture_layers(&self) -> &[usize] {
+        &self.capture_layers
     }
 
     pub fn position(&self) -> usize {
@@ -2017,6 +2200,7 @@ impl Qwen4DflashRunner {
         self.target.gdn_unflushed = 0;
         self.target.gdn_ring_ctrl = [0.0; 5];
         self.target.last_step = None;
+        self.target.last_argmax_token = None;
         self.target.prefill_ms = 0.0;
         self.target.verify_ms = 0.0;
         self.target.commit_ms = 0.0;
@@ -2132,6 +2316,25 @@ impl Qwen4DflashRunner {
                 [b as u32, (b >> 32) as u32]
             })
             .collect();
+        let mut scalars = vec![
+            ("consumed".to_string(), n as u64),
+            ("mrope_pos".to_string(), t.mrope_pos as u64),
+            ("handles_bound".to_string(), u64::from(t.handles_bound)),
+            ("gdn_conv_write".to_string(), t.gdn_conv_write as u64),
+            ("gdn_state_base".to_string(), t.gdn_state_base as u64),
+            ("gdn_unflushed".to_string(), t.gdn_unflushed as u64),
+            ("dflash.n_past".to_string(), dflash.n_past as u64),
+            ("dflash.kv_dim".to_string(), dflash.kv_dim as u64),
+            ("dflash.kv_slots".to_string(), dflash_kv_slots),
+            ("dflash.burst_in".to_string(), u64::from(dflash.burst_in)),
+            (
+                "dflash.burst_streak".to_string(),
+                dflash.burst_streak as u64,
+            ),
+        ];
+        if let Some(tok) = t.last_argmax_token {
+            scalars.push(("last_argmax_token".to_string(), tok as u64));
+        }
         let extra = SessionExtraState {
             tensors,
             u32_vecs: vec![
@@ -2143,22 +2346,7 @@ impl Qwen4DflashRunner {
                 ("dflash.rng".to_string(), dflash.rng_words.to_vec()),
                 ("dflash.calibrator".to_string(), cal_u32),
             ],
-            scalars: vec![
-                ("consumed".to_string(), n as u64),
-                ("mrope_pos".to_string(), t.mrope_pos as u64),
-                ("handles_bound".to_string(), u64::from(t.handles_bound)),
-                ("gdn_conv_write".to_string(), t.gdn_conv_write as u64),
-                ("gdn_state_base".to_string(), t.gdn_state_base as u64),
-                ("gdn_unflushed".to_string(), t.gdn_unflushed as u64),
-                ("dflash.n_past".to_string(), dflash.n_past as u64),
-                ("dflash.kv_dim".to_string(), dflash.kv_dim as u64),
-                ("dflash.kv_slots".to_string(), dflash_kv_slots),
-                ("dflash.burst_in".to_string(), u64::from(dflash.burst_in)),
-                (
-                    "dflash.burst_streak".to_string(),
-                    dflash.burst_streak as u64,
-                ),
-            ],
+            scalars,
             last_logits: None,
         };
         let snap = SessionSnapshot::with_extra(
@@ -2216,78 +2404,114 @@ impl Qwen4DflashRunner {
         else {
             return false;
         };
-        let Some(verbatim) = extra
-            .u32_vecs
-            .iter()
-            .find(|(k, _)| k == "dflash.verbatim")
-            .map(|(_, v)| v.clone())
-        else {
-            return false;
-        };
-        let Some(rng_slice) = extra
-            .u32_vecs
-            .iter()
-            .find(|(k, _)| k == "dflash.rng")
-            .map(|(_, v)| v.as_slice())
-        else {
-            return false;
-        };
-        let Ok(rng_words): Result<[u32; 11], _> = rng_slice.try_into() else {
-            return false;
-        };
-        let Some(d_n_past) = scalar("dflash.n_past").map(|v| v as usize) else {
-            return false;
-        };
-        let Some(d_kv_dim) = scalar("dflash.kv_dim").map(|v| v as usize) else {
-            return false;
-        };
-        let Some(d_slots) = scalar("dflash.kv_slots").map(|v| v as usize) else {
-            return false;
-        };
-        let burst_in = scalar("dflash.burst_in") == Some(1);
-        let burst_streak = scalar("dflash.burst_streak").unwrap_or(0) as usize;
-        let mut d_cache = Vec::with_capacity(d_slots);
-        for slot in 0..d_slots {
-            let key = format!("dflash.kv.{slot}");
-            let Some(v) = extra
-                .tensors
+
+        // Determine drafter restore mode:
+        // 1. Full (`dflash.kv.*` + metadata): restore full DFlash2 drafter KV state.
+        // 2. Target-only + lightweight taps (`dflash.taps`): seed drafter KV in ~1-2 ms
+        //    with exact relative RoPE (zero dead zero-key slots!).
+        // 3. Plain target-only (no `dflash.*`): cold-start drafter + verbatim history
+        //    (warms up on first verify/suffix step, 100% greedy-exact via target verify).
+        enum DrafterRestorePlan<'a> {
+            Full(DflashDrafterState),
+            TargetTaps(&'a [f32]),
+            TargetCold,
+        }
+        let drafter_plan = if let Some(d_slots) = scalar("dflash.kv_slots").map(|v| v as usize) {
+            let Some(verbatim) = extra
+                .u32_vecs
                 .iter()
-                .find(|(k, _)| k == &key)
+                .find(|(k, _)| k == "dflash.verbatim")
                 .map(|(_, v)| v.clone())
             else {
                 return false;
             };
-            d_cache.push(v);
-        }
-        let calibrator_words = extra
-            .u32_vecs
-            .iter()
-            .find(|(k, _)| k == "dflash.calibrator")
-            .map(|(_, v)| {
-                v.as_chunks::<2>()
-                    .0
+            let Some(rng_slice) = extra
+                .u32_vecs
+                .iter()
+                .find(|(k, _)| k == "dflash.rng")
+                .map(|(_, v)| v.as_slice())
+            else {
+                return false;
+            };
+            let Ok(rng_words): Result<[u32; 11], _> = rng_slice.try_into() else {
+                return false;
+            };
+            let Some(d_n_past) = scalar("dflash.n_past").map(|v| v as usize) else {
+                return false;
+            };
+            let Some(d_kv_dim) = scalar("dflash.kv_dim").map(|v| v as usize) else {
+                return false;
+            };
+            let burst_in = scalar("dflash.burst_in") == Some(1);
+            let burst_streak = scalar("dflash.burst_streak").unwrap_or(0) as usize;
+            let mut d_cache = Vec::with_capacity(d_slots);
+            for slot in 0..d_slots {
+                let key = format!("dflash.kv.{slot}");
+                let Some(v) = extra
+                    .tensors
                     .iter()
-                    .map(|c| f64::from_bits((c[0] as u64) | ((c[1] as u64) << 32)))
-                    .collect()
+                    .find(|(k, _)| k == &key)
+                    .map(|(_, v)| v.clone())
+                else {
+                    return false;
+                };
+                d_cache.push(v);
+            }
+            let calibrator_words = extra
+                .u32_vecs
+                .iter()
+                .find(|(k, _)| k == "dflash.calibrator")
+                .map(|(_, v)| {
+                    v.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| f64::from_bits((c[0] as u64) | ((c[1] as u64) << 32)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            DrafterRestorePlan::Full(DflashDrafterState {
+                n_past: d_n_past,
+                kv_dim: d_kv_dim,
+                cache: d_cache,
+                verbatim_history: verbatim,
+                burst_in,
+                burst_streak,
+                rng_words,
+                calibrator_words,
             })
-            .unwrap_or_default();
-        let dflash_state = DflashDrafterState {
-            n_past: d_n_past,
-            kv_dim: d_kv_dim,
-            cache: d_cache,
-            verbatim_history: verbatim,
-            burst_in,
-            burst_streak,
-            rng_words,
-            calibrator_words,
+        } else if let Some(taps) = extra
+            .tensors
+            .iter()
+            .find(|(k, _)| k == "dflash.taps")
+            .map(|(_, v)| v.as_slice())
+            && !taps.is_empty()
+            && self.target.tap_width > 0
+            && taps.len().is_multiple_of(self.target.tap_width)
+        {
+            if let Some(w) = scalar("dflash.taps.width").map(|v| v as usize)
+                && w != self.target.tap_width
+            {
+                return false;
+            }
+            DrafterRestorePlan::TargetTaps(taps)
+        } else {
+            DrafterRestorePlan::TargetCold
         };
 
         let gdn_unflushed = scalar("gdn_unflushed").unwrap_or(0) as usize;
+        let conv_dim = self.target.cfg.gdn_conv_dim();
+        let hist_slots = self.target.cfg.ssm_conv_kernel - 1;
+        let linear_conv_len = hist_slots * conv_dim;
+        let ring_conv_len = GDN_CONV_RING_SLOTS * conv_dim;
+        let src_conv_write = scalar("gdn_conv_write")
+            .map(|v| v as usize)
+            .unwrap_or(hist_slots);
         let n_gdn = self.target.names.gdn.len();
         let n_ple = self.target.names.ple.len();
-        let mut gdn_conv: Vec<&[f32]> = Vec::with_capacity(n_gdn);
+        let mut gdn_conv_raw: Vec<&[f32]> = Vec::with_capacity(n_gdn);
         let mut gdn_scan: Vec<&[f32]> = Vec::with_capacity(n_gdn);
         let mut gdn_ring: Vec<Option<&[f32]>> = Vec::with_capacity(n_gdn);
+        let mut src_is_ring: Option<bool> = None;
         for gi in 0..n_gdn {
             let ck = format!("gdn.{gi}.conv");
             let sk = format!("gdn.{gi}.scan");
@@ -2307,9 +2531,22 @@ impl Qwen4DflashRunner {
             else {
                 return false;
             };
-            gdn_conv.push(c);
+            let is_ring = if c.len() == ring_conv_len {
+                true
+            } else if c.len() == linear_conv_len {
+                false
+            } else {
+                return false;
+            };
+            if let Some(prev) = src_is_ring
+                && prev != is_ring
+            {
+                return false;
+            }
+            src_is_ring = Some(is_ring);
+            gdn_conv_raw.push(c);
             gdn_scan.push(s);
-            if was_bound && self.target.verify_layout.lazy_gdn_ring {
+            if self.target.verify_layout.lazy_gdn_ring {
                 let rk = format!("gdn.{gi}.ring");
                 if let Some(r) = extra
                     .tensors
@@ -2325,6 +2562,10 @@ impl Qwen4DflashRunner {
                 }
             }
         }
+        let src_is_ring = src_is_ring.unwrap_or(false);
+        if src_is_ring && !self.target.verify_layout.lazy_gdn_ring && gdn_unflushed > 0 {
+            return false;
+        }
         let mut ple_conv: Vec<&[f32]> = Vec::with_capacity(n_ple);
         for pi in 0..n_ple {
             let pk = format!("ple.{pi}.conv");
@@ -2339,33 +2580,97 @@ impl Qwen4DflashRunner {
             ple_conv.push(p);
         }
 
-        // Restore drafter first, then target session & resident handles.
-        if !self.drafter.restore_session_state(&dflash_state) {
-            return false;
-        }
-        let kv_w = self.target.cfg.num_key_value_heads * self.target.cfg.head_dim;
-        if was_bound && self.target.verify_layout.lazy_gdn_ring {
-            let conv_w = (self.target.cfg.ssm_conv_kernel - 1) * self.target.cfg.gdn_conv_dim();
-            let tail_conv: Vec<&[f32]> =
-                gdn_conv.iter().map(|c| &c[..conv_w.min(c.len())]).collect();
-            if !self.target.session.restore_from_parts(
-                n,
-                kv_w,
-                &snap.kv.layers_k,
-                &snap.kv.layers_v,
-                &tail_conv,
-                &gdn_scan,
-                &ple_conv,
-                history,
-            ) {
-                return false;
+        // Normalize GDN conv buffers for both DecodeSession (always linear) and the
+        // receiver's verify graph (lazy ring vs linear). Cross-node imports (e.g.
+        // fedora/odin with RLX_QWEN4_NO_LAZY_GDN=1 -> zeus Metal lazy_gdn_ring=true)
+        // must pack linear conv -> 32-slot ring so Metal's bind_gpu_handle keeps all
+        // conv tensors resident on GPU instead of falling back to host mirrors.
+        let mut linear_conv_owned: Vec<Vec<f32>> = Vec::new();
+        let mut ring_conv_owned: Vec<Vec<f32>> = Vec::new();
+        if src_is_ring {
+            linear_conv_owned.reserve(n_gdn);
+            for &c in &gdn_conv_raw {
+                let Some(unwrapped) = unwrap_gdn_conv_ring(c, conv_dim, hist_slots, src_conv_write)
+                else {
+                    return false;
+                };
+                linear_conv_owned.push(unwrapped);
             }
-        } else if !self.target.session.restore_from_parts(
+        } else if self.target.verify_layout.lazy_gdn_ring {
+            ring_conv_owned.reserve(n_gdn);
+            for &c in &gdn_conv_raw {
+                let Some(packed) = pack_gdn_conv_to_ring(c, conv_dim, hist_slots) else {
+                    return false;
+                };
+                ring_conv_owned.push(packed);
+            }
+        }
+        let session_gdn_conv: Vec<&[f32]> = if src_is_ring {
+            linear_conv_owned.iter().map(Vec::as_slice).collect()
+        } else {
+            gdn_conv_raw.clone()
+        };
+        let gpu_gdn_conv: Vec<&[f32]> = if self.target.verify_layout.lazy_gdn_ring {
+            if src_is_ring {
+                gdn_conv_raw
+            } else {
+                ring_conv_owned.iter().map(Vec::as_slice).collect()
+            }
+        } else {
+            session_gdn_conv.clone()
+        };
+
+        // Restore drafter first, then target session & Base resident handles.
+        let mut drafter_seed_ms = 0.0f64;
+        let drafter_mode_label = match drafter_plan {
+            DrafterRestorePlan::Full(state) => {
+                if !self.drafter.restore_session_state(&state) {
+                    return false;
+                }
+                "full"
+            }
+            DrafterRestorePlan::TargetTaps(taps) => {
+                let td = Instant::now();
+                self.drafter.reset();
+                // Trim to the drafter's context capacity (or sliding window) and inject
+                // starting at logical pos 0 so RoPE relative distances match exact prompt
+                // tail offsets with zero dead zero-key attention slots.
+                let rows = taps.len() / self.target.tap_width;
+                let max_rows = self
+                    .target
+                    .dflash_window
+                    .unwrap_or(self.target.cap)
+                    .min(self.target.cap);
+                let keep = rows.min(max_rows);
+                let skip_rows = rows.saturating_sub(keep);
+                if keep > 0
+                    && self
+                        .drafter
+                        .inject(&taps[skip_rows * self.target.tap_width..])
+                        .is_err()
+                {
+                    return false;
+                }
+                self.drafter.record_history(&snap.tokens);
+                if prof {
+                    drafter_seed_ms = td.elapsed().as_secs_f64() * 1e3;
+                }
+                "target_taps"
+            }
+            DrafterRestorePlan::TargetCold => {
+                self.drafter.reset();
+                self.drafter.record_history(&snap.tokens);
+                "target_cold"
+            }
+        };
+
+        let kv_w = self.target.cfg.num_key_value_heads * self.target.cfg.head_dim;
+        if !self.target.session.restore_from_parts(
             n,
             kv_w,
             &snap.kv.layers_k,
             &snap.kv.layers_v,
-            &gdn_conv,
+            &session_gdn_conv,
             &gdn_scan,
             &ple_conv,
             history,
@@ -2384,15 +2689,24 @@ impl Qwen4DflashRunner {
         self.target.mrope_pos = mrope_pos;
         self.target.tokens.clone_from(&snap.tokens);
         self.target.last_step = None;
+        self.target.last_argmax_token = scalar("last_argmax_token").map(|v| v as u32);
         self.target.active_verify_bucket = VerifyBucket::Base;
-        self.target.gdn_conv_write = scalar("gdn_conv_write")
-            .map(|v| v as usize)
-            .unwrap_or(self.target.cfg.ssm_conv_kernel - 1);
-        self.target.gdn_state_base = scalar("gdn_state_base").unwrap_or(0) as usize;
-        self.target.gdn_unflushed = scalar("gdn_unflushed").unwrap_or(0) as usize;
+        if self.target.verify_layout.lazy_gdn_ring && !src_is_ring {
+            self.target.gdn_conv_write = hist_slots;
+            self.target.gdn_state_base = 0;
+            self.target.gdn_unflushed = 0;
+        } else {
+            self.target.gdn_conv_write = src_conv_write;
+            self.target.gdn_state_base = scalar("gdn_state_base").unwrap_or(0) as usize;
+            self.target.gdn_unflushed = gdn_unflushed;
+        }
 
+        // Eagerly bind ONLY the Base verify graph during restore (avoiding 3x eager
+        // binding into slim/burst AND avoiding first-step bind stalls on target-only
+        // imports where `handles_bound` was 0 on the sender).
+        let _ = was_bound;
         let mut bind_ms = 0.0f64;
-        if was_bound {
+        if !self.target.verify_layout.gpu_lowered_qsa_kv {
             let tb = Instant::now();
             if self
                 .target
@@ -2415,24 +2729,16 @@ impl Qwen4DflashRunner {
                 {
                     return false;
                 }
-                if let Some((s_verify, _, _)) = self.target.slim_verify.as_mut()
-                    && (!s_verify.bind_gpu_handle(&self.target.names.attn[ai][0], k_buf)
-                        || !s_verify.bind_gpu_handle(&self.target.names.attn[ai][1], v_buf))
-                {
-                    return false;
-                }
-                if let Some((b_verify, _, _)) = self.target.burst_verify.as_mut()
-                    && (!b_verify.bind_gpu_handle(&self.target.names.attn[ai][0], k_buf)
-                        || !b_verify.bind_gpu_handle(&self.target.names.attn[ai][1], v_buf))
-                {
-                    return false;
-                }
             }
+            let gdn_ring_stride =
+                2 * self.target.cfg.n_v_heads() * self.target.cfg.ssm_state_size
+                    + self.target.cfg.n_v_heads();
+            let mut zero_gdn_ring: Option<Vec<f32>> = None;
             for gi in 0..n_gdn {
                 if !self
                     .target
                     .verify
-                    .bind_gpu_handle(&self.target.names.gdn[gi][0], gdn_conv[gi])
+                    .bind_gpu_handle(&self.target.names.gdn[gi][0], gpu_gdn_conv[gi])
                     || !self
                         .target
                         .verify
@@ -2446,51 +2752,22 @@ impl Qwen4DflashRunner {
                             .target
                             .verify
                             .bind_gpu_handle(&self.target.names.gdn_ring[gi], ring),
-                        None => self
-                            .target
-                            .verify
-                            .bind_gpu_handle_zeroed(&self.target.names.gdn_ring[gi]),
+                        None => {
+                            self.target
+                                .verify
+                                .bind_gpu_handle_zeroed(&self.target.names.gdn_ring[gi])
+                                || {
+                                    let zeros = zero_gdn_ring.get_or_insert_with(|| {
+                                        vec![0.0f32; GDN_SCAN_RING_SLOTS * gdn_ring_stride]
+                                    });
+                                    self.target
+                                        .verify
+                                        .bind_gpu_handle(&self.target.names.gdn_ring[gi], zeros)
+                                }
+                        }
                     };
                     if !bound {
                         return false;
-                    }
-                }
-                if let Some((s_verify, _, _)) = self.target.slim_verify.as_mut() {
-                    if !s_verify.bind_gpu_handle(&self.target.names.gdn[gi][0], gdn_conv[gi])
-                        || !s_verify.bind_gpu_handle(&self.target.names.gdn[gi][1], gdn_scan[gi])
-                    {
-                        return false;
-                    }
-                    if self.target.verify_layout.lazy_gdn_ring {
-                        let bound = match gdn_ring[gi] {
-                            Some(ring) => {
-                                s_verify.bind_gpu_handle(&self.target.names.gdn_ring[gi], ring)
-                            }
-                            None => s_verify
-                                .bind_gpu_handle_zeroed(&self.target.names.gdn_ring[gi]),
-                        };
-                        if !bound {
-                            return false;
-                        }
-                    }
-                }
-                if let Some((b_verify, _, _)) = self.target.burst_verify.as_mut() {
-                    if !b_verify.bind_gpu_handle(&self.target.names.gdn[gi][0], gdn_conv[gi])
-                        || !b_verify.bind_gpu_handle(&self.target.names.gdn[gi][1], gdn_scan[gi])
-                    {
-                        return false;
-                    }
-                    if self.target.verify_layout.lazy_gdn_ring {
-                        let bound = match gdn_ring[gi] {
-                            Some(ring) => {
-                                b_verify.bind_gpu_handle(&self.target.names.gdn_ring[gi], ring)
-                            }
-                            None => b_verify
-                                .bind_gpu_handle_zeroed(&self.target.names.gdn_ring[gi]),
-                        };
-                        if !bound {
-                            return false;
-                        }
                     }
                 }
             }
@@ -2502,17 +2779,8 @@ impl Qwen4DflashRunner {
                 {
                     return false;
                 }
-                if let Some((s_verify, _, _)) = self.target.slim_verify.as_mut()
-                    && !s_verify.bind_gpu_handle(&self.target.names.ple[pi], ple_conv[pi])
-                {
-                    return false;
-                }
-                if let Some((b_verify, _, _)) = self.target.burst_verify.as_mut()
-                    && !b_verify.bind_gpu_handle(&self.target.names.ple[pi], ple_conv[pi])
-                {
-                    return false;
-                }
             }
+            self.target.kv_handles_bound = true;
             self.target.handles_bound = true;
             if prof {
                 bind_ms = tb.elapsed().as_secs_f64() * 1e3;
@@ -2522,8 +2790,11 @@ impl Qwen4DflashRunner {
         }
         if prof {
             eprintln!(
-                "[rlx-dflash-snap-prof] op=restore total_ms={:.2} bind_ms={:.2}",
+                "[rlx-dflash-snap-prof] op=restore mode={drafter_mode_label} src_ring={src_is_ring} dst_ring={} drafter_n_past={} total_ms={:.2} drafter_seed_ms={:.2} bind_ms={:.2}",
+                self.target.verify_layout.lazy_gdn_ring,
+                self.drafter.n_past(),
                 t0.elapsed().as_secs_f64() * 1e3,
+                drafter_seed_ms,
                 bind_ms
             );
         }
@@ -2715,6 +2986,234 @@ impl Qwen4DflashRunner {
             suffix_ids, None, n_new, false, true, schema, on_token,
         )?;
         Ok((out, stats))
+    }
+
+    /// Zero-prefill single-turn disaggregated decode from an already-restored
+    /// session (`self.position() > 0`) using the prefill node's exported greedy
+    /// `anchor` token (`last_argmax_token`).
+    ///
+    /// When `leading_token` is `Some(t0)` (e.g. `SingleEngine` on the prefill
+    /// node ran `max_tokens=1`, already committed `t0` at position `P`, and
+    /// exported `anchor = t1`), emits `t0` first, then `anchor`, and then runs
+    /// full DFlash2 speculative decoding from `anchor` with zero prefill calls.
+    pub fn generate_greedy_from_anchor(
+        &mut self,
+        leading_token: Option<u32>,
+        anchor: u32,
+        n_new: usize,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, Qwen4DflashStats)> {
+        if n_new == 0 {
+            return Ok((
+                Vec::new(),
+                Qwen4DflashStats {
+                    rounds: 0,
+                    drafted: 0,
+                    accepted: 0,
+                    emitted: 0,
+                    al: 0.0,
+                    acceptance_rate: 0.0,
+                    prefill_ms: 0.0,
+                    draft_ms: 0.0,
+                    verify_ms: 0.0,
+                    commit_ms: 0.0,
+                    inject_ms: 0.0,
+                    bucket_switches: 0,
+                    bucket_switch_ms: 0.0,
+                    slim_rounds: 0,
+                    base_rounds: 0,
+                    warm_tok_s: 0.0,
+                    tap_shift: self.tap_shift,
+                    capture_layers: self.capture_layers.clone(),
+                },
+            ));
+        }
+        if self.target.consumed == 0 {
+            bail!("qwen4exp(dflash): generate_greedy_from_anchor requires an active restored session");
+        }
+        let verify_ms0 = self.target.verify_ms;
+        let commit_ms0 = self.target.commit_ms;
+        let bucket_switches0 = self.target.bucket_switches;
+        let bucket_switch_ms0 = self.target.bucket_switch_ms;
+        let slim_rounds0 = self.target.slim_rounds;
+        let base_rounds0 = self.target.base_rounds;
+
+        let mut out = Vec::with_capacity(n_new);
+        if let Some(lead) = leading_token {
+            out.push(lead);
+            if !on_token(lead) || out.len() >= n_new {
+                let emitted = out.len();
+                return Ok((
+                    out,
+                    Qwen4DflashStats {
+                        rounds: 0,
+                        drafted: 0,
+                        accepted: 0,
+                        emitted,
+                        al: 0.0,
+                        acceptance_rate: 0.0,
+                        prefill_ms: 0.0,
+                        draft_ms: 0.0,
+                        verify_ms: 0.0,
+                        commit_ms: 0.0,
+                        inject_ms: 0.0,
+                        bucket_switches: 0,
+                        bucket_switch_ms: 0.0,
+                        slim_rounds: 0,
+                        base_rounds: 0,
+                        warm_tok_s: 0.0,
+                        tap_shift: self.tap_shift,
+                        capture_layers: self.capture_layers.clone(),
+                    },
+                ));
+            }
+        }
+
+        let mut anchor = anchor;
+        self.target.last_argmax_token = Some(anchor);
+        self.drafter.record_history(&[anchor]);
+        out.push(anchor);
+        if !on_token(anchor) || out.len() >= n_new || self.target.consumed >= self.target.cap {
+            let emitted = out.len();
+            return Ok((
+                out,
+                Qwen4DflashStats {
+                    rounds: 0,
+                    drafted: 0,
+                    accepted: 0,
+                    emitted,
+                    al: 0.0,
+                    acceptance_rate: 0.0,
+                    prefill_ms: 0.0,
+                    draft_ms: 0.0,
+                    verify_ms: 0.0,
+                    commit_ms: 0.0,
+                    inject_ms: 0.0,
+                    bucket_switches: 0,
+                    bucket_switch_ms: 0.0,
+                    slim_rounds: 0,
+                    base_rounds: 0,
+                    warm_tok_s: 0.0,
+                    tap_shift: self.tap_shift,
+                    capture_layers: self.capture_layers.clone(),
+                },
+            ));
+        }
+
+        let tap_dim = self.target.tap_dim();
+        let mut draft_ms = 0.0f64;
+        let mut inject_ms = 0.0f64;
+        let mut stats = SpecStats::default();
+        let mut adaptive = AdaptiveVerifyController::new(
+            self.target.slim_verify.is_some() && rlx_ir::env::flag("RLX_DFLASH_ADAPTIVE_M"),
+        );
+
+        while out.len() < n_new && self.target.consumed < self.target.cap {
+            let room = self.target.cap - self.target.consumed;
+            let remaining = n_new - out.len();
+            let max_block = self
+                .target
+                .burst_verify
+                .as_ref()
+                .map(|(_, _, c)| *c)
+                .unwrap_or(self.target.block_size);
+            let draft_cap = adaptive.draft_cap(max_block);
+            let draft_limit = room
+                .saturating_sub(1)
+                .min(remaining.saturating_sub(1))
+                .min(draft_cap);
+            if draft_limit > 0 {
+                self.target.prefetch_ple(&[anchor]);
+            }
+            let t_d = Instant::now();
+            let (mut draft, _) = if draft_limit > 0 {
+                self.drafter.propose(anchor)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
+            if draft.len() > draft_limit {
+                draft.truncate(draft_limit);
+            }
+            if !draft.is_empty() {
+                let mut vtoks = Vec::with_capacity(1 + draft.len());
+                vtoks.push(anchor);
+                vtoks.extend_from_slice(&draft);
+                self.target.prefetch_ple(&vtoks);
+            }
+
+            let (step, _) = self.target.step_with_logits(anchor, &draft, false)?;
+            let target_argmax: Vec<u32> = step
+                .dists
+                .iter()
+                .map(|d| *d.ids.first().unwrap_or(&0))
+                .collect();
+            let accepted = accepted_prefix(&draft, &target_argmax);
+            let bonus = target_argmax[accepted];
+            self.target.rollback(accepted)?;
+
+            let inject_rows = accepted + 1;
+            let can_inject = self.drafter.n_past() + inject_rows <= self.target.cap;
+            if can_inject && self.target.consumed < self.target.cap {
+                let t_i = Instant::now();
+                self.drafter.inject(&step.taps[..inject_rows * tap_dim])?;
+                inject_ms += t_i.elapsed().as_secs_f64() * 1e3;
+            }
+
+            let mut committed = draft[..accepted].to_vec();
+            committed.push(bonus);
+            self.drafter.record_history(&committed);
+            self.drafter.notify_accepted(draft.len(), accepted);
+            adaptive.record(draft.len(), accepted);
+            stats.record(draft.len(), accepted, committed.len());
+            anchor = bonus;
+            self.target.last_argmax_token = Some(anchor);
+
+            let mut stop = false;
+            for tok in committed {
+                out.push(tok);
+                if !on_token(tok) || out.len() >= n_new {
+                    stop = true;
+                    break;
+                }
+            }
+            if stop {
+                break;
+            }
+        }
+
+        let req_verify_ms = (self.target.verify_ms - verify_ms0).max(0.0);
+        let req_commit_ms = (self.target.commit_ms - commit_ms0).max(0.0);
+        let decode_s = (draft_ms + req_verify_ms + req_commit_ms + inject_ms) / 1e3;
+        let warm_tok_s = if decode_s > 0.0 {
+            out.len().saturating_sub(1) as f64 / decode_s
+        } else {
+            0.0
+        };
+        let emitted = out.len();
+        Ok((
+            out,
+            Qwen4DflashStats {
+                rounds: stats.steps,
+                drafted: stats.drafted,
+                accepted: stats.accepted,
+                emitted,
+                al: stats.tokens_per_target_forward(),
+                acceptance_rate: stats.acceptance_rate(),
+                prefill_ms: 0.0,
+                draft_ms,
+                verify_ms: req_verify_ms,
+                commit_ms: req_commit_ms,
+                inject_ms,
+                bucket_switches: self.target.bucket_switches.saturating_sub(bucket_switches0),
+                bucket_switch_ms: (self.target.bucket_switch_ms - bucket_switch_ms0).max(0.0),
+                slim_rounds: self.target.slim_rounds.saturating_sub(slim_rounds0),
+                base_rounds: self.target.base_rounds.saturating_sub(base_rounds0),
+                warm_tok_s,
+                tap_shift: self.tap_shift,
+                capture_layers: self.capture_layers.clone(),
+            },
+        ))
     }
 
     /// Generate up to `n_new` tokens greedily from a multimodal prompt using
@@ -3111,6 +3610,7 @@ impl Qwen4DflashRunner {
             adaptive.record(draft.len(), accepted);
             stats.record(draft.len(), accepted, committed.len());
             anchor = bonus;
+            self.target.last_argmax_token = Some(anchor);
 
             let mut stop = false;
             for tok in committed {
@@ -3164,8 +3664,40 @@ impl Qwen4DflashRunner {
 
 #[cfg(test)]
 mod tests {
-    use super::{AdaptiveVerifyController, DflashSchemaConstraint, qwen4_dflash_burst_enabled};
+    use super::{
+        AdaptiveVerifyController, DflashSchemaConstraint, pack_gdn_conv_to_ring,
+        qwen4_dflash_burst_enabled, unwrap_gdn_conv_ring,
+    };
+    use crate::decode::GDN_CONV_RING_SLOTS;
     use rlx_runtime::model::json_schema::JsonSchema;
+
+    #[test]
+    fn gdn_conv_ring_pack_and_unwrap_roundtrip_all_cursors() {
+        let conv_dim = 12;
+        let hist_slots = 3;
+        let linear: Vec<f32> = (0..hist_slots * conv_dim).map(|i| (i as f32) * 0.25 + 1.0).collect();
+
+        // Pack into ring at cursor = hist_slots, then unwrap back.
+        let packed = pack_gdn_conv_to_ring(&linear, conv_dim, hist_slots).expect("pack");
+        assert_eq!(packed.len(), GDN_CONV_RING_SLOTS * conv_dim);
+        let unwrapped =
+            unwrap_gdn_conv_ring(&packed, conv_dim, hist_slots, hist_slots).expect("unwrap");
+        assert_eq!(unwrapped, linear);
+
+        // Verify wrap-around unwrap across every possible ring write cursor 0..GDN_CONV_RING_SLOTS.
+        for write_cursor in 0..GDN_CONV_RING_SLOTS {
+            let mut ring = vec![-99.0f32; GDN_CONV_RING_SLOTS * conv_dim];
+            for t in 0..hist_slots {
+                let slot = (write_cursor + GDN_CONV_RING_SLOTS - hist_slots + t)
+                    % GDN_CONV_RING_SLOTS;
+                ring[slot * conv_dim..(slot + 1) * conv_dim]
+                    .copy_from_slice(&linear[t * conv_dim..(t + 1) * conv_dim]);
+            }
+            let got = unwrap_gdn_conv_ring(&ring, conv_dim, hist_slots, write_cursor)
+                .expect("unwrap wrap");
+            assert_eq!(got, linear, "mismatch at write_cursor={write_cursor}");
+        }
+    }
 
     #[test]
     fn adaptive_verify_controller_switches_to_slim_and_recovers() {
