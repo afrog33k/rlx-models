@@ -399,17 +399,18 @@ impl VerifyCostModel {
     }
 
     /// Hardware-calibrated preset for Apple M2 Ultra (76 GPU cores, 800 GB/s,
-    /// Metal 3.2, Wave 30.2 UD-IQ4_XS + DFlash2: `m<=4 ~28.5ms`, `m=8 ~35.0ms`,
-    /// `m=16 ~52.7ms`, `draft ~3.8ms`).
+    /// Metal 3.2, Shuffle-Row FP32 + Grouped MoE UD-IQ4_XS + DFlash2:
+    /// `m<=4 ~20.5ms`, `m=5..8 ~24.6ms` (1.20×), `m=9..16 ~35.9ms` (1.75×),
+    /// `draft ~2.86ms` (~0.14×), mild QSA slope `0.08 ms/1K`).
     pub fn m2_ultra() -> Self {
         Self {
             costs: [
-                1.00, 1.00, 1.00, 1.00, 1.23, 1.23, 1.23, 1.23, 1.85, 1.85, 1.85, 1.85, 1.85,
-                1.85, 1.85, 1.85,
+                1.00, 1.00, 1.00, 1.00, 1.20, 1.20, 1.20, 1.20, 1.75, 1.75, 1.75, 1.75, 1.75,
+                1.75, 1.75, 1.75,
             ],
-            draft_overhead: 0.13,
-            c0_base_ms: 28.5,
-            qsa_slope_ms: 0.0,
+            draft_overhead: 0.14,
+            c0_base_ms: 20.5,
+            qsa_slope_ms: 0.08,
         }
     }
 

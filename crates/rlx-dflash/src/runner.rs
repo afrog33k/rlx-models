@@ -78,7 +78,7 @@ use rlx_runtime::{CompiledGraph, Device, Session};
 
 use crate::builder::{
     DecoderOutputs, ShortlistPlan, build_decoder_graph_with_rocm_windowed,
-    build_enc_kv_inject_graph_with_rocm_opts, rope_tables,
+    build_enc_kv_inject_graph_with_rocm_opts,
 };
 use crate::config::{DflashConfig, hf_to_dflash_name};
 use crate::selector::{
@@ -785,9 +785,15 @@ struct ScratchBufs {
     /// Pre-gathered `(max_block - 1)` copies of the `[MASK]` embedding row (`mask_x_`).
     mask_x: Vec<f32>,
     mask_x_ready: bool,
+    /// Precomputed RoPE inverse frequencies `1 / theta^(2*i / head_dim)` (length `half_hd`).
+    inv_freq: Vec<f64>,
     cos: Vec<f32>,
     sin: Vec<f32>,
     positions: Vec<usize>,
+    /// Reusable per-round `inject()` staging buffers (zero heap allocation per round).
+    inject_padded: Vec<f32>,
+    inject_cos: Vec<f32>,
+    inject_sin: Vec<f32>,
 }
 
 impl ScratchBufs {
@@ -797,12 +803,19 @@ impl ScratchBufs {
         cache_cap: usize,
         kv_dim: usize,
         max_block: usize,
+        max_inject_chunk: usize,
+        tap_dim: usize,
         hidden: usize,
-        half_hd: usize,
+        head_dim: usize,
+        rope_theta: f64,
         resident_kv: bool,
         rolling_window: bool,
         mask_token_id: Option<u32>,
     ) -> Self {
+        let half_hd = head_dim / 2;
+        let inv_freq: Vec<f64> = (0..half_hd)
+            .map(|i| 1.0f64 / rope_theta.powf(2.0 * i as f64 / head_dim as f64))
+            .collect();
         let past_bufs = if resident_kv {
             Vec::new()
         } else {
@@ -817,9 +830,13 @@ impl ScratchBufs {
             noise_embeds: vec![0f32; max_block * hidden],
             mask_x: vec![0f32; mask_embed_rows * hidden],
             mask_x_ready: false,
+            inv_freq,
             cos: vec![0f32; max_block * half_hd],
             sin: vec![0f32; max_block * half_hd],
             positions: vec![0usize; max_block],
+            inject_padded: vec![0f32; max_inject_chunk * tap_dim],
+            inject_cos: vec![0f32; max_inject_chunk * half_hd],
+            inject_sin: vec![0f32; max_inject_chunk * half_hd],
         }
     }
 }
@@ -1031,13 +1048,19 @@ impl DflashDrafter {
         };
 
         let n_layers = cfg.num_hidden_layers;
+        let max_inject_chunk = prefill_inject
+            .as_ref()
+            .map_or(chunk, |(p_chunk, _)| (*p_chunk).max(chunk));
         let scratch = ScratchBufs::new(
             n_layers,
             cap,
             cfg.kv_proj_dim(),
             max_block,
+            max_inject_chunk,
+            cfg.fused_input_dim(),
             cfg.hidden_size,
-            cfg.head_dim / 2,
+            cfg.head_dim,
+            cfg.rope_theta,
             resident_kv,
             rolling_window,
             cfg.mask_token_id,
@@ -1363,18 +1386,43 @@ impl DflashDrafter {
             } else {
                 (self.chunk, &mut self.inject, (rows - start).min(self.chunk))
             };
-            let mut padded = vec![0f32; c_width * tap_dim];
-            padded[..n * tap_dim].copy_from_slice(&taps[start * tap_dim..(start + n) * tap_dim]);
+            let pad_len = c_width * tap_dim;
+            let live_len = n * tap_dim;
+            let padded = &mut self.scratch.inject_padded[..pad_len];
+            padded[..live_len].copy_from_slice(&taps[start * tap_dim..(start + n) * tap_dim]);
+            if live_len < pad_len {
+                padded[live_len..pad_len].fill(0.0);
+            }
 
-            let positions: Vec<usize> = (0..c_width).map(|i| cur_past + i).collect();
-            let (cos, sin) = rope_tables(&positions, self.cfg.head_dim, self.cfg.rope_theta);
+            let half_hd = self.cfg.head_dim / 2;
+            let rope_len = c_width * half_hd;
+            {
+                let ScratchBufs {
+                    inv_freq,
+                    inject_cos,
+                    inject_sin,
+                    ..
+                } = &mut self.scratch;
+                for row in 0..c_width {
+                    let p_f = (cur_past + row) as f64;
+                    let row_off = row * half_hd;
+                    for (i, &inv) in inv_freq.iter().enumerate() {
+                        let a = p_f * inv;
+                        inject_cos[row_off + i] = a.cos() as f32;
+                        inject_sin[row_off + i] = a.sin() as f32;
+                    }
+                }
+            }
+            let padded_slice = &self.scratch.inject_padded[..pad_len];
+            let cos_slice = &self.scratch.inject_cos[..rope_len];
+            let sin_slice = &self.scratch.inject_sin[..rope_len];
 
             if self.resident_kv {
                 inj.run_read_outputs(
                     &[
-                        ("dflash_taps", padded.as_slice()),
-                        ("rope_cos", cos.as_slice()),
-                        ("rope_sin", sin.as_slice()),
+                        ("dflash_taps", padded_slice),
+                        ("rope_cos", cos_slice),
+                        ("rope_sin", sin_slice),
                     ],
                     Some(&[]),
                 );
@@ -1439,9 +1487,9 @@ impl DflashDrafter {
                 }
             } else {
                 let out = inj.run(&[
-                    ("dflash_taps", padded.as_slice()),
-                    ("rope_cos", cos.as_slice()),
-                    ("rope_sin", sin.as_slice()),
+                    ("dflash_taps", padded_slice),
+                    ("rope_cos", cos_slice),
+                    ("rope_sin", sin_slice),
                 ]);
 
                 if self.rolling_window {
@@ -1575,16 +1623,22 @@ impl DflashDrafter {
             *slot = self.n_past + i;
         }
         let cos_len = block * half_hd;
-        for (row, &p) in self.scratch.positions[..block].iter().enumerate() {
-            for i in 0..half_hd {
-                let inv = 1.0f64
-                    / self
-                        .cfg
-                        .rope_theta
-                        .powf(2.0 * i as f64 / self.cfg.head_dim as f64);
-                let a = p as f64 * inv;
-                self.scratch.cos[row * half_hd + i] = a.cos() as f32;
-                self.scratch.sin[row * half_hd + i] = a.sin() as f32;
+        {
+            let ScratchBufs {
+                positions,
+                inv_freq,
+                cos,
+                sin,
+                ..
+            } = &mut self.scratch;
+            for (row, &p) in positions[..block].iter().enumerate() {
+                let p_f = p as f64;
+                let row_off = row * half_hd;
+                for (i, &inv) in inv_freq.iter().enumerate() {
+                    let a = p_f * inv;
+                    cos[row_off + i] = a.cos() as f32;
+                    sin[row_off + i] = a.sin() as f32;
+                }
             }
         }
         let cos = &self.scratch.cos[..cos_len];
