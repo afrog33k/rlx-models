@@ -1591,7 +1591,7 @@ impl DflashDrafter {
             }
         }
         let attn_len = cap + block;
-        let attn = if self.rolling_window {
+        let attn_out_len = if self.rolling_window {
             let mask = &mut self.scratch.attn_mask[..block * attn_len];
             mask.fill(-1.0e30);
             let w = self
@@ -1608,13 +1608,13 @@ impl DflashDrafter {
                     mask[row_off + (k_pos % cap)] = 0.0;
                 }
             }
-            &*mask
+            block * attn_len
         } else {
             let mask = &mut self.scratch.attn_mask[..attn_len];
             mask[..self.n_past].fill(1.0);
             mask[self.n_past..cap].fill(0.0);
             mask[cap..attn_len].fill(1.0);
-            &*mask
+            attn_len
         };
 
         let anchor_in = [anchor as f32];
@@ -1641,6 +1641,7 @@ impl DflashDrafter {
                 }
             }
         }
+        let attn = &self.scratch.attn_mask[..attn_out_len];
         let cos = &self.scratch.cos[..cos_len];
         let sin = &self.scratch.sin[..cos_len];
 
