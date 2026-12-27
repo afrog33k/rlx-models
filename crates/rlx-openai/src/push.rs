@@ -233,6 +233,10 @@ pub enum PushTarget {
         host_port: String,
         model: String,
     },
+    RlxRdma {
+        host_port: String,
+        model: String,
+    },
     Http {
         host_port: String,
         path_and_query: String,
@@ -262,6 +266,11 @@ fn parse_rlxsnap_host_and_model(
 
 pub fn parse_push_target(raw: &str, default_model: &str) -> Result<PushTarget> {
     let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("rlxrdma://") {
+        let (host_port, model) =
+            parse_rlxsnap_host_and_model(raw, rest, "rlxrdma", default_model)?;
+        return Ok(PushTarget::RlxRdma { host_port, model });
+    }
     if let Some(rest) = s.strip_prefix("rlxsnap2://") {
         let (host_port, model) =
             parse_rlxsnap_host_and_model(raw, rest, "rlxsnap2", default_model)?;
@@ -289,7 +298,7 @@ pub fn parse_push_target(raw: &str, default_model: &str) -> Result<PushTarget> {
         });
     }
     bail!(
-        "unsupported push target scheme {raw:?}; expected rlxsnap://, rlxsnap2://, or http://"
+        "unsupported push target scheme {raw:?}; expected rlxrdma://, rlxsnap://, rlxsnap2://, or http://"
     )
 }
 
@@ -1036,15 +1045,25 @@ pub struct PushServerState {
     default_model: String,
     peer_pool: Mutex<HashMap<String, Vec<TcpStream>>>,
     next_session_id: AtomicU64,
+    rdma_cfg: crate::rdma::RdmaConfig,
 }
 
 impl PushServerState {
     pub fn new(engines: HashMap<String, Arc<dyn Engine>>, default_model: String) -> Self {
+        Self::new_with_rdma(engines, default_model, crate::rdma::RdmaConfig::default())
+    }
+
+    pub fn new_with_rdma(
+        engines: HashMap<String, Arc<dyn Engine>>,
+        default_model: String,
+        rdma_cfg: crate::rdma::RdmaConfig,
+    ) -> Self {
         Self {
             engines,
             default_model,
             peer_pool: Mutex::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
+            rdma_cfg,
         }
     }
 
@@ -1394,6 +1413,55 @@ pub fn serve_rlxsnap_stream<S: Read + Write>(
     serve_rlxsnap_connection(state, stream, initial)
 }
 
+/// Receive a `RLXRDMA1` snapshot payload over native RDMA, import it into the target engine,
+/// and return the JSON status receipt. Fail-closed: zero TCP payload fallback.
+pub fn serve_rlxrdma_stream(
+    state: &PushServerState,
+    stream: &mut TcpStream,
+) -> Result<()> {
+    let srv = crate::rdma::receive_rdma_request(
+        stream,
+        Some(*crate::rdma::RLXRDMA1_MAGIC),
+        &state.rdma_cfg,
+    )?;
+    let sid = state.next_session_id.fetch_add(1, Ordering::Relaxed);
+    let receipt = match state.resolve_engine(Some(&srv.req.model)) {
+        Ok((_, eng)) => match eng.import_session_wire(&srv.payload) {
+            Ok(_info) => crate::rdma::RdmaPushReceipt {
+                ok: true,
+                session_id: format!("rdma-{sid}"),
+                error: String::new(),
+                transport: "rdma".to_owned(),
+                fallback_count: 0,
+                rails: srv.rails,
+                bytes: srv.payload.len(),
+                transfer_ms: (srv.transfer_ms * 100.0).round() / 100.0,
+            },
+            Err(e) => crate::rdma::RdmaPushReceipt {
+                ok: false,
+                session_id: String::new(),
+                error: format!("import_session_wire failed: {e}"),
+                transport: "rdma".to_owned(),
+                fallback_count: 0,
+                rails: srv.rails,
+                bytes: srv.payload.len(),
+                transfer_ms: srv.transfer_ms,
+            },
+        },
+        Err(e) => crate::rdma::RdmaPushReceipt {
+            ok: false,
+            session_id: String::new(),
+            error: format!("{e}"),
+            transport: "rdma".to_owned(),
+            fallback_count: 0,
+            rails: srv.rails,
+            bytes: srv.payload.len(),
+            transfer_ms: srv.transfer_ms,
+        },
+    };
+    crate::rdma::write_push_receipt(stream, &receipt)
+}
+
 /// Process a binary `RLXSNAP2` (or mixed `RLXSNAP2`/`RLXSNAP1`) keep-alive
 /// session on any read+write stream.
 pub fn serve_rlxsnap2_stream<S: Read + Write>(
@@ -1623,6 +1691,16 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
         other => other,
     };
 
+    if state.rdma_cfg.require_rdma && !matches!(target, PushTarget::RlxRdma { .. }) {
+        write_http_json(
+            &mut writer,
+            400,
+            "Bad Request",
+            r#"{"error":"--require-rdma forbids non-RDMA push target scheme; use rlxrdma://"}"#,
+        );
+        return;
+    }
+
     let t_total = Instant::now();
     let t_exp = Instant::now();
     let wire = match eng.export_session_wire_with_format(fmt) {
@@ -1669,6 +1747,39 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
                         "Bad Gateway",
                         &serde_json::json!({"error": format!("rlxsnap push failed: {e:#}")})
                             .to_string(),
+                    );
+                    return;
+                }
+            }
+        }
+        PushTarget::RlxRdma { host_port, model } => {
+            let csum = fnv1a_64(&wire);
+            match crate::rdma::send_snapshot_rdma(&host_port, &model, "{}", &wire, &state.rdma_cfg) {
+                Ok(receipt) => {
+                    if !receipt.ok {
+                        write_http_json(
+                            &mut writer,
+                            502,
+                            "Bad Gateway",
+                            &serde_json::json!({
+                                "error": "remote rlxrdma import failed",
+                                "remote": receipt.to_json(),
+                            })
+                            .to_string(),
+                        );
+                        return;
+                    }
+                    ("rdma", csum, receipt.to_json(), None)
+                }
+                Err(e) => {
+                    write_http_json(
+                        &mut writer,
+                        502,
+                        "Bad Gateway",
+                        &serde_json::json!({
+                            "error": format!("rlxrdma push failed (fail-closed, no TCP fallback): {e:#}")
+                        })
+                        .to_string(),
                     );
                     return;
                 }
@@ -1761,6 +1872,7 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
         "model": model_id,
         "format": fmt_str,
         "transport": transport_name,
+        "fallback_count": 0,
         "wire_bytes": wire_bytes,
         "checksum_fnv1a": format!("{csum:016x}"),
         "export_ms": (export_ms * 100.0).round() / 100.0,
@@ -1779,20 +1891,40 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
     write_http_json(&mut writer, 200, "OK", &resp.to_string());
 }
 
-/// Bind `host:port` and serve direct `RLXSNAP1` + `RLXSNAP2` binary streams and
-/// HTTP push control requests on background threads.
+/// Bind `host:port` and serve direct `RLXSNAP1` + `RLXSNAP2` + `RLXRDMA1` binary streams
+/// and HTTP push control requests on background threads.
 pub fn spawn_session_push_server(
     host: &str,
     port: u16,
     engines: HashMap<String, Arc<dyn Engine>>,
     default_model: String,
 ) -> Result<()> {
+    spawn_session_push_server_with_rdma(
+        host,
+        port,
+        engines,
+        default_model,
+        crate::rdma::RdmaConfig::default(),
+    )
+}
+
+pub fn spawn_session_push_server_with_rdma(
+    host: &str,
+    port: u16,
+    engines: HashMap<String, Arc<dyn Engine>>,
+    default_model: String,
+    rdma_cfg: crate::rdma::RdmaConfig,
+) -> Result<()> {
     let bind_addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&bind_addr)
         .with_context(|| format!("binding --session-push-port on {bind_addr}"))?;
-    let state = Arc::new(PushServerState::new(engines, default_model));
+    let state = Arc::new(PushServerState::new_with_rdma(
+        engines,
+        default_model,
+        rdma_cfg,
+    ));
     eprintln!(
-        "[rlx-openai] session push + RLXSNAP1/RLXSNAP2 direct server listening on {bind_addr}"
+        "[rlx-openai] session push + RLXRDMA1/RLXSNAP1/RLXSNAP2 direct server listening on {bind_addr}"
     );
     thread::Builder::new()
         .name("rlx-session-push".to_string())
@@ -1808,7 +1940,9 @@ pub fn spawn_session_push_server(
                     if stream.read_exact(&mut first8).is_err() {
                         return;
                     }
-                    if &first8 == RLXSNAP_MAGIC {
+                    if &first8 == crate::rdma::RLXRDMA1_MAGIC {
+                        let _ = serve_rlxrdma_stream(&st, &mut stream);
+                    } else if &first8 == RLXSNAP_MAGIC {
                         let _ = serve_rlxsnap_stream(&st, &mut stream, true);
                     } else if &first8 == RLXSNAP2_MAGIC {
                         let _ = serve_rlxsnap2_stream(&st, &mut stream, true);
@@ -1891,6 +2025,20 @@ mod tests {
 
     #[test]
     fn parse_push_target_handles_rlxsnap_rlxsnap2_and_http() {
+        assert_eq!(
+            parse_push_target("rlxrdma://10.0.0.150:8330/qwen4", "fallback").unwrap(),
+            PushTarget::RlxRdma {
+                host_port: "10.0.0.150:8330".into(),
+                model: "qwen4".into(),
+            }
+        );
+        assert_eq!(
+            parse_push_target("rlxrdma://10.0.0.150:8330", "qwen4").unwrap(),
+            PushTarget::RlxRdma {
+                host_port: "10.0.0.150:8330".into(),
+                model: "qwen4".into(),
+            }
+        );
         assert_eq!(
             parse_push_target("rlxsnap://10.77.1.1:8320/qwen4", "fallback").unwrap(),
             PushTarget::RlxSnap {

@@ -16,6 +16,7 @@
 mod adapters;
 mod load;
 mod push;
+mod rdma;
 
 use anyhow::{Context, Result, bail};
 use load::{EngineSpec, enabled_engine_kinds, load_engine};
@@ -73,7 +74,18 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
                       (/v1/internal/session/export, /v1/internal/session/import).
   --session-push-port PORT
                       Enable direct peer-to-peer session push (POST /v1/internal/session/push)
-                      and persistent binary RLXSNAP1 receiver on PORT.
+                      and persistent binary RLXRDMA1/RLXSNAP1/RLXSNAP2 receiver on PORT.
+  --rdma-device CSV   Comma-separated libibverbs/librdma device name(s) (or RLX_RDMA_DEVICE).
+  --rdma-qp-type auto|rc|uc
+                      RDMA Queue Pair mode (default auto: uc on TB4, rc on RoCEv2).
+  --rdma-gid-index CSV
+                      RDMA GID table index (default 1 on macOS, 2 on Linux).
+  --require-rdma      Fail closed if RDMA push fails; forbid non-RDMA push targets.
+  --rdma-bench-server HOST:PORT
+                      Start standalone raw RDMA streaming benchmark server (no model needed).
+  --rdma-bench-client HOST:PORT
+                      Run standalone raw RDMA streaming benchmark client and print JSON.
+  --rdma-bench-mb N   MiB transferred per RDMA benchmark iteration (default 256).
 
 Shared flags may appear anywhere.
 
@@ -89,6 +101,10 @@ struct ParsedCli {
     max_tokens: usize,
     internal_session_routes: bool,
     session_push_port: Option<u16>,
+    rdma: rdma::RdmaConfig,
+    rdma_bench_server: Option<String>,
+    rdma_bench_client: Option<String>,
+    rdma_bench_mb: usize,
     engines: Vec<EngineSpec>,
 }
 
@@ -98,6 +114,10 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
     let mut max_tokens = 256usize;
     let mut internal_session_routes = false;
     let mut session_push_port: Option<u16> = None;
+    let mut rdma_cfg = rdma::RdmaConfig::default();
+    let mut rdma_bench_server: Option<String> = None;
+    let mut rdma_bench_client: Option<String> = None;
+    let mut rdma_bench_mb: usize = 256;
     let mut engines: Vec<EngineSpec> = Vec::new();
     let mut cur: Option<EngineSpec> = None;
 
@@ -410,13 +430,65 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                 }
                 session_push_port = Some(p);
             }
+            "--rdma-device" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--rdma-device requires CSV"))?;
+                rdma_cfg.devices = rdma::parse_device_csv(raw);
+            }
+            "--rdma-qp-type" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--rdma-qp-type requires auto|rc|uc"))?;
+                rdma_cfg.qp_mode = rdma::RdmaQpMode::parse(raw)?;
+            }
+            "--rdma-gid-index" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--rdma-gid-index requires N"))?;
+                rdma_cfg.gid_indices = rdma::parse_gid_csv(raw)?;
+            }
+            "--require-rdma" => {
+                rdma_cfg.require_rdma = true;
+            }
+            "--rdma-bench-server" => {
+                i += 1;
+                rdma_bench_server = Some(
+                    args.get(i)
+                        .cloned()
+                        .context("--rdma-bench-server requires HOST:PORT")?,
+                );
+            }
+            "--rdma-bench-client" => {
+                i += 1;
+                rdma_bench_client = Some(
+                    args.get(i)
+                        .cloned()
+                        .context("--rdma-bench-client requires HOST:PORT")?,
+                );
+            }
+            "--rdma-bench-mb" => {
+                i += 1;
+                let mb: usize = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--rdma-bench-mb requires N"))?
+                    .parse()
+                    .context("--rdma-bench-mb")?;
+                if mb == 0 {
+                    bail!("--rdma-bench-mb must be >= 1");
+                }
+                rdma_bench_mb = mb;
+            }
             other => bail!("unknown arg {other} (see --help)"),
         }
         i += 1;
     }
     flush(&mut engines, &mut cur);
 
-    if engines.is_empty() {
+    if engines.is_empty() && rdma_bench_server.is_none() && rdma_bench_client.is_none() {
         bail!("pass at least one `--engine KIND --weights PATH` (see --help)");
     }
     Ok(ParsedCli {
@@ -425,6 +497,10 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
         max_tokens,
         internal_session_routes,
         session_push_port,
+        rdma: rdma_cfg,
+        rdma_bench_server,
+        rdma_bench_client,
+        rdma_bench_mb,
         engines,
     })
 }
@@ -445,6 +521,14 @@ async fn async_main() -> Result<()> {
         std::process::exit(2);
     }
     let cli = parse_args(&args)?;
+
+    if let Some(bind_addr) = cli.rdma_bench_server.as_deref() {
+        return rdma::run_rdma_bench_server(bind_addr, &cli.rdma);
+    }
+    if let Some(peer_addr) = cli.rdma_bench_client.as_deref() {
+        let _ = rdma::run_rdma_bench_client(peer_addr, cli.rdma_bench_mb, &cli.rdma)?;
+        return Ok(());
+    }
 
     let mut registry = RegistryBackend::new();
     let mut engine_map: HashMap<String, Arc<dyn Engine>> = HashMap::new();
@@ -469,7 +553,13 @@ async fn async_main() -> Result<()> {
     );
 
     if let Some(push_port) = cli.session_push_port {
-        push::spawn_session_push_server(&cli.host, push_port, engine_map, default_model)?;
+        push::spawn_session_push_server_with_rdma(
+            &cli.host,
+            push_port,
+            engine_map,
+            default_model,
+            cli.rdma.clone(),
+        )?;
     }
 
     let app = build_router_with_config(
@@ -571,5 +661,33 @@ mod tests {
         assert_eq!(cli.engines[0].dflash_tap_layers.as_deref(), Some("auto"));
         assert_eq!(cli.engines[0].dflash_tap_window, Some(64));
         assert_eq!(cli.engines[0].short_prefill_max, Some(32));
+    }
+
+    #[test]
+    fn parse_args_wires_rdma_flags_and_bench_mode() {
+        let args: Vec<String> = [
+            "--rdma-device",
+            "rdma_en2,rdma_en3",
+            "--rdma-qp-type",
+            "uc",
+            "--rdma-gid-index",
+            "1,1",
+            "--require-rdma",
+            "--rdma-bench-client",
+            "127.0.0.1:29320",
+            "--rdma-bench-mb",
+            "128",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let cli = parse_args(&args).expect("parse_args bench mode should succeed");
+        assert_eq!(cli.rdma.devices, vec!["rdma_en2", "rdma_en3"]);
+        assert_eq!(cli.rdma.qp_mode, rdma::RdmaQpMode::Uc);
+        assert_eq!(cli.rdma.gid_indices, vec![1, 1]);
+        assert!(cli.rdma.require_rdma);
+        assert_eq!(cli.rdma_bench_client.as_deref(), Some("127.0.0.1:29320"));
+        assert_eq!(cli.rdma_bench_mb, 128);
+        assert!(cli.engines.is_empty());
     }
 }
