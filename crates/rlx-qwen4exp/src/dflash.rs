@@ -30,8 +30,9 @@ use anyhow::{Context, Result, bail};
 use rlx_core::flow_util::compile_built;
 use rlx_dflash::config::DflashConfig;
 use rlx_dflash::runner::{
-    DflashDrafter, DflashDrafterState, DflashTarget, DrafterOptions, HfDflashLoader, TargetStep,
+    DflashDrafterState, DflashTarget, DrafterOptions, HfDflashLoader, TargetStep,
 };
+pub use rlx_dflash::runner::DflashDrafter;
 use rlx_dflash::speculate::{SpecStats, accepted_prefix};
 use rlx_runtime::lm::{SessionExtraState, SessionSnapshot};
 use rlx_runtime::model::json_schema::{JsonSchema, SchemaPrefix};
@@ -1470,13 +1471,165 @@ impl DflashTarget for Qwen4DflashTarget {
     }
 }
 
+/// Minimal-activation remote DFlash2 drafter interface.
+///
+/// Tap activations are packed as IEEE-754 F16 bytes (`rows * tap_dim * 2` B =
+/// `20 KiB` per committed row for Qwen4-35B-A3B) before crossing the wire.
+pub trait RemoteDflashBackend: Send {
+    fn n_past(&self) -> usize;
+    fn reset(&mut self) -> Result<()>;
+    fn skip_past(&mut self, n: usize) -> Result<()>;
+    fn inject_f16(&mut self, rows: usize, tap_dim: usize, f16_bytes: &[u8]) -> Result<()>;
+    fn propose(&mut self, anchor: u32) -> Result<Vec<u32>>;
+    fn record_history(&mut self, tokens: &[u32]);
+    fn notify_accepted(&mut self, drafted: usize, accepted: usize);
+    fn log_request_summary(&self) {}
+}
+
+#[inline]
+pub fn pack_taps_f32_to_f16_bytes(taps: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(taps.len() * 2);
+    for &v in taps {
+        out.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+    }
+    out
+}
+
+#[inline]
+pub fn unpack_taps_f16_bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>> {
+    if !bytes.len().is_multiple_of(2) {
+        bail!("dflash f16 tap buffer length {} is not even", bytes.len());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for ch in bytes.chunks_exact(2) {
+        out.push(half::f16::from_le_bytes([ch[0], ch[1]]).to_f32());
+    }
+    Ok(out)
+}
+
+enum DrafterImpl {
+    Local(DflashDrafter),
+    Remote(Box<dyn RemoteDflashBackend>),
+}
+
+impl DrafterImpl {
+    fn n_past(&self) -> usize {
+        match self {
+            Self::Local(d) => d.n_past(),
+            Self::Remote(r) => r.n_past(),
+        }
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        match self {
+            Self::Local(d) => {
+                d.reset();
+                Ok(())
+            }
+            Self::Remote(r) => r.reset(),
+        }
+    }
+
+    fn skip_past(&mut self, n: usize) -> Result<()> {
+        match self {
+            Self::Local(d) => {
+                d.skip_past(n);
+                Ok(())
+            }
+            Self::Remote(r) => r.skip_past(n),
+        }
+    }
+
+    fn inject(&mut self, taps: &[f32], tap_dim: usize) -> Result<()> {
+        match self {
+            Self::Local(d) => d.inject(taps),
+            Self::Remote(r) => {
+                if taps.is_empty() {
+                    return Ok(());
+                }
+                if tap_dim == 0 || !taps.len().is_multiple_of(tap_dim) {
+                    bail!(
+                        "dflash remote: taps len {} not divisible by tap_dim {tap_dim}",
+                        taps.len()
+                    );
+                }
+                let rows = taps.len() / tap_dim;
+                let f16_bytes = pack_taps_f32_to_f16_bytes(taps);
+                r.inject_f16(rows, tap_dim, &f16_bytes)
+            }
+        }
+    }
+
+    fn propose(&mut self, anchor: u32) -> Result<Vec<u32>> {
+        match self {
+            Self::Local(d) => d.propose(anchor).map(|(toks, _)| toks),
+            Self::Remote(r) => r.propose(anchor),
+        }
+    }
+
+    fn record_history(&mut self, tokens: &[u32]) {
+        match self {
+            Self::Local(d) => d.record_history(tokens),
+            Self::Remote(r) => r.record_history(tokens),
+        }
+    }
+
+    fn notify_accepted(&mut self, drafted: usize, accepted: usize) {
+        match self {
+            Self::Local(d) => d.notify_accepted(drafted, accepted),
+            Self::Remote(r) => r.notify_accepted(drafted, accepted),
+        }
+    }
+
+    fn log_request_summary(&self) {
+        if let Self::Remote(r) = self {
+            r.log_request_summary();
+        }
+    }
+
+    fn export_session_state(&self) -> Option<DflashDrafterState> {
+        match self {
+            Self::Local(d) => d.export_session_state(),
+            Self::Remote(_) => None,
+        }
+    }
+
+    fn restore_session_state(&mut self, state: &DflashDrafterState) -> bool {
+        match self {
+            Self::Local(d) => d.restore_session_state(state),
+            Self::Remote(_) => false,
+        }
+    }
+}
+
 /// Integrated Qwen4Exp + DFlash2 speculative decoding runner.
 pub struct Qwen4DflashRunner {
-    drafter: DflashDrafter,
+    drafter: DrafterImpl,
     target: Qwen4DflashTarget,
     target_layers: Vec<usize>,
     tap_shift: usize,
     capture_layers: Vec<usize>,
+}
+
+fn resolve_dflash_cfg_path(dflash_path: &Path) -> Result<PathBuf> {
+    if dflash_path.is_dir() {
+        let cfg = dflash_path.join("config.json");
+        if !cfg.is_file() {
+            bail!("qwen4exp(dflash): expected config.json inside {dflash_path:?}");
+        }
+        return Ok(cfg);
+    }
+    if dflash_path.extension().and_then(|e| e.to_str()) == Some("json") && dflash_path.is_file() {
+        return Ok(dflash_path.to_path_buf());
+    }
+    let parent = dflash_path
+        .parent()
+        .context("qwen4exp(dflash): weights path has no parent directory")?;
+    let cfg = parent.join("config.json");
+    if !cfg.is_file() {
+        bail!("qwen4exp(dflash): config.json not found beside {dflash_path:?}");
+    }
+    Ok(cfg)
 }
 
 fn resolve_dflash_paths(dflash_path: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -1511,15 +1664,132 @@ fn qwen4_dflash_burst_enabled(burst_env: Option<&str>, no_burst_env: Option<&str
     is_env_truthy(burst_env) && !is_env_truthy(no_burst_env)
 }
 
+/// Open a lightweight standalone [`DflashDrafter`] (for `--dflash-worker` RDMA drafting).
+/// Loads only the 754 MB DFlash2 checkpoint plus shared `token_embd`/`lm_head` from
+/// `target_weights` without compiling or allocating the 35B MoE target layers.
+pub fn open_standalone_drafter(
+    dflash_path: impl AsRef<Path>,
+    target_weights: impl AsRef<Path>,
+    device: rlx_runtime::Device,
+    cap: usize,
+    host_embed: bool,
+) -> Result<DflashDrafter> {
+    let dflash = dflash_path.as_ref();
+    let gguf = target_weights.as_ref();
+    let (cfg_path, weights_path) = resolve_dflash_paths(dflash)?;
+    let dflash_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&cfg_path)
+            .with_context(|| format!("qwen4exp(dflash worker): reading {cfg_path:?}"))?,
+    )
+    .with_context(|| format!("qwen4exp(dflash worker): parsing {cfg_path:?}"))?;
+    let dflash_cfg = DflashConfig::from_hf_json(&dflash_json)?;
+    let cfg = Qwen4ExpConfig::from_gguf_path(gguf)
+        .with_context(|| format!("qwen4exp(dflash worker): reading GGUF metadata from {gguf:?}"))?;
+
+    let mut drafter_opts = DrafterOptions {
+        device,
+        max_context: 0,
+        min_bucket: 0,
+        host_embed,
+        ..Default::default()
+    };
+    let enable_burst = qwen4_dflash_burst_enabled(
+        std::env::var("RLX_DFLASH_BURST").ok().as_deref(),
+        std::env::var("RLX_DFLASH_NO_BURST").ok().as_deref(),
+    );
+    if !enable_burst {
+        drafter_opts.max_block_size = 0;
+    }
+    let eff_cap = if cap == 0 { cfg.indexer_budget } else { cap };
+    let dflash_window = dflash_cfg.sliding_window;
+    drafter_opts.max_context = eff_cap;
+    drafter_opts.min_bucket = if let Some(w) = dflash_window
+        && eff_cap > w
+    {
+        w
+    } else if let Some(raw_min) = rlx_ir::env::var("RLX_DFLASH_MIN_BUCKET")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+    {
+        raw_min.min(eff_cap)
+    } else if device == rlx_runtime::Device::Metal
+        && host_embed
+        && dflash_window.is_none_or(|w| eff_cap <= w)
+    {
+        256usize.min(eff_cap)
+    } else {
+        eff_cap
+    };
+
+    let scope = next_param_scope(gguf);
+    let embed_host = if host_embed {
+        let mut owned_emb_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+        let (emb, _) = with_weight_source(&cfg, owned_emb_loader.as_mut(), true, |src| {
+            src.take(EMBED_KEY, false)
+        })?;
+        Some(Arc::new(emb))
+    } else {
+        None
+    };
+    let mut drafter = {
+        let target_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+        let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
+        let mut hf_loader = HfDflashLoader::new(draft_loader, Some(target_loader));
+        rlx_runtime::with_param_sharing_scope(&scope, || {
+            DflashDrafter::new(dflash_cfg, &mut hf_loader, drafter_opts)
+        })?
+    };
+    if let Some(emb) = embed_host.as_ref() {
+        drafter.set_host_embed(Arc::clone(emb));
+    } else if !drafter.missing_shared().is_empty() {
+        let missing: Vec<String> = drafter.missing_shared().to_vec();
+        let mut shared_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+        for name in missing {
+            let transpose = name == "output.weight";
+            let (tensor, _) = with_weight_source(&cfg, shared_loader.as_mut(), true, |src| {
+                src.take(&name, transpose)
+            })?;
+            drafter.set_shared_param(&name, &tensor)?;
+        }
+    }
+    Ok(drafter)
+}
+
 impl Qwen4DflashRunner {
     pub fn open(
         gguf_path: impl AsRef<Path>,
         dflash_path: impl AsRef<Path>,
         opts: RunnerOptions,
     ) -> Result<Self> {
-        let gguf = gguf_path.as_ref();
-        let dflash = dflash_path.as_ref();
-        let (cfg_path, weights_path) = resolve_dflash_paths(dflash)?;
+        Self::open_impl(gguf_path.as_ref(), dflash_path.as_ref(), opts, None)
+    }
+
+    pub fn open_with_remote_drafter(
+        gguf_path: impl AsRef<Path>,
+        dflash_cfg_path: impl AsRef<Path>,
+        opts: RunnerOptions,
+        remote: Box<dyn RemoteDflashBackend>,
+    ) -> Result<Self> {
+        Self::open_impl(
+            gguf_path.as_ref(),
+            dflash_cfg_path.as_ref(),
+            opts,
+            Some(remote),
+        )
+    }
+
+    fn open_impl(
+        gguf: &Path,
+        dflash: &Path,
+        opts: RunnerOptions,
+        remote_drafter: Option<Box<dyn RemoteDflashBackend>>,
+    ) -> Result<Self> {
+        let (cfg_path, maybe_weights_path) = if remote_drafter.is_some() {
+            (resolve_dflash_cfg_path(dflash)?, None)
+        } else {
+            let (c, w) = resolve_dflash_paths(dflash)?;
+            (c, Some(w))
+        };
         let dflash_json: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(&cfg_path)
                 .with_context(|| format!("qwen4exp(dflash): reading {cfg_path:?}"))?,
@@ -1839,14 +2109,21 @@ impl Qwen4DflashRunner {
             )
         };
 
-        let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
-        let mut hf_loader = HfDflashLoader::new(draft_loader, Some(target_loader));
-        let mut drafter = rlx_runtime::with_param_sharing_scope(&scope, || {
-            DflashDrafter::new(dflash_cfg, &mut hf_loader, drafter_opts)
-        })?;
-        if let Some(emb) = embed_host.as_ref() {
-            drafter.set_host_embed(Arc::clone(emb));
-        }
+        let drafter = match remote_drafter {
+            Some(remote) => DrafterImpl::Remote(remote),
+            None => {
+                let weights_path = maybe_weights_path.expect("local drafter weights path");
+                let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
+                let mut hf_loader = HfDflashLoader::new(draft_loader, Some(target_loader));
+                let mut local = rlx_runtime::with_param_sharing_scope(&scope, || {
+                    DflashDrafter::new(dflash_cfg, &mut hf_loader, drafter_opts)
+                })?;
+                if let Some(emb) = embed_host.as_ref() {
+                    local.set_host_embed(Arc::clone(emb));
+                }
+                DrafterImpl::Local(local)
+            }
+        };
 
         let ple_modules: Vec<usize> = (0..cfg.num_hidden_layers)
             .filter_map(|l| cfg.ple_layer_index(l))
@@ -2040,7 +2317,7 @@ impl Qwen4DflashRunner {
             false,
         )?;
         let verify_compiled = compile_built(verify_built, opts.device)?;
-        let drafter = DflashDrafter::new(dflash_cfg, dflash_weights, drafter_opts)?;
+        let drafter = DrafterImpl::Local(DflashDrafter::new(dflash_cfg, dflash_weights, drafter_opts)?);
         let ple_modules: Vec<usize> = (0..cfg.num_hidden_layers)
             .filter_map(|l| cfg.ple_layer_index(l))
             .collect();
@@ -2165,7 +2442,7 @@ impl Qwen4DflashRunner {
 
     /// Clear target and drafter caches so the next prefill starts a fresh sequence.
     pub fn reset(&mut self) -> Result<()> {
-        self.drafter.reset();
+        self.drafter.reset()?;
         if let Some(rows) = self.target.ple.as_mut() {
             rows.reset_prefetch();
         }
@@ -2632,7 +2909,9 @@ impl Qwen4DflashRunner {
             DrafterRestorePlan::TargetTaps(taps) => {
                 let td = Instant::now();
                 let t_reset = prof.then(Instant::now);
-                self.drafter.reset();
+                if self.drafter.reset().is_err() {
+                    return false;
+                }
                 let reset_ms = t_reset.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
                 // Trim to the drafter's context capacity (or sliding window) and inject
                 // starting at logical pos 0 so RoPE relative distances match exact prompt
@@ -2647,7 +2926,7 @@ impl Qwen4DflashRunner {
                 let skip_rows = rows.saturating_sub(keep);
                 let slice = &taps[skip_rows * self.target.tap_width..];
                 let t_inj = prof.then(Instant::now);
-                if keep > 0 && self.drafter.inject(slice).is_err() {
+                if keep > 0 && self.drafter.inject(slice, self.target.tap_width).is_err() {
                     return false;
                 }
                 let inject_ms = t_inj.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
@@ -2672,7 +2951,9 @@ impl Qwen4DflashRunner {
                 "target_taps"
             }
             DrafterRestorePlan::TargetCold => {
-                self.drafter.reset();
+                if self.drafter.reset().is_err() {
+                    return false;
+                }
                 self.drafter.record_history(&snap.tokens);
                 "target_cold"
             }
@@ -2900,7 +3181,7 @@ impl Qwen4DflashRunner {
             images,
             self.target.mrope_pos,
         )?;
-        self.drafter.reset();
+        self.drafter.reset()?;
         let (pre, skipped_taps, _) = self.target.prefill_batch_impl(
             prefix_ids,
             Some(&batch.inputs_embeds),
@@ -2910,9 +3191,9 @@ impl Qwen4DflashRunner {
             self.target.dflash_window,
         )?;
         if skipped_taps > 0 {
-            self.drafter.skip_past(skipped_taps);
+            self.drafter.skip_past(skipped_taps)?;
         }
-        self.drafter.inject(&pre.taps)?;
+        self.drafter.inject(&pre.taps, self.target.tap_width)?;
         let mut verbatim_ids = prefix_ids.to_vec();
         for span in images {
             let start = span.start.min(verbatim_ids.len());
@@ -2962,9 +3243,9 @@ impl Qwen4DflashRunner {
             self.target.dflash_window,
         )?;
         if skipped_taps > 0 {
-            self.drafter.skip_past(skipped_taps);
+            self.drafter.skip_past(skipped_taps)?;
         }
-        self.drafter.inject(&pre.taps)?;
+        self.drafter.inject(&pre.taps, self.target.tap_width)?;
         let mut verbatim_ids = suffix_ids.to_vec();
         for span in images {
             let start = span.start.min(verbatim_ids.len());
@@ -3140,10 +3421,10 @@ impl Qwen4DflashRunner {
                 self.target.prefetch_ple(&[anchor]);
             }
             let t_d = Instant::now();
-            let (mut draft, _) = if draft_limit > 0 {
+            let mut draft = if draft_limit > 0 {
                 self.drafter.propose(anchor)?
             } else {
-                (Vec::new(), Vec::new())
+                Vec::new()
             };
             draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
             if draft.len() > draft_limit {
@@ -3170,7 +3451,8 @@ impl Qwen4DflashRunner {
             let can_inject = self.drafter.n_past() + inject_rows <= self.target.cap;
             if can_inject && self.target.consumed < self.target.cap {
                 let t_i = Instant::now();
-                self.drafter.inject(&step.taps[..inject_rows * tap_dim])?;
+                self.drafter
+                    .inject(&step.taps[..inject_rows * tap_dim], tap_dim)?;
                 inject_ms += t_i.elapsed().as_secs_f64() * 1e3;
             }
 
@@ -3198,6 +3480,7 @@ impl Qwen4DflashRunner {
 
         let req_verify_ms = (self.target.verify_ms - verify_ms0).max(0.0);
         let req_commit_ms = (self.target.commit_ms - commit_ms0).max(0.0);
+        self.drafter.log_request_summary();
         let decode_s = (draft_ms + req_verify_ms + req_commit_ms + inject_ms) / 1e3;
         let warm_tok_s = if decode_s > 0.0 {
             out.len().saturating_sub(1) as f64 / decode_s
@@ -3376,7 +3659,7 @@ impl Qwen4DflashRunner {
         }
 
         if !continue_from_live {
-            self.drafter.reset();
+            self.drafter.reset()?;
         }
         let verify_ms0 = self.target.verify_ms;
         let commit_ms0 = self.target.commit_ms;
@@ -3449,9 +3732,9 @@ impl Qwen4DflashRunner {
             (pre.taps.as_slice(), skipped_taps)
         };
         if drafter_skip > 0 {
-            self.drafter.skip_past(drafter_skip);
+            self.drafter.skip_past(drafter_skip)?;
         }
-        self.drafter.inject(inject_slice)?;
+        self.drafter.inject(inject_slice, tap_dim)?;
         if let Some(mm) = multimodal.as_ref().filter(|m| !m.image_spans.is_empty()) {
             let mut verbatim_ids = prompt_ids.to_vec();
             for &(start, len) in &mm.image_spans {
@@ -3543,10 +3826,10 @@ impl Qwen4DflashRunner {
                 self.target.prefetch_ple(&[anchor]);
             }
             let t_d = Instant::now();
-            let (mut draft, _) = if draft_limit > 0 {
+            let mut draft = if draft_limit > 0 {
                 self.drafter.propose(anchor)?
             } else {
-                (Vec::new(), Vec::new())
+                Vec::new()
             };
             draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
             if draft.len() > draft_limit {
@@ -3613,7 +3896,8 @@ impl Qwen4DflashRunner {
             let can_inject = self.drafter.n_past() + inject_rows <= self.target.cap;
             if can_inject && self.target.consumed < self.target.cap {
                 let t_i = Instant::now();
-                self.drafter.inject(&step.taps[..inject_rows * tap_dim])?;
+                self.drafter
+                    .inject(&step.taps[..inject_rows * tap_dim], tap_dim)?;
                 inject_ms += t_i.elapsed().as_secs_f64() * 1e3;
             }
 
@@ -3648,6 +3932,7 @@ impl Qwen4DflashRunner {
             0.0
         };
         let emitted = out.len();
+        self.drafter.log_request_summary();
         let exported = capture_taps.then(|| build_exported(cap_tokens, anchor, cap_layers));
         Ok((
             out,
@@ -3680,7 +3965,8 @@ impl Qwen4DflashRunner {
 mod tests {
     use super::{
         AdaptiveVerifyController, DflashSchemaConstraint, pack_gdn_conv_to_ring,
-        qwen4_dflash_burst_enabled, unwrap_gdn_conv_ring,
+        pack_taps_f32_to_f16_bytes, qwen4_dflash_burst_enabled, unpack_taps_f16_bytes_to_f32,
+        unwrap_gdn_conv_ring,
     };
     use crate::decode::GDN_CONV_RING_SLOTS;
     use rlx_runtime::model::json_schema::JsonSchema;
@@ -3797,5 +4083,17 @@ mod tests {
         let t5 = sc.select_and_advance(&step5).expect("step5");
         assert_eq!(t5, 7);
         assert!(sc.is_stop(t5));
+    }
+
+    #[test]
+    fn f16_tap_pack_unpack_roundtrip_preserves_activation_precision() {
+        let src: Vec<f32> = (-64..64).map(|i| i as f32 * 0.125).collect();
+        let packed = pack_taps_f32_to_f16_bytes(&src);
+        assert_eq!(packed.len(), src.len() * 2);
+        let restored = unpack_taps_f16_bytes_to_f32(&packed).unwrap();
+        for (&a, &b) in src.iter().zip(restored.iter()) {
+            assert!((a - b).abs() <= 1e-3, "f16 mismatch: {a} vs {b}");
+        }
+        assert!(unpack_taps_f16_bytes_to_f32(&[1, 2, 3]).is_err());
     }
 }

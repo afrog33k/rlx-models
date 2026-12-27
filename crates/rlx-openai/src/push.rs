@@ -1044,6 +1044,7 @@ pub struct PushServerState {
     engines: HashMap<String, Arc<dyn Engine>>,
     default_model: String,
     peer_pool: Mutex<HashMap<String, Vec<TcpStream>>>,
+    rdma_pool: Mutex<HashMap<String, crate::rdma::PersistentRdmaClient>>,
     next_session_id: AtomicU64,
     rdma_cfg: crate::rdma::RdmaConfig,
 }
@@ -1062,6 +1063,7 @@ impl PushServerState {
             engines,
             default_model,
             peer_pool: Mutex::new(HashMap::new()),
+            rdma_pool: Mutex::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
             rdma_cfg,
         }
@@ -1103,6 +1105,45 @@ impl PushServerState {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
         Ok(stream)
+    }
+
+    fn push_rlxrdma2_persistent(
+        &self,
+        host_port: &str,
+        model: &str,
+        wire: &[u8],
+    ) -> Result<crate::rdma::RdmaPushReceipt> {
+        let mut pooled = {
+            let mut map = self.rdma_pool.lock().unwrap();
+            map.remove(host_port)
+        };
+        if let Some(mut client) = pooled.take() {
+            match client.send_push(model, "{}", wire) {
+                Ok(rcp) => {
+                    self.rdma_pool
+                        .lock()
+                        .unwrap()
+                        .insert(host_port.to_owned(), client);
+                    return Ok(rcp);
+                }
+                Err(_) => {
+                    // Drop stale persistent QP and establish a fresh RDMA connection once.
+                }
+            }
+        }
+        let mut client = crate::rdma::PersistentRdmaClient::connect_with_magic(
+            host_port,
+            crate::rdma::RLXRDMA2_MAGIC,
+            "persistent_push",
+            model,
+            &self.rdma_cfg,
+        )?;
+        let rcp = client.send_push(model, "{}", wire)?;
+        self.rdma_pool
+            .lock()
+            .unwrap()
+            .insert(host_port.to_owned(), client);
+        Ok(rcp)
     }
 
     fn push_rlxsnap_once(
@@ -1425,6 +1466,7 @@ pub fn serve_rlxrdma_stream(
         &state.rdma_cfg,
     )?;
     let sid = state.next_session_id.fetch_add(1, Ordering::Relaxed);
+    let t_imp = Instant::now();
     let receipt = match state.resolve_engine(Some(&srv.req.model)) {
         Ok((_, eng)) => match eng.import_session_wire(&srv.payload) {
             Ok(_info) => crate::rdma::RdmaPushReceipt {
@@ -1436,6 +1478,9 @@ pub fn serve_rlxrdma_stream(
                 rails: srv.rails,
                 bytes: srv.payload.len(),
                 transfer_ms: (srv.transfer_ms * 100.0).round() / 100.0,
+                import_ms: (t_imp.elapsed().as_secs_f64() * 1e3 * 100.0).round() / 100.0,
+                persistent_qp: false,
+                qp_reused: false,
             },
             Err(e) => crate::rdma::RdmaPushReceipt {
                 ok: false,
@@ -1446,6 +1491,9 @@ pub fn serve_rlxrdma_stream(
                 rails: srv.rails,
                 bytes: srv.payload.len(),
                 transfer_ms: srv.transfer_ms,
+                import_ms: (t_imp.elapsed().as_secs_f64() * 1e3 * 100.0).round() / 100.0,
+                persistent_qp: false,
+                qp_reused: false,
             },
         },
         Err(e) => crate::rdma::RdmaPushReceipt {
@@ -1457,9 +1505,78 @@ pub fn serve_rlxrdma_stream(
             rails: srv.rails,
             bytes: srv.payload.len(),
             transfer_ms: srv.transfer_ms,
+            import_ms: 0.0,
+            persistent_qp: false,
+            qp_reused: false,
         },
     };
     crate::rdma::write_push_receipt(stream, &receipt)
+}
+
+/// Receive a stream of `RLXRDMA2` persistent-QP session snapshots on an open Verbs connection.
+pub fn serve_rlxrdma2_stream(
+    state: &PushServerState,
+    stream: &mut TcpStream,
+) -> Result<()> {
+    let mut sess = crate::rdma::PersistentRdmaServerSession::accept(
+        stream,
+        crate::rdma::RLXRDMA2_MAGIC,
+        Some(*crate::rdma::RLXRDMA2_MAGIC),
+        &state.rdma_cfg,
+    )?;
+    let mut req_idx = 0u64;
+    while let Some((model, _meta_json, total_bytes)) = sess.recv_push_header(stream)? {
+        let reused = req_idx > 0;
+        req_idx += 1;
+        let (payload, transfer_ms) = sess.recv_rdma_payload(total_bytes)?;
+        let sid = state.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let t_imp = Instant::now();
+        let receipt = match state.resolve_engine(Some(&model)) {
+            Ok((_, eng)) => match eng.import_session_wire(&payload) {
+                Ok(_info) => crate::rdma::RdmaPushReceipt {
+                    ok: true,
+                    session_id: format!("rdma2-{sid}"),
+                    error: String::new(),
+                    transport: "rdma".to_owned(),
+                    fallback_count: 0,
+                    rails: sess.rails(),
+                    bytes: payload.len(),
+                    transfer_ms: (transfer_ms * 100.0).round() / 100.0,
+                    import_ms: (t_imp.elapsed().as_secs_f64() * 1e3 * 100.0).round() / 100.0,
+                    persistent_qp: true,
+                    qp_reused: reused,
+                },
+                Err(e) => crate::rdma::RdmaPushReceipt {
+                    ok: false,
+                    session_id: String::new(),
+                    error: format!("import_session_wire failed: {e}"),
+                    transport: "rdma".to_owned(),
+                    fallback_count: 0,
+                    rails: sess.rails(),
+                    bytes: payload.len(),
+                    transfer_ms: (transfer_ms * 100.0).round() / 100.0,
+                    import_ms: (t_imp.elapsed().as_secs_f64() * 1e3 * 100.0).round() / 100.0,
+                    persistent_qp: true,
+                    qp_reused: reused,
+                },
+            },
+            Err(e) => crate::rdma::RdmaPushReceipt {
+                ok: false,
+                session_id: String::new(),
+                error: format!("{e}"),
+                transport: "rdma".to_owned(),
+                fallback_count: 0,
+                rails: sess.rails(),
+                bytes: payload.len(),
+                transfer_ms: (transfer_ms * 100.0).round() / 100.0,
+                import_ms: 0.0,
+                persistent_qp: true,
+                qp_reused: reused,
+            },
+        };
+        crate::rdma::write_push_receipt(stream, &receipt)?;
+    }
+    Ok(())
 }
 
 /// Process a binary `RLXSNAP2` (or mixed `RLXSNAP2`/`RLXSNAP1`) keep-alive
@@ -1754,7 +1871,7 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
         }
         PushTarget::RlxRdma { host_port, model } => {
             let csum = fnv1a_64(&wire);
-            match crate::rdma::send_snapshot_rdma(&host_port, &model, "{}", &wire, &state.rdma_cfg) {
+            match state.push_rlxrdma2_persistent(&host_port, &model, &wire) {
                 Ok(receipt) => {
                     if !receipt.ok {
                         write_http_json(
@@ -1888,6 +2005,22 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
         obj.insert("total_chunks".to_string(), serde_json::json!(total_chunks));
         obj.insert("chunk_bytes".to_string(), serde_json::json!(chunk_sz));
     }
+    if transport_name == "rdma" {
+        let extra: Vec<(&str, serde_json::Value)> = ["persistent_qp", "qp_reused", "import_ms"]
+            .into_iter()
+            .filter_map(|key| {
+                resp.get("import")
+                    .and_then(|imp| imp.get(key))
+                    .cloned()
+                    .map(|val| (key, val))
+            })
+            .collect();
+        if let Some(obj) = resp.as_object_mut() {
+            for (key, val) in extra {
+                obj.insert(key.to_string(), val);
+            }
+        }
+    }
     write_http_json(&mut writer, 200, "OK", &resp.to_string());
 }
 
@@ -1940,7 +2073,9 @@ pub fn spawn_session_push_server_with_rdma(
                     if stream.read_exact(&mut first8).is_err() {
                         return;
                     }
-                    if &first8 == crate::rdma::RLXRDMA1_MAGIC {
+                    if &first8 == crate::rdma::RLXRDMA2_MAGIC {
+                        let _ = serve_rlxrdma2_stream(&st, &mut stream);
+                    } else if &first8 == crate::rdma::RLXRDMA1_MAGIC {
                         let _ = serve_rlxrdma_stream(&st, &mut stream);
                     } else if &first8 == RLXSNAP_MAGIC {
                         let _ = serve_rlxsnap_stream(&st, &mut stream, true);

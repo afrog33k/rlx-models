@@ -19,7 +19,7 @@ mod push;
 mod rdma;
 
 use anyhow::{Context, Result, bail};
-use load::{EngineSpec, enabled_engine_kinds, load_engine};
+use load::{EngineSpec, enabled_engine_kinds};
 use rlx_serve::{
     Engine, ModelBackend, RegistryBackend, ServeConfig, build_router_with_config, serve_http,
 };
@@ -53,6 +53,11 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --single-sequence   Keep GatedDeltaNet scan state in-place on CPU/Metal/wgpu;
                       forbids reset() after the first request (qwen4exp).
   --dflash DIR        Enable DFlash2 speculative decoding using drafter dir/GGUF (qwen4exp).
+  --dflash-remote rlxrdma://HOST:PORT
+                      Delegate DFlash2 drafting over persistent RLXDRAF1 RDMA (qwen4exp;
+                      no local drafter weights loaded).
+  --dflash-rdma-device CSV
+                      RDMA device(s) for --dflash-remote (overrides --rdma-device).
   --dflash-tap-layers auto|L0,L1,...
                       Target-only prefill tap capture for remote DFlash2 decode (qwen4exp,
                       zero drafter loaded; `auto` = 19,23,27,31,35 shifted by tap_shift).
@@ -86,6 +91,8 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --rdma-bench-client HOST:PORT
                       Run standalone raw RDMA streaming benchmark client and print JSON.
   --rdma-bench-mb N   MiB transferred per RDMA benchmark iteration (default 256).
+  --dflash-worker HOST:PORT
+                      Start standalone minimal-activation RLXDRAF1 DFlash2 worker server.
 
 Shared flags may appear anywhere.
 
@@ -105,6 +112,7 @@ struct ParsedCli {
     rdma_bench_server: Option<String>,
     rdma_bench_client: Option<String>,
     rdma_bench_mb: usize,
+    dflash_worker: Option<String>,
     engines: Vec<EngineSpec>,
 }
 
@@ -118,6 +126,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
     let mut rdma_bench_server: Option<String> = None;
     let mut rdma_bench_client: Option<String> = None;
     let mut rdma_bench_mb: usize = 256;
+    let mut dflash_worker: Option<String> = None;
     let mut engines: Vec<EngineSpec> = Vec::new();
     let mut cur: Option<EngineSpec> = None;
 
@@ -311,6 +320,37 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                     .ok_or_else(|| anyhow::anyhow!("--dflash must follow --engine KIND"))?;
                 spec.dflash = Some(path.into());
             }
+            "--dflash-remote" => {
+                i += 1;
+                let url = args
+                    .get(i)
+                    .cloned()
+                    .context("--dflash-remote requires rlxrdma://HOST:PORT")?;
+                let spec = cur
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("--dflash-remote must follow --engine KIND"))?;
+                spec.dflash_remote = Some(url);
+            }
+            "--dflash-rdma-device" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .cloned()
+                    .context("--dflash-rdma-device requires CSV")?;
+                let devs: Vec<String> = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if devs.is_empty() {
+                    bail!("--dflash-rdma-device cannot be empty");
+                }
+                let spec = cur.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("--dflash-rdma-device must follow --engine KIND")
+                })?;
+                spec.dflash_rdma_devices = devs;
+            }
             "--dflash-tap-layers" => {
                 i += 1;
                 let layers = args
@@ -482,13 +522,28 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                 }
                 rdma_bench_mb = mb;
             }
+            "--dflash-worker" => {
+                i += 1;
+                dflash_worker = Some(
+                    args.get(i)
+                        .cloned()
+                        .context("--dflash-worker requires HOST:PORT")?,
+                );
+            }
             other => bail!("unknown arg {other} (see --help)"),
         }
         i += 1;
     }
     flush(&mut engines, &mut cur);
 
-    if engines.is_empty() && rdma_bench_server.is_none() && rdma_bench_client.is_none() {
+    if dflash_worker.is_some() && engines.len() != 1 {
+        bail!("--dflash-worker requires exactly one --engine qwen4exp spec");
+    }
+    if engines.is_empty()
+        && rdma_bench_server.is_none()
+        && rdma_bench_client.is_none()
+        && dflash_worker.is_none()
+    {
         bail!("pass at least one `--engine KIND --weights PATH` (see --help)");
     }
     Ok(ParsedCli {
@@ -501,6 +556,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
         rdma_bench_server,
         rdma_bench_client,
         rdma_bench_mb,
+        dflash_worker,
         engines,
     })
 }
@@ -529,12 +585,36 @@ async fn async_main() -> Result<()> {
         let _ = rdma::run_rdma_bench_client(peer_addr, cli.rdma_bench_mb, &cli.rdma)?;
         return Ok(());
     }
+    if let Some(bind_addr) = cli.dflash_worker.as_deref() {
+        #[cfg(not(feature = "qwen4exp"))]
+        {
+            let _ = bind_addr;
+            bail!("--dflash-worker requires --features qwen4exp");
+        }
+        #[cfg(feature = "qwen4exp")]
+        {
+            let spec = cli
+                .engines
+                .first()
+                .context("--dflash-worker missing --engine qwen4exp")?;
+            let drafter = load::open_qwen4_standalone_drafter(spec)?;
+            let mut worker_rdma = cli.rdma.clone();
+            if !spec.dflash_rdma_devices.is_empty() {
+                worker_rdma.devices = spec.dflash_rdma_devices.clone();
+            }
+            return rdma::run_dflash_worker_server(
+                bind_addr,
+                std::sync::Mutex::new(drafter),
+                &worker_rdma,
+            );
+        }
+    }
 
     let mut registry = RegistryBackend::new();
     let mut engine_map: HashMap<String, Arc<dyn Engine>> = HashMap::new();
     let mut default_model = String::new();
     for spec in &cli.engines {
-        let engine = load_engine(spec)?;
+        let engine = load::load_engine_with_rdma(spec, &cli.rdma)?;
         if default_model.is_empty() {
             default_model = spec.model_id.clone();
         }
@@ -689,5 +769,58 @@ mod tests {
         assert_eq!(cli.rdma_bench_client.as_deref(), Some("127.0.0.1:29320"));
         assert_eq!(cli.rdma_bench_mb, 128);
         assert!(cli.engines.is_empty());
+    }
+
+    #[test]
+    fn parse_args_wires_dflash_remote_rdma_device_and_worker() {
+        let remote_args: Vec<String> = [
+            "--rdma-device",
+            "rdma_en5",
+            "--engine",
+            "qwen4exp",
+            "--weights",
+            "/tmp/qwen4.gguf",
+            "--dflash-taps-from",
+            "/tmp/dflash/config.json",
+            "--dflash-remote",
+            "rlxrdma://127.0.0.1:18325",
+            "--dflash-rdma-device",
+            "rdma_en2",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let cli = parse_args(&remote_args).expect("remote dflash parse should succeed");
+        assert!(cli.dflash_worker.is_none());
+        assert_eq!(cli.rdma.devices, vec!["rdma_en5"]);
+        assert_eq!(
+            cli.engines[0].dflash_remote.as_deref(),
+            Some("rlxrdma://127.0.0.1:18325")
+        );
+        assert_eq!(cli.engines[0].dflash_rdma_devices, vec!["rdma_en2"]);
+
+        let worker_args: Vec<String> = [
+            "--dflash-worker",
+            "127.0.0.1:8325",
+            "--engine",
+            "qwen4exp",
+            "--weights",
+            "/tmp/qwen4.gguf",
+            "--dflash",
+            "/tmp/dflash",
+            "--device",
+            "metal",
+            "--cap",
+            "1536",
+            "--host-embed",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let wcli = parse_args(&worker_args).expect("dflash worker parse should succeed");
+        assert_eq!(wcli.dflash_worker.as_deref(), Some("127.0.0.1:8325"));
+        assert_eq!(wcli.engines.len(), 1);
+        assert_eq!(wcli.engines[0].cap, Some(1536));
+        assert!(wcli.engines[0].host_embed);
     }
 }

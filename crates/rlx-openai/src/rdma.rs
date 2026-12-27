@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const RLXRDMA1_MAGIC: &[u8; 8] = b"RLXRDMA1";
+pub const RLXRDMA2_MAGIC: &[u8; 8] = b"RLXRDMA2";
+pub const RLXDRAF1_MAGIC: &[u8; 8] = b"RLXDRAF1";
 
 pub const TB_PACKET: usize = 4096;
 pub const TB_RECV_RING_Q1: usize = 2048;
@@ -524,37 +526,49 @@ impl HandshakeResp {
     }
 }
 
-pub fn write_magic_value<W: Write>(w: &mut W, val: &Value) -> Result<()> {
+pub fn write_tagged_json<W: Write>(w: &mut W, magic: &[u8; 8], val: &Value) -> Result<()> {
     let body = serde_json::to_vec(val)?;
     let len_u32 = u32::try_from(body.len()).context("handshake JSON exceeds 4 GiB")?;
-    w.write_all(RLXRDMA1_MAGIC)?;
+    w.write_all(magic)?;
     w.write_all(&len_u32.to_le_bytes())?;
     w.write_all(&body)?;
     w.flush()?;
     Ok(())
 }
 
-pub fn read_magic_value<R: Read>(r: &mut R, prefetched_magic: Option<[u8; 8]>) -> Result<Value> {
+pub fn read_tagged_json<R: Read>(
+    r: &mut R,
+    expected_magic: &[u8; 8],
+    prefetched_magic: Option<[u8; 8]>,
+) -> Result<Value> {
     let magic = match prefetched_magic {
         Some(m) => m,
         None => {
             let mut m = [0u8; 8];
-            r.read_exact(&mut m).context("reading RLXRDMA1 magic")?;
+            r.read_exact(&mut m).context("reading tagged RDMA magic")?;
             m
         }
     };
-    if &magic != RLXRDMA1_MAGIC {
-        bail!("invalid RLXRDMA1 magic: {magic:?}");
+    if &magic != expected_magic {
+        bail!("invalid RDMA magic: expected {expected_magic:?}, got {magic:?}");
     }
     let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf).context("reading RLXRDMA1 frame length")?;
+    r.read_exact(&mut len_buf).context("reading tagged RDMA frame length")?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > 16 * 1024 * 1024 {
-        bail!("invalid RLXRDMA1 frame length: {len}");
+        bail!("invalid tagged RDMA frame length: {len}");
     }
     let mut body = vec![0u8; len];
-    r.read_exact(&mut body).context("reading RLXRDMA1 frame body")?;
-    serde_json::from_slice(&body).context("decoding RLXRDMA1 JSON")
+    r.read_exact(&mut body).context("reading tagged RDMA frame body")?;
+    serde_json::from_slice(&body).context("decoding tagged RDMA JSON")
+}
+
+pub fn write_magic_value<W: Write>(w: &mut W, val: &Value) -> Result<()> {
+    write_tagged_json(w, RLXRDMA1_MAGIC, val)
+}
+
+pub fn read_magic_value<R: Read>(r: &mut R, prefetched_magic: Option<[u8; 8]>) -> Result<Value> {
+    read_tagged_json(r, RLXRDMA1_MAGIC, prefetched_magic)
 }
 
 // ============================================================================
@@ -2684,6 +2698,9 @@ pub struct RdmaPushReceipt {
     pub rails: usize,
     pub bytes: usize,
     pub transfer_ms: f64,
+    pub import_ms: f64,
+    pub persistent_qp: bool,
+    pub qp_reused: bool,
 }
 
 impl RdmaPushReceipt {
@@ -2697,6 +2714,9 @@ impl RdmaPushReceipt {
             "rails": self.rails,
             "bytes": self.bytes,
             "transfer_ms": self.transfer_ms,
+            "import_ms": self.import_ms,
+            "persistent_qp": self.persistent_qp,
+            "qp_reused": self.qp_reused,
         })
     }
 
@@ -2710,7 +2730,526 @@ impl RdmaPushReceipt {
             rails: v.get("rails").and_then(Value::as_u64).unwrap_or(0) as usize,
             bytes: v.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize,
             transfer_ms: v.get("transfer_ms").and_then(Value::as_f64).unwrap_or(0.0),
+            import_ms: v.get("import_ms").and_then(Value::as_f64).unwrap_or(0.0),
+            persistent_qp: v.get("persistent_qp").and_then(Value::as_bool).unwrap_or(false),
+            qp_reused: v.get("qp_reused").and_then(Value::as_bool).unwrap_or(false),
         }
+    }
+}
+
+pub fn write_len_json<W: Write>(w: &mut W, val: &Value) -> Result<()> {
+    let body = serde_json::to_vec(val)?;
+    let len = u32::try_from(body.len()).context("frame exceeds 4 GiB")?;
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(&body)?;
+    w.flush()?;
+    Ok(())
+}
+
+pub fn read_len_json_opt<R: Read>(r: &mut R) -> Result<Option<Value>> {
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e).context("reading length-prefixed JSON header"),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > 16 * 1024 * 1024 {
+        bail!("invalid length-prefixed JSON frame length: {len}");
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).context("reading length-prefixed JSON body")?;
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
+pub const DRAF_OP_RESET: u8 = 1;
+pub const DRAF_OP_SKIP_PAST: u8 = 2;
+pub const DRAF_OP_INJECT_F16: u8 = 3;
+pub const DRAF_OP_PROPOSE: u8 = 4;
+pub const DRAF_OP_RECORD_HISTORY: u8 = 5;
+pub const DRAF_OP_NOTIFY_ACCEPTED: u8 = 6;
+pub const DRAF_OP_CLOSE: u8 = 255;
+pub const DRAF_FLAG_HAS_NOTIFY: u8 = 1;
+pub const DRAF_FLAG_CTRL_IN_PAYLOAD: u8 = 2;
+
+pub fn should_inline_draf_ctrl(ctrl_len: usize, slot_bytes: usize) -> bool {
+    32 + ctrl_len <= slot_bytes
+}
+
+pub fn encode_draf_propose_ctrl_and_flags(
+    pending_history: &[u32],
+    pending_notify: Option<(u32, u32)>,
+) -> (u8, u32, u32, Vec<u8>) {
+    let mut ctrl = Vec::with_capacity(pending_history.len() * 4);
+    for &tok in pending_history {
+        ctrl.extend_from_slice(&tok.to_le_bytes());
+    }
+    match pending_notify {
+        Some((drafted, accepted)) => (DRAF_FLAG_HAS_NOTIFY, drafted, accepted, ctrl),
+        None => (0, 0, 0, ctrl),
+    }
+}
+
+pub fn decode_u32_le_slice(bytes: &[u8]) -> Result<Vec<u32>> {
+    if !bytes.len().is_multiple_of(4) {
+        bail!("RLXDRAF1 u32 LE payload length {} not divisible by 4", bytes.len());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    for ch in bytes.chunks_exact(4) {
+        out.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+    }
+    Ok(out)
+}
+
+pub fn parse_rlxrdma_host_port(url: &str) -> Result<String> {
+    let trimmed = url.trim();
+    let rest = trimmed.strip_prefix("rlxrdma://").unwrap_or(trimmed);
+    let host_port = rest.split('/').next().unwrap_or("").trim();
+    if host_port.is_empty() || !host_port.contains(':') {
+        bail!("invalid rlxrdma target {url:?} (expected rlxrdma://HOST:PORT)");
+    }
+    Ok(host_port.to_owned())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrafRpcHeader {
+    pub op: u8,
+    pub flags: u8,
+    pub arg1: u32,
+    pub arg2: u32,
+    pub ctrl_len: u32,
+    pub arg0: u64,
+    pub rdma_bytes: u64,
+}
+
+impl DrafRpcHeader {
+    pub fn encode(&self) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[0] = self.op;
+        b[1] = self.flags;
+        b[4..8].copy_from_slice(&self.arg1.to_le_bytes());
+        b[8..12].copy_from_slice(&self.arg2.to_le_bytes());
+        b[12..16].copy_from_slice(&self.ctrl_len.to_le_bytes());
+        b[16..24].copy_from_slice(&self.arg0.to_le_bytes());
+        b[24..32].copy_from_slice(&self.rdma_bytes.to_le_bytes());
+        b
+    }
+
+    pub fn decode(b: &[u8; 32]) -> Self {
+        Self {
+            op: b[0],
+            flags: b[1],
+            arg1: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            arg2: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            ctrl_len: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            arg0: u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            rdma_bytes: u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrafRpcReply {
+    pub status: u8,
+    pub count: u32,
+    pub n_past: u64,
+    pub worker_inject_us: u32,
+    pub worker_draft_us: u32,
+}
+
+impl DrafRpcReply {
+    pub fn default_ok() -> Self {
+        Self {
+            status: 0,
+            count: 0,
+            n_past: 0,
+            worker_inject_us: 0,
+            worker_draft_us: 0,
+        }
+    }
+
+    pub fn encode(&self) -> [u8; 24] {
+        let mut b = [0u8; 24];
+        b[0] = self.status;
+        b[4..8].copy_from_slice(&self.count.to_le_bytes());
+        b[8..16].copy_from_slice(&self.n_past.to_le_bytes());
+        b[16..20].copy_from_slice(&self.worker_inject_us.to_le_bytes());
+        b[20..24].copy_from_slice(&self.worker_draft_us.to_le_bytes());
+        b
+    }
+
+    pub fn decode(b: &[u8; 24]) -> Self {
+        Self {
+            status: b[0],
+            count: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            n_past: u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            worker_inject_us: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+            worker_draft_us: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
+        }
+    }
+}
+
+pub struct PersistentRdmaClient {
+    _lib: Arc<VerbsLib>,
+    eps: Vec<RdmaEndpoint>,
+    peer_rails: Vec<HandshakeRail>,
+    stream: TcpStream,
+    uc_write: bool,
+    slot_bytes: usize,
+    chunk_kb: usize,
+    op_count: u64,
+}
+
+impl PersistentRdmaClient {
+    pub fn connect_with_magic(
+        host_port: &str,
+        magic: &[u8; 8],
+        op: &str,
+        model: &str,
+        cfg: &RdmaConfig,
+    ) -> Result<Self> {
+        let mut stream = TcpStream::connect(host_port)
+            .with_context(|| format!("connecting persistent RDMA stream to {host_port}"))?;
+        stream.set_nodelay(true)?;
+
+        let uc_write = cfg.qp_mode == RdmaQpMode::Rc || UcTransportMode::from_env().resolve_uc_write();
+        let slot_kb = env_uc_slot_kb();
+        let slot_bytes = slot_kb * 1024;
+        let qps_per_dev = resolve_qps_per_dev(cfg);
+        let mr_data_bytes = mr_data_bytes_for_qps(qps_per_dev);
+        let (lib, eps) = open_rail_endpoints(
+            cfg,
+            qps_per_dev,
+            None,
+            2048,
+            ACK_RECV_COUNT.max(64),
+            mr_data_bytes,
+        )?;
+        let req = HandshakeReq {
+            op: op.to_owned(),
+            model: model.to_owned(),
+            meta_json: "{}".to_owned(),
+            total_bytes: 0,
+            iters: 1,
+            qps_per_dev,
+            uc_write,
+            slot_kb,
+            rails: eps.iter().map(RdmaEndpoint::handshake_info).collect(),
+        };
+        write_tagged_json(&mut stream, magic, &req.to_json())?;
+
+        let resp_val = read_tagged_json(&mut stream, magic, None)?;
+        let resp = HandshakeResp::from_json(&resp_val)?;
+        if !resp.ok {
+            bail!("RDMA persistent handshake rejected: {}", resp.error);
+        }
+        if resp.rails.len() != eps.len() {
+            bail!(
+                "RDMA server returned {} rails, client configured {}",
+                resp.rails.len(),
+                eps.len()
+            );
+        }
+        for (ep, peer) in eps.iter().zip(resp.rails.iter()) {
+            ep.connect(peer)?;
+        }
+        arm_client_ack_recvs(&eps)?;
+        sync_tcp_ready_client(&mut stream)?;
+
+        Ok(Self {
+            _lib: lib,
+            eps,
+            peer_rails: resp.rails,
+            stream,
+            uc_write,
+            slot_bytes,
+            chunk_kb: cfg.chunk_kb,
+            op_count: 0,
+        })
+    }
+
+    pub fn rails(&self) -> usize {
+        self.eps.len()
+    }
+
+    pub fn send_push(
+        &mut self,
+        model: &str,
+        meta_json: &str,
+        payload: &[u8],
+    ) -> Result<RdmaPushReceipt> {
+        let reused = self.op_count > 0;
+        self.op_count += 1;
+
+        let hdr = json!({
+            "op": "push",
+            "model": model,
+            "meta_json": meta_json,
+            "total_bytes": payload.len(),
+        });
+        write_len_json(&mut self.stream, &hdr)?;
+
+        let t0 = Instant::now();
+        transfer_client_stripes(
+            &mut self.eps,
+            &self.peer_rails,
+            payload,
+            self.chunk_kb,
+            self.uc_write,
+            self.slot_bytes,
+        )?;
+        let transfer_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let rval = read_len_json_opt(&mut self.stream)?
+            .context("EOF waiting for persistent RDMA push receipt")?;
+        let mut receipt = RdmaPushReceipt::from_json(&rval);
+        if receipt.transfer_ms <= 0.0 {
+            receipt.transfer_ms = (transfer_ms * 100.0).round() / 100.0;
+        }
+        receipt.persistent_qp = true;
+        receipt.qp_reused = reused;
+        Ok(receipt)
+    }
+
+    pub fn send_draf_rpc(
+        &mut self,
+        op: u8,
+        flags: u8,
+        arg0: u64,
+        arg1: u32,
+        arg2: u32,
+        small_ctrl: &[u8],
+        rdma_payload: &[u8],
+    ) -> Result<(DrafRpcReply, Vec<u32>, f64)> {
+        if !self.uc_write {
+            return self.send_draf_rpc_uc_inband(
+                op,
+                flags,
+                arg0,
+                arg1,
+                arg2,
+                small_ctrl,
+                rdma_payload,
+            );
+        }
+        self.op_count += 1;
+        let hdr = DrafRpcHeader {
+            op,
+            flags,
+            arg1,
+            arg2,
+            ctrl_len: u32::try_from(small_ctrl.len()).context("ctrl_len exceeds u32")?,
+            arg0,
+            rdma_bytes: rdma_payload.len() as u64,
+        };
+        self.stream.write_all(&hdr.encode())?;
+        if !small_ctrl.is_empty() {
+            self.stream.write_all(small_ctrl)?;
+        }
+        self.stream.flush()?;
+
+        let mut rdma_us = 0.0f64;
+        if !rdma_payload.is_empty() {
+            let t0 = Instant::now();
+            transfer_client_stripes(
+                &mut self.eps,
+                &self.peer_rails,
+                rdma_payload,
+                self.chunk_kb,
+                self.uc_write,
+                self.slot_bytes,
+            )?;
+            rdma_us = t0.elapsed().as_secs_f64() * 1e6;
+        }
+
+        let mut rep_buf = [0u8; 24];
+        self.stream
+            .read_exact(&mut rep_buf)
+            .context("reading RLXDRAF1 reply header")?;
+        let rep = DrafRpcReply::decode(&rep_buf);
+        if rep.status != 0 {
+            let err_len = (rep.count as usize).min(64 * 1024);
+            let mut err_bytes = vec![0u8; err_len];
+            if err_len > 0 {
+                let _ = self.stream.read_exact(&mut err_bytes);
+            }
+            let msg = String::from_utf8_lossy(&err_bytes);
+            bail!("RLXDRAF1 remote op={op} failed (status={}): {msg}", rep.status);
+        }
+        let tok_count = rep.count as usize;
+        let mut tokens = Vec::with_capacity(tok_count);
+        if tok_count > 0 {
+            let mut raw = vec![0u8; tok_count * 4];
+            self.stream
+                .read_exact(&mut raw)
+                .context("reading RLXDRAF1 token payload")?;
+            for ch in raw.chunks_exact(4) {
+                tokens.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+        }
+        Ok((rep, tokens, rdma_us))
+    }
+
+    fn send_draf_rpc_uc_inband(
+        &mut self,
+        op: u8,
+        flags: u8,
+        arg0: u64,
+        arg1: u32,
+        arg2: u32,
+        small_ctrl: &[u8],
+        rdma_payload: &[u8],
+    ) -> Result<(DrafRpcReply, Vec<u32>, f64)> {
+        self.op_count += 1;
+        let inline_ctrl = should_inline_draf_ctrl(small_ctrl.len(), self.slot_bytes);
+        let hdr_flags = if inline_ctrl {
+            flags & !DRAF_FLAG_CTRL_IN_PAYLOAD
+        } else {
+            flags | DRAF_FLAG_CTRL_IN_PAYLOAD
+        };
+        let total_stream_bytes = if inline_ctrl {
+            rdma_payload.len() as u64
+        } else {
+            (small_ctrl.len() + rdma_payload.len()) as u64
+        };
+        let hdr = DrafRpcHeader {
+            op,
+            flags: hdr_flags,
+            arg1,
+            arg2,
+            ctrl_len: u32::try_from(small_ctrl.len()).context("ctrl_len exceeds u32")?,
+            arg0,
+            rdma_bytes: total_stream_bytes,
+        };
+        let ctrl_pkt_len = if inline_ctrl { 32 + small_ctrl.len() } else { 32 };
+        {
+            let ep = &mut self.eps[0];
+            let mr = ep.mr.as_mut().context("missing RLXDRAF1 client MR")?;
+            if ctrl_pkt_len > ep.mr_data_bytes {
+                bail!("RLXDRAF1 ctrl_pkt_len {ctrl_pkt_len} > mr_data_bytes");
+            }
+            let buf = mr.buf.as_mut_slice();
+            buf[..32].copy_from_slice(&hdr.encode());
+            if inline_ctrl && !small_ctrl.is_empty() {
+                buf[32..32 + small_ctrl.len()].copy_from_slice(small_ctrl);
+            }
+            let mut sge = IbvSge {
+                addr: mr.buf.as_ptr_u64(),
+                length: ctrl_pkt_len as u32,
+                lkey: mr.lkey,
+            };
+            let mut wr = IbvSendWr {
+                wr_id: self.op_count,
+                next: ptr::null_mut(),
+                sg_list: &mut sge as *mut IbvSge,
+                num_sge: 1,
+                opcode: IBV_WR_SEND,
+                send_flags: IBV_SEND_SIGNALED,
+                ..IbvSendWr::default()
+            };
+            let mut bad: *mut IbvSendWr = ptr::null_mut();
+            let rc = unsafe { ep.lib.post_send(ep.qp, &mut wr, &mut bad) };
+            if rc != 0 {
+                let os = std::io::Error::last_os_error();
+                bail!("RLXDRAF1 client ibv_post_send(ctrl op={op}) failed rc={rc} os={os}");
+            }
+            let mut pending = 1usize;
+            drain_send_cq_all(ep, &mut pending)?;
+        }
+
+        if op == DRAF_OP_CLOSE {
+            return Ok((DrafRpcReply::default_ok(), Vec::new(), 0.0));
+        }
+
+        let mut rdma_us = 0.0f64;
+        if total_stream_bytes > 0 {
+            let t0 = Instant::now();
+            if inline_ctrl {
+                transfer_client_stripes(
+                    &mut self.eps,
+                    &self.peer_rails,
+                    rdma_payload,
+                    self.chunk_kb,
+                    self.uc_write,
+                    self.slot_bytes,
+                )?;
+            } else {
+                let mut combined = Vec::with_capacity(small_ctrl.len() + rdma_payload.len());
+                combined.extend_from_slice(small_ctrl);
+                combined.extend_from_slice(rdma_payload);
+                transfer_client_stripes(
+                    &mut self.eps,
+                    &self.peer_rails,
+                    &combined,
+                    self.chunk_kb,
+                    self.uc_write,
+                    self.slot_bytes,
+                )?;
+            }
+            rdma_us = t0.elapsed().as_secs_f64() * 1e6;
+        }
+
+        let mut wc_rx = [IbvWc::default(); 4];
+        let ep = &mut self.eps[0];
+        let (slot, blen) = loop {
+            let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 4, wc_rx.as_mut_ptr()) };
+            if n < 0 {
+                bail!("RLXDRAF1 client ibv_poll_cq(reply) failed rc={n}");
+            }
+            if n > 0 {
+                let item = wc_rx[0];
+                let blen = item.byte_len as usize;
+                let ok_status = item.status == IBV_WC_SUCCESS
+                    || (item.status == IBV_WC_LOC_LEN_ERR && blen == ACK_SLOT_BYTES);
+                if !ok_status {
+                    bail!(
+                        "RLXDRAF1 client reply CQE error status={} byte_len={} vendor_err={}",
+                        item.status,
+                        item.byte_len,
+                        item.vendor_err
+                    );
+                }
+                let slot = item.wr_id as usize;
+                if slot >= ACK_RECV_COUNT || blen < 24 || blen > ACK_SLOT_BYTES {
+                    bail!("invalid RLXDRAF1 reply slot={slot} byte_len={blen}");
+                }
+                break (slot, blen);
+            }
+            std::hint::spin_loop();
+        };
+
+        let (rep, err_bytes, tok_bytes) = {
+            let mr = ep.mr.as_ref().context("missing RLXDRAF1 client MR")?;
+            let off = ep.ack_region_offset + slot * ACK_SLOT_BYTES;
+            let raw = unsafe { std::slice::from_raw_parts(mr.buf.ptr.add(off), blen) };
+            let mut rep_hdr = [0u8; 24];
+            rep_hdr.copy_from_slice(&raw[..24]);
+            let rep = DrafRpcReply::decode(&rep_hdr);
+            if rep.status != 0 {
+                let err_len = (rep.count as usize).min(blen - 24);
+                (rep, raw[24..24 + err_len].to_vec(), Vec::new())
+            } else {
+                let tok_bytes_len = (rep.count as usize).saturating_mul(4);
+                if 24 + tok_bytes_len > blen {
+                    bail!(
+                        "RLXDRAF1 truncated token reply: need {} got {blen}",
+                        24 + tok_bytes_len
+                    );
+                }
+                (rep, Vec::new(), raw[24..24 + tok_bytes_len].to_vec())
+            }
+        };
+        ep.post_ack_recv_slots(&[slot])?;
+
+        if rep.status != 0 {
+            let msg = String::from_utf8_lossy(&err_bytes);
+            bail!("RLXDRAF1 remote op={op} failed (status={}): {msg}", rep.status);
+        }
+        let mut tokens = Vec::with_capacity(rep.count as usize);
+        for ch in tok_bytes.chunks_exact(4) {
+            tokens.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+        }
+        Ok((rep, tokens, rdma_us))
     }
 }
 
@@ -2809,6 +3348,15 @@ fn setup_server_endpoints(
     req: &HandshakeReq,
     cfg: &RdmaConfig,
 ) -> Result<(Arc<VerbsLib>, Vec<RdmaEndpoint>, usize)> {
+    setup_server_endpoints_with_magic(stream, req, cfg, RLXRDMA1_MAGIC)
+}
+
+fn setup_server_endpoints_with_magic(
+    stream: &mut TcpStream,
+    req: &HandshakeReq,
+    cfg: &RdmaConfig,
+    magic: &[u8; 8],
+) -> Result<(Arc<VerbsLib>, Vec<RdmaEndpoint>, usize)> {
     let slot_bytes = req.slot_kb * 1024;
     let mr_data_bytes = mr_data_bytes_for_qps(req.qps_per_dev);
     let target_recv_wr = if req.uc_write {
@@ -2832,7 +3380,7 @@ fn setup_server_endpoints(
                 error: format!("{e:#}"),
                 rails: Vec::new(),
             };
-            let _ = write_magic_value(stream, &err_resp.to_json());
+            let _ = write_tagged_json(stream, magic, &err_resp.to_json());
             return Err(e);
         }
     };
@@ -2843,7 +3391,7 @@ fn setup_server_endpoints(
             error: msg.clone(),
             rails: Vec::new(),
         };
-        let _ = write_magic_value(stream, &err_resp.to_json());
+        let _ = write_tagged_json(stream, magic, &err_resp.to_json());
         bail!("{msg}");
     }
     for (ep, peer) in eps.iter().zip(req.rails.iter()) {
@@ -2853,7 +3401,7 @@ fn setup_server_endpoints(
                 error: format!("{e:#}"),
                 rails: Vec::new(),
             };
-            let _ = write_magic_value(stream, &err_resp.to_json());
+            let _ = write_tagged_json(stream, magic, &err_resp.to_json());
             return Err(e);
         }
     }
@@ -2863,7 +3411,7 @@ fn setup_server_endpoints(
             error: format!("{e:#}"),
             rails: Vec::new(),
         };
-        let _ = write_magic_value(stream, &err_resp.to_json());
+        let _ = write_tagged_json(stream, magic, &err_resp.to_json());
         return Err(e);
     }
     let resp = HandshakeResp {
@@ -2871,8 +3419,344 @@ fn setup_server_endpoints(
         error: String::new(),
         rails: eps.iter().map(RdmaEndpoint::handshake_info).collect(),
     };
-    write_magic_value(stream, &resp.to_json())?;
+    write_tagged_json(stream, magic, &resp.to_json())?;
     Ok((lib, eps, slot_bytes))
+}
+
+pub struct PersistentRdmaServerSession {
+    pub req: HandshakeReq,
+    _lib: Arc<VerbsLib>,
+    eps: Vec<RdmaEndpoint>,
+    pub slot_bytes: usize,
+}
+
+impl PersistentRdmaServerSession {
+    pub fn rails(&self) -> usize {
+        self.eps.len()
+    }
+    pub fn accept(
+        stream: &mut TcpStream,
+        magic: &[u8; 8],
+        prefetched_magic: Option<[u8; 8]>,
+        cfg: &RdmaConfig,
+    ) -> Result<Self> {
+        let _ = stream.set_nodelay(true);
+        let req_val = read_tagged_json(stream, magic, prefetched_magic)?;
+        let req = HandshakeReq::from_json(&req_val)?;
+        let (lib, eps, slot_bytes) = setup_server_endpoints_with_magic(stream, &req, cfg, magic)?;
+        sync_tcp_ready_server(stream)?;
+        Ok(Self {
+            req,
+            _lib: lib,
+            eps,
+            slot_bytes,
+        })
+    }
+
+    pub fn recv_push_header(&mut self, stream: &mut TcpStream) -> Result<Option<(String, String, usize)>> {
+        let Some(hdr) = read_len_json_opt(stream)? else {
+            return Ok(None);
+        };
+        let op = hdr.get("op").and_then(Value::as_str).unwrap_or("push");
+        if op == "close" {
+            return Ok(None);
+        }
+        let model = hdr.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
+        let meta_json = hdr.get("meta_json").and_then(Value::as_str).unwrap_or("{}").to_owned();
+        let total_bytes = hdr
+            .get("total_bytes")
+            .and_then(Value::as_u64)
+            .context("persistent push header missing total_bytes")? as usize;
+        Ok(Some((model, meta_json, total_bytes)))
+    }
+
+    pub fn recv_rdma_payload(&mut self, total_bytes: usize) -> Result<(Vec<u8>, f64)> {
+        let mut payload = vec![0u8; total_bytes];
+        let t0 = Instant::now();
+        transfer_server_stripes_into(&mut self.eps, &mut payload, self.req.uc_write, self.slot_bytes)?;
+        let transfer_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok((payload, transfer_ms))
+    }
+}
+
+pub fn serve_draf_worker_session<F>(
+    stream: &mut TcpStream,
+    prefetched_magic: Option<[u8; 8]>,
+    cfg: &RdmaConfig,
+    mut on_rpc: F,
+) -> Result<()>
+where
+    F: FnMut(u8, u8, u64, u32, u32, &[u8], &[u8]) -> Result<(u64, Vec<u32>, u32, u32)>,
+{
+    let mut sess = PersistentRdmaServerSession::accept(stream, RLXDRAF1_MAGIC, prefetched_magic, cfg)?;
+    if !sess.req.uc_write {
+        return serve_draf_worker_session_uc_inband(stream, &mut sess, on_rpc);
+    }
+    let mut hdr_buf = [0u8; 32];
+    loop {
+        match stream.read_exact(&mut hdr_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e).context("reading RLXDRAF1 RPC header"),
+        }
+        let hdr = DrafRpcHeader::decode(&hdr_buf);
+        if hdr.op == DRAF_OP_CLOSE {
+            return Ok(());
+        }
+        let ctrl_len = hdr.ctrl_len as usize;
+        if ctrl_len > 16 * 1024 * 1024 {
+            bail!("RLXDRAF1 ctrl_len too large: {ctrl_len}");
+        }
+        let mut ctrl = vec![0u8; ctrl_len];
+        if ctrl_len > 0 {
+            stream.read_exact(&mut ctrl).context("reading RLXDRAF1 ctrl payload")?;
+        }
+        let rdma_payload = if hdr.rdma_bytes > 0 {
+            let (buf, _) = sess.recv_rdma_payload(hdr.rdma_bytes as usize)?;
+            buf
+        } else {
+            Vec::new()
+        };
+        match on_rpc(
+            hdr.op,
+            hdr.flags,
+            hdr.arg0,
+            hdr.arg1,
+            hdr.arg2,
+            &ctrl,
+            &rdma_payload,
+        ) {
+            Ok((n_past, tokens, inj_us, draft_us)) => {
+                let rep = DrafRpcReply {
+                    status: 0,
+                    count: tokens.len() as u32,
+                    n_past,
+                    worker_inject_us: inj_us,
+                    worker_draft_us: draft_us,
+                };
+                stream.write_all(&rep.encode())?;
+                if !tokens.is_empty() {
+                    let mut out = Vec::with_capacity(tokens.len() * 4);
+                    for tok in tokens {
+                        out.extend_from_slice(&tok.to_le_bytes());
+                    }
+                    stream.write_all(&out)?;
+                }
+                stream.flush()?;
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let msg_bytes = &msg.as_bytes()[..msg.len().min(4096)];
+                let rep = DrafRpcReply {
+                    status: 1,
+                    count: msg_bytes.len() as u32,
+                    n_past: 0,
+                    worker_inject_us: 0,
+                    worker_draft_us: 0,
+                };
+                stream.write_all(&rep.encode())?;
+                stream.write_all(msg_bytes)?;
+                stream.flush()?;
+            }
+        }
+    }
+}
+
+fn serve_draf_worker_session_uc_inband<F>(
+    stream: &mut TcpStream,
+    sess: &mut PersistentRdmaServerSession,
+    mut on_rpc: F,
+) -> Result<()>
+where
+    F: FnMut(u8, u8, u64, u32, u32, &[u8], &[u8]) -> Result<(u64, Vec<u32>, u32, u32)>,
+{
+    let _ = stream.set_nonblocking(true);
+    let slot_bytes = sess.slot_bytes;
+    let usable_recv_wr = sess.eps[0]
+        .max_recv_wr
+        .min(sess.eps[0].mr_data_bytes / slot_bytes.max(TB_PACKET));
+    let mut wc_rx = [IbvWc::default(); 4];
+    let mut refill_sges = Vec::with_capacity(1);
+    let mut refill_wrs = Vec::with_capacity(1);
+    let mut eof_probe = [0u8; 1];
+
+    loop {
+        let mut spins = 0u32;
+        let (slot, blen) = loop {
+            let n = unsafe {
+                sess.eps[0]
+                    .lib
+                    .poll_cq(sess.eps[0].recv_cq, 4, wc_rx.as_mut_ptr())
+            };
+            if n < 0 {
+                bail!("RLXDRAF1 server ibv_poll_cq(ctrl) failed rc={n}");
+            }
+            if n > 0 {
+                let item = wc_rx[0];
+                let blen = item.byte_len as usize;
+                let valid = item.status == IBV_WC_SUCCESS
+                    || (item.status == IBV_WC_LOC_LEN_ERR
+                        && (blen == slot_bytes || blen == TB_PACKET));
+                if !valid {
+                    bail!(
+                        "RLXDRAF1 server ctrl CQE error status={} byte_len={} vendor_err={}",
+                        item.status,
+                        item.byte_len,
+                        item.vendor_err
+                    );
+                }
+                let slot = item.wr_id as usize;
+                if slot >= usable_recv_wr || blen < 32 || blen > slot_bytes {
+                    bail!(
+                        "invalid RLXDRAF1 server ctrl slot={slot} byte_len={blen} (usable={usable_recv_wr}, slot_bytes={slot_bytes})"
+                    );
+                }
+                break (slot, blen);
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 0xFFFF) == 0 {
+                match stream.read(&mut eof_probe) {
+                    Ok(0) => return Ok(()),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => return Ok(()),
+                }
+            }
+            std::hint::spin_loop();
+        };
+
+        let (hdr, inline_ctrl) = {
+            let ep = &sess.eps[0];
+            let mr = ep.mr.as_ref().context("missing RLXDRAF1 server RX MR")?;
+            let off = slot * slot_bytes;
+            let raw = unsafe { std::slice::from_raw_parts(mr.buf.ptr.add(off), blen) };
+            let mut hdr_buf = [0u8; 32];
+            hdr_buf.copy_from_slice(&raw[..32]);
+            let hdr = DrafRpcHeader::decode(&hdr_buf);
+            let ctrl_len = hdr.ctrl_len as usize;
+            if ctrl_len > 16 * 1024 * 1024 {
+                bail!("RLXDRAF1 ctrl_len too large: {ctrl_len}");
+            }
+            let inline = if (hdr.flags & DRAF_FLAG_CTRL_IN_PAYLOAD) == 0 && ctrl_len > 0 {
+                if 32 + ctrl_len > blen {
+                    bail!(
+                        "RLXDRAF1 truncated inline ctrl: need {} got {blen}",
+                        32 + ctrl_len
+                    );
+                }
+                raw[32..32 + ctrl_len].to_vec()
+            } else {
+                Vec::new()
+            };
+            (hdr, inline)
+        };
+        sess.eps[0].post_uc_recv_slots_reusable(
+            &[slot],
+            slot_bytes,
+            &mut refill_sges,
+            &mut refill_wrs,
+        )?;
+
+        if hdr.op == DRAF_OP_CLOSE {
+            return Ok(());
+        }
+
+        let ctrl_in_payload = (hdr.flags & DRAF_FLAG_CTRL_IN_PAYLOAD) != 0;
+        let ctrl_len = hdr.ctrl_len as usize;
+        let (ctrl, rdma_payload) = if hdr.rdma_bytes > 0 {
+            let (buf, _) = sess.recv_rdma_payload(hdr.rdma_bytes as usize)?;
+            if ctrl_in_payload {
+                if ctrl_len > buf.len() {
+                    bail!(
+                        "RLXDRAF1 payload smaller than ctrl_len: {} < {ctrl_len}",
+                        buf.len()
+                    );
+                }
+                (buf[..ctrl_len].to_vec(), buf[ctrl_len..].to_vec())
+            } else {
+                (inline_ctrl, buf)
+            }
+        } else {
+            (inline_ctrl, Vec::new())
+        };
+
+        let mut reply_bytes = match on_rpc(
+            hdr.op,
+            hdr.flags & !DRAF_FLAG_CTRL_IN_PAYLOAD,
+            hdr.arg0,
+            hdr.arg1,
+            hdr.arg2,
+            &ctrl,
+            &rdma_payload,
+        ) {
+            Ok((n_past, tokens, inj_us, draft_us)) => {
+                let rep = DrafRpcReply {
+                    status: 0,
+                    count: tokens.len() as u32,
+                    n_past,
+                    worker_inject_us: inj_us,
+                    worker_draft_us: draft_us,
+                };
+                let mut out = Vec::with_capacity(24 + tokens.len() * 4);
+                out.extend_from_slice(&rep.encode());
+                for tok in tokens {
+                    out.extend_from_slice(&tok.to_le_bytes());
+                }
+                out
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let max_err = ACK_SLOT_BYTES.saturating_sub(24);
+                let msg_bytes = &msg.as_bytes()[..msg.len().min(max_err)];
+                let rep = DrafRpcReply {
+                    status: 1,
+                    count: msg_bytes.len() as u32,
+                    n_past: 0,
+                    worker_inject_us: 0,
+                    worker_draft_us: 0,
+                };
+                let mut out = Vec::with_capacity(24 + msg_bytes.len());
+                out.extend_from_slice(&rep.encode());
+                out.extend_from_slice(msg_bytes);
+                out
+            }
+        };
+        if reply_bytes.len() > ACK_SLOT_BYTES {
+            reply_bytes.truncate(ACK_SLOT_BYTES);
+        }
+
+        let ep = &sess.eps[0];
+        let mr = ep.mr.as_ref().context("missing RLXDRAF1 server ack TX MR")?;
+        unsafe {
+            ptr::copy_nonoverlapping(
+                reply_bytes.as_ptr(),
+                mr.buf.ptr.add(ep.ack_region_offset),
+                reply_bytes.len(),
+            );
+        }
+        let mut sge = IbvSge {
+            addr: mr.buf.as_ptr_u64() + ep.ack_region_offset as u64,
+            length: reply_bytes.len() as u32,
+            lkey: mr.lkey,
+        };
+        let mut wr = IbvSendWr {
+            wr_id: 0,
+            next: ptr::null_mut(),
+            sg_list: &mut sge as *mut IbvSge,
+            num_sge: 1,
+            opcode: IBV_WR_SEND,
+            send_flags: IBV_SEND_SIGNALED,
+            ..IbvSendWr::default()
+        };
+        let mut bad: *mut IbvSendWr = ptr::null_mut();
+        let rc = unsafe { ep.lib.post_send(ep.qp, &mut wr, &mut bad) };
+        if rc != 0 {
+            let os = std::io::Error::last_os_error();
+            bail!("RLXDRAF1 server ibv_post_send(reply) failed rc={rc} os={os}");
+        }
+        let mut pending = 1usize;
+        drain_send_cq_all(ep, &mut pending)?;
+    }
 }
 
 pub fn receive_rdma_request(
@@ -2900,12 +3784,7 @@ pub fn receive_rdma_request(
 }
 
 pub fn write_push_receipt<W: Write>(w: &mut W, receipt: &RdmaPushReceipt) -> Result<()> {
-    let body = serde_json::to_vec(&receipt.to_json())?;
-    let len = u32::try_from(body.len())?;
-    w.write_all(&len.to_le_bytes())?;
-    w.write_all(&body)?;
-    w.flush()?;
-    Ok(())
+    write_len_json(w, &receipt.to_json())
 }
 
 // ============================================================================
@@ -3266,6 +4145,280 @@ pub fn probe_rdma_devices(cfg: &RdmaConfig) -> Result<BTreeMap<String, String>> 
     Ok(out)
 }
 
+#[cfg(feature = "qwen4exp")]
+pub struct RdmaRemoteDflashClient {
+    peer_addr: String,
+    client: PersistentRdmaClient,
+    n_past: usize,
+    pending_history: Vec<u32>,
+    pending_notify: Option<(u32, u32)>,
+    req_inject_calls: usize,
+    req_propose_calls: usize,
+    req_wire_bytes: u64,
+    req_rdma_us: f64,
+    req_rpc_us: f64,
+    req_worker_inject_us: u64,
+    req_worker_draft_us: u64,
+}
+
+#[cfg(feature = "qwen4exp")]
+impl RdmaRemoteDflashClient {
+    pub fn connect(url: &str, cfg: &RdmaConfig) -> Result<Self> {
+        let peer_addr = parse_rlxrdma_host_port(url)?;
+        let client = PersistentRdmaClient::connect_with_magic(
+            &peer_addr,
+            RLXDRAF1_MAGIC,
+            "dflash_rpc",
+            "qwen4exp",
+            cfg,
+        )?;
+        eprintln!(
+            "[rlx-dflash-remote] connected persistent RLXDRAF1 session to {peer_addr} (rails={})",
+            client.rails()
+        );
+        Ok(Self {
+            peer_addr,
+            client,
+            n_past: 0,
+            pending_history: Vec::new(),
+            pending_notify: None,
+            req_inject_calls: 0,
+            req_propose_calls: 0,
+            req_wire_bytes: 0,
+            req_rdma_us: 0.0,
+            req_rpc_us: 0.0,
+            req_worker_inject_us: 0,
+            req_worker_draft_us: 0,
+        })
+    }
+
+    fn clear_req_counters(&mut self) {
+        self.req_inject_calls = 0;
+        self.req_propose_calls = 0;
+        self.req_wire_bytes = 0;
+        self.req_rdma_us = 0.0;
+        self.req_rpc_us = 0.0;
+        self.req_worker_inject_us = 0;
+        self.req_worker_draft_us = 0;
+    }
+
+    fn flush_pending_control(&mut self) -> Result<()> {
+        if let Some((drafted, accepted)) = self.pending_notify.take() {
+            let t0 = Instant::now();
+            let (rep, _, _) =
+                self.client
+                    .send_draf_rpc(DRAF_OP_NOTIFY_ACCEPTED, 0, 0, drafted, accepted, &[], &[])?;
+            self.n_past = rep.n_past as usize;
+            self.req_rpc_us += t0.elapsed().as_secs_f64() * 1e6;
+        }
+        if !self.pending_history.is_empty() {
+            let toks = std::mem::take(&mut self.pending_history);
+            let (_, _, _, ctrl) = encode_draf_propose_ctrl_and_flags(&toks, None);
+            let t0 = Instant::now();
+            let (rep, _, _) =
+                self.client
+                    .send_draf_rpc(DRAF_OP_RECORD_HISTORY, 0, 0, 0, 0, &ctrl, &[])?;
+            self.n_past = rep.n_past as usize;
+            self.req_rpc_us += t0.elapsed().as_secs_f64() * 1e6;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "qwen4exp")]
+impl Drop for RdmaRemoteDflashClient {
+    fn drop(&mut self) {
+        let _ = self
+            .client
+            .send_draf_rpc(DRAF_OP_CLOSE, 0, 0, 0, 0, &[], &[]);
+    }
+}
+
+#[cfg(feature = "qwen4exp")]
+impl rlx_qwen4exp::dflash::RemoteDflashBackend for RdmaRemoteDflashClient {
+    fn n_past(&self) -> usize {
+        self.n_past
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.pending_history.clear();
+        self.pending_notify = None;
+        self.clear_req_counters();
+        let (rep, _, _) = self
+            .client
+            .send_draf_rpc(DRAF_OP_RESET, 0, 0, 0, 0, &[], &[])?;
+        self.n_past = rep.n_past as usize;
+        Ok(())
+    }
+
+    fn skip_past(&mut self, n: usize) -> Result<()> {
+        self.flush_pending_control()?;
+        let t0 = Instant::now();
+        let (rep, _, _) =
+            self.client
+                .send_draf_rpc(DRAF_OP_SKIP_PAST, 0, n as u64, 0, 0, &[], &[])?;
+        self.n_past = rep.n_past as usize;
+        self.req_rpc_us += t0.elapsed().as_secs_f64() * 1e6;
+        Ok(())
+    }
+
+    fn inject_f16(&mut self, rows: usize, tap_dim: usize, f16_bytes: &[u8]) -> Result<()> {
+        if rows == 0 || f16_bytes.is_empty() {
+            return Ok(());
+        }
+        self.flush_pending_control()?;
+        let t0 = Instant::now();
+        let (rep, _, rdma_us) = self.client.send_draf_rpc(
+            DRAF_OP_INJECT_F16,
+            0,
+            0,
+            rows as u32,
+            tap_dim as u32,
+            &[],
+            f16_bytes,
+        )?;
+        self.n_past = rep.n_past as usize;
+        self.req_inject_calls += 1;
+        self.req_wire_bytes += f16_bytes.len() as u64;
+        self.req_rdma_us += rdma_us;
+        self.req_rpc_us += t0.elapsed().as_secs_f64() * 1e6;
+        self.req_worker_inject_us += rep.worker_inject_us as u64;
+        Ok(())
+    }
+
+    fn propose(&mut self, anchor: u32) -> Result<Vec<u32>> {
+        let hist = std::mem::take(&mut self.pending_history);
+        let notify = self.pending_notify.take();
+        let (flags, arg1, arg2, ctrl) = encode_draf_propose_ctrl_and_flags(&hist, notify);
+        let t0 = Instant::now();
+        let (rep, tokens, _) = self.client.send_draf_rpc(
+            DRAF_OP_PROPOSE,
+            flags,
+            anchor as u64,
+            arg1,
+            arg2,
+            &ctrl,
+            &[],
+        )?;
+        self.n_past = rep.n_past as usize;
+        self.req_propose_calls += 1;
+        self.req_rpc_us += t0.elapsed().as_secs_f64() * 1e6;
+        self.req_worker_draft_us += rep.worker_draft_us as u64;
+        Ok(tokens)
+    }
+
+    fn record_history(&mut self, tokens: &[u32]) {
+        self.pending_history.extend_from_slice(tokens);
+    }
+
+    fn notify_accepted(&mut self, drafted: usize, accepted: usize) {
+        self.pending_notify = Some((drafted as u32, accepted as u32));
+    }
+
+    fn log_request_summary(&self) {
+        if self.req_inject_calls == 0 && self.req_propose_calls == 0 {
+            return;
+        }
+        eprintln!(
+            "[rlx-dflash-remote-prof] peer={} rails={} inject_calls={} propose_calls={} wire_bytes={} rdma_ms={:.3} rpc_ms={:.3} worker_inject_ms={:.3} worker_draft_ms={:.3}",
+            self.peer_addr,
+            self.client.rails(),
+            self.req_inject_calls,
+            self.req_propose_calls,
+            self.req_wire_bytes,
+            self.req_rdma_us / 1e3,
+            self.req_rpc_us / 1e3,
+            self.req_worker_inject_us as f64 / 1e3,
+            self.req_worker_draft_us as f64 / 1e3,
+        );
+    }
+}
+
+#[cfg(feature = "qwen4exp")]
+pub fn run_dflash_worker_server(
+    bind_addr: &str,
+    drafter: std::sync::Mutex<rlx_qwen4exp::dflash::DflashDrafter>,
+    cfg: &RdmaConfig,
+) -> Result<()> {
+    let listener = TcpListener::bind(bind_addr)
+        .with_context(|| format!("binding RLXDRAF1 worker on {bind_addr}"))?;
+    let max_sessions = std::env::var("RLX_DFLASH_WORKER_SESSIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    eprintln!(
+        "[rlx-dflash-worker] listening on {bind_addr} (devices={:?}, max_sessions={max_sessions:?})",
+        cfg.devices
+    );
+    let mut handled = 0usize;
+    for conn in listener.incoming() {
+        let mut stream = conn?;
+        let peer = stream.peer_addr().ok();
+        let mut guard = drafter
+            .lock()
+            .map_err(|_| anyhow::anyhow!("RLXDRAF1 drafter mutex poisoned"))?;
+        let res = serve_draf_worker_session(
+            &mut stream,
+            None,
+            cfg,
+            |op, flags, arg0, arg1, arg2, ctrl, rdma_payload| {
+                match op {
+                    DRAF_OP_RESET => {
+                        guard.reset();
+                        Ok((guard.n_past() as u64, Vec::new(), 0, 0))
+                    }
+                    DRAF_OP_SKIP_PAST => {
+                        guard.skip_past(arg0 as usize);
+                        Ok((guard.n_past() as u64, Vec::new(), 0, 0))
+                    }
+                    DRAF_OP_NOTIFY_ACCEPTED => {
+                        guard.notify_accepted(arg1 as usize, arg2 as usize);
+                        Ok((guard.n_past() as u64, Vec::new(), 0, 0))
+                    }
+                    DRAF_OP_RECORD_HISTORY => {
+                        let toks = decode_u32_le_slice(ctrl)?;
+                        if !toks.is_empty() {
+                            guard.record_history(&toks);
+                        }
+                        Ok((guard.n_past() as u64, Vec::new(), 0, 0))
+                    }
+                    DRAF_OP_INJECT_F16 => {
+                        let t0 = Instant::now();
+                        let taps = rlx_qwen4exp::dflash::unpack_taps_f16_bytes_to_f32(rdma_payload)?;
+                        guard.inject(&taps)?;
+                        let inj_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                        Ok((guard.n_past() as u64, Vec::new(), inj_us, 0))
+                    }
+                    DRAF_OP_PROPOSE => {
+                        let t0 = Instant::now();
+                        if !ctrl.is_empty() {
+                            let toks = decode_u32_le_slice(ctrl)?;
+                            if !toks.is_empty() {
+                                guard.record_history(&toks);
+                            }
+                        }
+                        if (flags & DRAF_FLAG_HAS_NOTIFY) != 0 {
+                            guard.notify_accepted(arg1 as usize, arg2 as usize);
+                        }
+                        let (draft, _) = guard.propose(arg0 as u32)?;
+                        let draft_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                        Ok((guard.n_past() as u64, draft, 0, draft_us))
+                    }
+                    other => bail!("unsupported RLXDRAF1 op={other}"),
+                }
+            },
+        );
+        if let Err(e) = res {
+            eprintln!("[rlx-dflash-worker] session from {peer:?} ended with error: {e:#}");
+        }
+        handled += 1;
+        if max_sessions.is_some_and(|m| handled >= m) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3487,5 +4640,75 @@ mod tests {
         };
         let err = send_snapshot_rdma("127.0.0.1:1", "m", "{}", b"abc", &cfg);
         assert!(err.is_err());
+        let p_err = PersistentRdmaClient::connect_with_magic(
+            "127.0.0.1:1",
+            RLXRDMA2_MAGIC,
+            "persistent_push",
+            "m",
+            &cfg,
+        );
+        assert!(p_err.is_err());
+    }
+
+    #[test]
+    fn rlxrdma2_and_rlxdraf1_framing_roundtrips() {
+        let val = json!({"op": "persistent_push", "model": "qwen4"});
+        let mut buf = Vec::new();
+        write_tagged_json(&mut buf, RLXRDMA2_MAGIC, &val).unwrap();
+        let dec = read_tagged_json(&mut buf.as_slice(), RLXRDMA2_MAGIC, None).unwrap();
+        assert_eq!(dec, val);
+        assert!(read_tagged_json(&mut buf.as_slice(), RLXRDMA1_MAGIC, None).is_err());
+
+        let hdr = DrafRpcHeader {
+            op: DRAF_OP_INJECT_F16,
+            flags: 1,
+            arg1: 8,
+            arg2: 10240,
+            ctrl_len: 16,
+            arg0: 42,
+            rdma_bytes: 163_840,
+        };
+        assert_eq!(DrafRpcHeader::decode(&hdr.encode()), hdr);
+
+        let rep = DrafRpcReply {
+            status: 0,
+            count: 7,
+            n_past: 1050,
+            worker_inject_us: 410,
+            worker_draft_us: 1850,
+        };
+        assert_eq!(DrafRpcReply::decode(&rep.encode()), rep);
+
+        let rcp = RdmaPushReceipt {
+            ok: true,
+            session_id: "rdma2-1".to_owned(),
+            error: String::new(),
+            transport: "rdma".to_owned(),
+            fallback_count: 0,
+            rails: 2,
+            bytes: 23_332_645,
+            transfer_ms: 8.54,
+            import_ms: 3.12,
+            persistent_qp: true,
+            qp_reused: true,
+        };
+        let parsed = RdmaPushReceipt::from_json(&rcp.to_json());
+        assert!(parsed.persistent_qp);
+        assert!(parsed.qp_reused);
+        assert_eq!(parsed.fallback_count, 0);
+        assert_eq!(parsed.rails, 2);
+
+        let (flags, d, a, ctrl) = encode_draf_propose_ctrl_and_flags(&[11, 22, 33], Some((7, 5)));
+        assert_eq!(flags, DRAF_FLAG_HAS_NOTIFY);
+        assert_eq!((d, a), (7, 5));
+        assert_eq!(decode_u32_le_slice(&ctrl).unwrap(), vec![11, 22, 33]);
+        assert!(decode_u32_le_slice(&[1, 2, 3]).is_err());
+        assert_eq!(
+            parse_rlxrdma_host_port("rlxrdma://127.0.0.1:18325/qwen4exp").unwrap(),
+            "127.0.0.1:18325"
+        );
+        assert!(parse_rlxrdma_host_port("rlxrdma://missingport").is_err());
+        assert!(should_inline_draf_ctrl(4064, 4096));
+        assert!(!should_inline_draf_ctrl(5492, 4096));
     }
 }
