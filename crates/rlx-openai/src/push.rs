@@ -1253,6 +1253,7 @@ fn import_and_build_ack(
     model_id: &str,
     payload: &[u8],
     checksum: u64,
+    recv_wire_ms: f64,
     extra: Option<(u64, u32)>,
 ) -> DirectSnapAck {
     let t_imp = Instant::now();
@@ -1266,6 +1267,7 @@ fn import_and_build_ack(
                     "past_len": info.past_len,
                     "wire_bytes": info.wire_bytes,
                     "checksum_fnv1a": format!("{checksum:016x}"),
+                    "recv_wire_ms": (recv_wire_ms * 100.0).round() / 100.0,
                     "import_ms": (import_ms * 100.0).round() / 100.0,
                 });
                 if let Some((session_id, total_chunks)) = extra
@@ -1312,6 +1314,7 @@ pub fn serve_rlxsnap_connection<S: Read + Write>(
             }
         };
         if &magic == RLXSNAP_MAGIC {
+            let t_rx = Instant::now();
             let frame = match read_snap_frame_after_magic(stream) {
                 Ok(f) => f,
                 Err(e) => {
@@ -1325,15 +1328,18 @@ pub fn serve_rlxsnap_connection<S: Read + Write>(
                     return Err(e);
                 }
             };
+            let recv_wire_ms = t_rx.elapsed().as_secs_f64() * 1e3;
             let ack = import_and_build_ack(
                 state,
                 &frame.model_id,
                 &frame.payload,
                 frame.checksum,
+                recv_wire_ms,
                 None,
             );
             write_snap_ack(stream, &ack)?;
         } else if &magic == RLXSNAP2_MAGIC {
+            let t_rx = Instant::now();
             let session = match ChunkedSnapshotReceiver::receive_from_after_first_magic(stream) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1347,11 +1353,13 @@ pub fn serve_rlxsnap_connection<S: Read + Write>(
                     return Err(e);
                 }
             };
+            let recv_wire_ms = t_rx.elapsed().as_secs_f64() * 1e3;
             let ack = import_and_build_ack(
                 state,
                 &session.model_id,
                 &session.payload,
                 session.checksum,
+                recv_wire_ms,
                 Some((session.session_id, session.total_chunks)),
             );
             write_snap_ack(stream, &ack)?;
