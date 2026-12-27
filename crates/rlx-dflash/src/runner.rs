@@ -1355,6 +1355,8 @@ impl DflashDrafter {
     /// and zero-padded; injection is per-position, so the padding cannot leak
     /// into a real row.
     pub fn inject(&mut self, taps: &[f32]) -> Result<()> {
+        let prof = rlx_ir::env::flag("RLX_DFLASH_PROF");
+        let t_inject = prof.then(std::time::Instant::now);
         let tap_dim = self.cfg.fused_input_dim();
         if !taps.len().is_multiple_of(tap_dim) {
             bail!(
@@ -1371,6 +1373,13 @@ impl DflashDrafter {
             0
         };
 
+        let mut prep_ms = 0.0f64;
+        let mut gpu_run_ms = 0.0f64;
+        let mut d2d_copy_ms = 0.0f64;
+        let mut iters = 0usize;
+        let mut last_c_width = 0usize;
+        let mut first_active_start = None;
+
         let mut start = 0usize;
         while start < rows {
             if self.rolling_window && cur_past < keep_from {
@@ -1379,6 +1388,10 @@ impl DflashDrafter {
                 cur_past += skip;
                 continue;
             }
+            if first_active_start.is_none() {
+                first_active_start = Some(start);
+            }
+            let t_prep = prof.then(std::time::Instant::now);
             let (c_width, inj, n) = if rows - start >= PREFILL_INJECT_CHUNK
                 && let Some((p_chunk, p_inj)) = self.prefill_inject.as_mut()
             {
@@ -1386,6 +1399,8 @@ impl DflashDrafter {
             } else {
                 (self.chunk, &mut self.inject, (rows - start).min(self.chunk))
             };
+            last_c_width = c_width;
+            iters += 1;
             let pad_len = c_width * tap_dim;
             let live_len = n * tap_dim;
             let padded = &mut self.scratch.inject_padded[..pad_len];
@@ -1413,11 +1428,15 @@ impl DflashDrafter {
                     }
                 }
             }
+            if let Some(tp) = t_prep {
+                prep_ms += tp.elapsed().as_secs_f64() * 1e3;
+            }
             let padded_slice = &self.scratch.inject_padded[..pad_len];
             let cos_slice = &self.scratch.inject_cos[..rope_len];
             let sin_slice = &self.scratch.inject_sin[..rope_len];
 
             if self.resident_kv {
+                let t_gpu = prof.then(std::time::Instant::now);
                 inj.run_read_outputs(
                     &[
                         ("dflash_taps", padded_slice),
@@ -1426,6 +1445,10 @@ impl DflashDrafter {
                     ],
                     Some(&[]),
                 );
+                if let Some(tg) = t_gpu {
+                    gpu_run_ms += tg.elapsed().as_secs_f64() * 1e3;
+                }
+                let t_copy = prof.then(std::time::Instant::now);
                 if self.rolling_window {
                     let r_start = keep_from.saturating_sub(cur_past);
                     let w_pos = cur_past + r_start;
@@ -1485,13 +1508,21 @@ impl DflashDrafter {
                         }
                     }
                 }
+                if let Some(tc) = t_copy {
+                    d2d_copy_ms += tc.elapsed().as_secs_f64() * 1e3;
+                }
             } else {
+                let t_gpu = prof.then(std::time::Instant::now);
                 let out = inj.run(&[
                     ("dflash_taps", padded_slice),
                     ("rope_cos", cos_slice),
                     ("rope_sin", sin_slice),
                 ]);
+                if let Some(tg) = t_gpu {
+                    gpu_run_ms += tg.elapsed().as_secs_f64() * 1e3;
+                }
 
+                let t_copy = prof.then(std::time::Instant::now);
                 if self.rolling_window {
                     let r_start = keep_from.saturating_sub(cur_past);
                     for (slot, tensor) in out.iter().enumerate() {
@@ -1512,6 +1543,9 @@ impl DflashDrafter {
                         self.cache[slot].extend_from_slice(&tensor[..n * kv_dim]);
                     }
                 }
+                if let Some(tc) = t_copy {
+                    d2d_copy_ms += tc.elapsed().as_secs_f64() * 1e3;
+                }
             }
             start += n;
             cur_past += n;
@@ -1523,6 +1557,15 @@ impl DflashDrafter {
                 "dflash: cache holds {} tokens, past max_context {}",
                 self.n_past,
                 self.opts.max_context
+            );
+        }
+        if let Some(t0) = t_inject {
+            let dec_cnt = self.decoders.len() + self.burst_decoders.len();
+            eprintln!(
+                "[rlx-dflash-inject-prof] rows={rows} start_after_skip={} cur_past={cur_past} iters={iters} c_width={last_c_width} decoders={dec_cnt} resident_kv={} prep_ms={prep_ms:.2} gpu_run_ms={gpu_run_ms:.2} d2d_copy_ms={d2d_copy_ms:.2} total_ms={:.2}",
+                first_active_start.unwrap_or(rows),
+                self.resident_kv,
+                t0.elapsed().as_secs_f64() * 1e3
             );
         }
         Ok(())

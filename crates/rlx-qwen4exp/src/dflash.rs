@@ -2631,7 +2631,9 @@ impl Qwen4DflashRunner {
             }
             DrafterRestorePlan::TargetTaps(taps) => {
                 let td = Instant::now();
+                let t_reset = prof.then(Instant::now);
                 self.drafter.reset();
+                let reset_ms = t_reset.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
                 // Trim to the drafter's context capacity (or sliding window) and inject
                 // starting at logical pos 0 so RoPE relative distances match exact prompt
                 // tail offsets with zero dead zero-key attention slots.
@@ -2643,17 +2645,29 @@ impl Qwen4DflashRunner {
                     .min(self.target.cap);
                 let keep = rows.min(max_rows);
                 let skip_rows = rows.saturating_sub(keep);
-                if keep > 0
-                    && self
-                        .drafter
-                        .inject(&taps[skip_rows * self.target.tap_width..])
-                        .is_err()
-                {
+                let slice = &taps[skip_rows * self.target.tap_width..];
+                let t_inj = prof.then(Instant::now);
+                if keep > 0 && self.drafter.inject(slice).is_err() {
                     return false;
                 }
+                let inject_ms = t_inj.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+                let t_hist = prof.then(Instant::now);
                 self.drafter.record_history(&snap.tokens);
+                let hist_ms = t_hist.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
                 if prof {
                     drafter_seed_ms = td.elapsed().as_secs_f64() * 1e3;
+                    let (mut nonfinite, mut subnormal) = (0usize, 0usize);
+                    for &v in slice {
+                        if !v.is_finite() {
+                            nonfinite += 1;
+                        } else if v != 0.0 && v.abs() < 1e-30 {
+                            subnormal += 1;
+                        }
+                    }
+                    eprintln!(
+                        "[rlx-dflash-tap-seed-prof] rows={rows} keep={keep} tap_width={} reset_ms={reset_ms:.2} inject_ms={inject_ms:.2} hist_ms={hist_ms:.2} nonfinite={nonfinite} subnormal={subnormal}",
+                        self.target.tap_width
+                    );
                 }
                 "target_taps"
             }
