@@ -12,18 +12,22 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const RLXRDMA1_MAGIC: &[u8; 8] = b"RLXRDMA1";
 
 pub const TB_PACKET: usize = 4096;
-pub const TB_RECV_RING: usize = 1024;
-pub const TB_SEND_MR_BYTES: usize = 4 * 1024 * 1024;
-pub const TB_WINDOW_BYTES: usize = 2 * 1024 * 1024; // 512 x 4 KiB slots = half the 1024-slot ring
-pub const RC_MR_BYTES: usize = 16 * 1024 * 1024;
-pub const RC_SEG_BYTES: usize = 4 * 1024 * 1024;
+pub const TB_RECV_RING: usize = 2048;
+pub const MR_DATA_BYTES: usize = 8 * 1024 * 1024;
+pub const ACK_REGION_OFFSET: usize = MR_DATA_BYTES;
+pub const ACK_RECV_COUNT: usize = 32;
+pub const ACK_SLOT_BYTES: usize = TB_PACKET;
+pub const TOTAL_MR_BYTES: usize = MR_DATA_BYTES + ACK_RECV_COUNT * ACK_SLOT_BYTES;
+pub const UC_INFLIGHT_WINDOWS: usize = 2;
+pub const WRITE_SLOTS: usize = 3;
+pub const WRITE_SLOT_BYTES: usize = 2 * 1024 * 1024;
+pub const WRITE_RECV_RING: usize = 32;
 
 const IBV_QPT_RC: u32 = 2;
 const IBV_QPT_UC: u32 = 3;
@@ -38,7 +42,6 @@ const IBV_QPS_RTS: u32 = 3;
 const IBV_ACCESS_LOCAL_WRITE: i32 = 1;
 const IBV_ACCESS_REMOTE_WRITE: i32 = 1 << 1;
 
-const IBV_WR_RDMA_WRITE: u32 = 0;
 const IBV_WR_RDMA_WRITE_WITH_IMM: u32 = 1;
 const IBV_WR_SEND: u32 = 2;
 
@@ -272,6 +275,68 @@ pub fn parse_gid_hex(hex: &str) -> Result<[u8; 16]> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UcTransportMode {
+    Auto,
+    Send,
+    Write,
+}
+
+impl UcTransportMode {
+    pub fn from_env() -> Self {
+        match std::env::var("RLX_RDMA_UC_MODE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "write" | "rdma_write" | "imm" => Self::Write,
+            "send" | "send_recv" => Self::Send,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn resolve_uc_write(self) -> bool {
+        matches!(self, Self::Write)
+    }
+}
+
+pub fn env_uc_slot_kb() -> usize {
+    std::env::var("RLX_RDMA_SLOT_KB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|kb| kb.clamp(4, 4096))
+        .unwrap_or(4)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UcWindowPlan {
+    pub slot_bytes: usize,
+    pub max_recv_wr: usize,
+    pub credit_slots: usize,
+    pub credit_bytes: usize,
+}
+
+/// Compute pipelined in-band-credit window parameters for `UC SEND/RECV` so
+/// 2 windows fit cleanly in the receiver ring and 3 windows fit within `MR_DATA_BYTES`.
+pub fn plan_uc_window(max_recv_wr: usize, slot_bytes: usize) -> UcWindowPlan {
+    let slot = slot_bytes.max(TB_PACKET);
+    let max_wr = max_recv_wr.max(3);
+    let max_credit_bytes = MR_DATA_BYTES / 3;
+    let max_slots_by_bytes = (max_credit_bytes / slot).max(1);
+    let mut credit_slots = (max_wr / 3).max(1).min(max_slots_by_bytes);
+    if credit_slots >= 512 {
+        credit_slots = (credit_slots / 512) * 512;
+    }
+    let credit_bytes = (credit_slots * slot).min(max_credit_bytes).max(slot);
+    UcWindowPlan {
+        slot_bytes: slot,
+        max_recv_wr: max_wr,
+        credit_slots,
+        credit_bytes,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeRail {
     pub qpn: u32,
@@ -282,6 +347,7 @@ pub struct HandshakeRail {
     pub remote_addr: u64,
     pub rkey: u32,
     pub max_msg_sz: u32,
+    pub max_recv_wr: u32,
 }
 
 impl HandshakeRail {
@@ -295,6 +361,7 @@ impl HandshakeRail {
             "remote_addr": self.remote_addr,
             "rkey": self.rkey,
             "max_msg_sz": self.max_msg_sz,
+            "max_recv_wr": self.max_recv_wr,
         })
     }
 
@@ -314,6 +381,7 @@ impl HandshakeRail {
             remote_addr: v.get("remote_addr").and_then(Value::as_u64).unwrap_or(0),
             rkey: v.get("rkey").and_then(Value::as_u64).unwrap_or(0) as u32,
             max_msg_sz: v.get("max_msg_sz").and_then(Value::as_u64).unwrap_or(0) as u32,
+            max_recv_wr: v.get("max_recv_wr").and_then(Value::as_u64).unwrap_or(1024) as u32,
         })
     }
 }
@@ -324,6 +392,9 @@ pub struct HandshakeReq {
     pub model: String,
     pub meta_json: String,
     pub total_bytes: usize,
+    pub iters: usize,
+    pub uc_write: bool,
+    pub slot_kb: usize,
     pub rails: Vec<HandshakeRail>,
 }
 
@@ -334,6 +405,9 @@ impl HandshakeReq {
             "model": self.model,
             "meta_json": self.meta_json,
             "total_bytes": self.total_bytes,
+            "iters": self.iters,
+            "uc_write": self.uc_write,
+            "slot_kb": self.slot_kb,
             "rails": self.rails.iter().map(HandshakeRail::to_json).collect::<Vec<_>>(),
         })
     }
@@ -353,6 +427,9 @@ impl HandshakeReq {
             meta_json: v.get("meta_json").and_then(Value::as_str).unwrap_or("{}").to_owned(),
             total_bytes: v.get("total_bytes").and_then(Value::as_u64).context("handshake.total_bytes")?
                 as usize,
+            iters: v.get("iters").and_then(Value::as_u64).unwrap_or(1).max(1) as usize,
+            uc_write: v.get("uc_write").and_then(Value::as_bool).unwrap_or(false),
+            slot_kb: v.get("slot_kb").and_then(Value::as_u64).unwrap_or(4).clamp(4, 4096) as usize,
             rails,
         })
     }
@@ -1029,11 +1106,14 @@ struct RdmaEndpoint {
     gid: [u8; 16],
     port: PortInfo,
     qp_mode: RdmaQpMode,
+    supports_remote_write: bool,
     ctx: *mut c_void,
     pd: *mut c_void,
-    cq: *mut c_void,
+    send_cq: *mut c_void,
+    recv_cq: *mut c_void,
     qp: *mut c_void,
     qpn: u32,
+    max_send_wr: usize,
     max_recv_wr: usize,
     mr: Option<RegisteredMr>,
 }
@@ -1048,8 +1128,11 @@ impl Drop for RdmaEndpoint {
             if !self.qp.is_null() {
                 let _ = (self.lib.destroy_qp)(self.qp);
             }
-            if !self.cq.is_null() {
-                let _ = (self.lib.destroy_cq)(self.cq);
+            if !self.send_cq.is_null() {
+                let _ = (self.lib.destroy_cq)(self.send_cq);
+            }
+            if !self.recv_cq.is_null() {
+                let _ = (self.lib.destroy_cq)(self.recv_cq);
             }
             if !self.pd.is_null() {
                 let _ = (self.lib.dealloc_pd)(self.pd);
@@ -1241,6 +1324,8 @@ impl RdmaEndpoint {
         want_device: Option<&str>,
         requested_mode: RdmaQpMode,
         gid_index: u8,
+        target_send_wr: usize,
+        target_recv_wr: usize,
         mr_bytes: usize,
     ) -> Result<Self> {
         let mut num_devs: c_int = 0;
@@ -1325,11 +1410,32 @@ impl RdmaEndpoint {
 
         let qp_mode = select_qp_mode(requested_mode, &chosen_name, port.link_layer);
         let pd = unsafe { (lib.alloc_pd)(ctx) };
-        let cq = unsafe { (lib.create_cq)(ctx, 2048, ptr::null_mut(), ptr::null_mut(), 0) };
-        if pd.is_null() || cq.is_null() {
+        let mut send_cq: *mut c_void = ptr::null_mut();
+        let mut recv_cq: *mut c_void = ptr::null_mut();
+        for &cqe in &[4096i32, 2048, 1024] {
+            let scq = unsafe { (lib.create_cq)(ctx, cqe, ptr::null_mut(), ptr::null_mut(), 0) };
+            let rcq = unsafe { (lib.create_cq)(ctx, cqe, ptr::null_mut(), ptr::null_mut(), 0) };
+            if !scq.is_null() && !rcq.is_null() {
+                send_cq = scq;
+                recv_cq = rcq;
+                break;
+            }
             unsafe {
-                if !cq.is_null() {
-                    let _ = (lib.destroy_cq)(cq);
+                if !scq.is_null() {
+                    let _ = (lib.destroy_cq)(scq);
+                }
+                if !rcq.is_null() {
+                    let _ = (lib.destroy_cq)(rcq);
+                }
+            }
+        }
+        if pd.is_null() || send_cq.is_null() || recv_cq.is_null() {
+            unsafe {
+                if !send_cq.is_null() {
+                    let _ = (lib.destroy_cq)(send_cq);
+                }
+                if !recv_cq.is_null() {
+                    let _ = (lib.destroy_cq)(recv_cq);
                 }
                 if !pd.is_null() {
                     let _ = (lib.dealloc_pd)(pd);
@@ -1339,37 +1445,48 @@ impl RdmaEndpoint {
             bail!("failed to allocate PD/CQ on {chosen_name:?}");
         }
 
-        let mut max_recv_wr = if qp_mode == RdmaQpMode::Uc {
-            TB_RECV_RING
-        } else {
-            64
-        };
+        let req_send_wr = target_send_wr.clamp(64, 2048);
+        let req_recv_wr = target_recv_wr.clamp(16, TB_RECV_RING);
+        let send_candidates = [req_send_wr, 2048, 1024, 512, 256, 128, 64];
+        let recv_candidates = [req_recv_wr, 2048, 1024, 512, 256, 64, 32, 16];
+        let mut max_send_wr = req_send_wr;
+        let mut max_recv_wr = req_recv_wr;
         let mut qp: *mut c_void = ptr::null_mut();
-        for &try_recv_wr in &[max_recv_wr, 512, 256, 64] {
-            let mut ia = IbvQpInitAttr::default();
-            ia.send_cq = cq;
-            ia.recv_cq = cq;
-            ia.qp_type = if qp_mode == RdmaQpMode::Uc {
-                IBV_QPT_UC
-            } else {
-                IBV_QPT_RC
-            };
-            ia.cap = IbvQpCap {
-                max_send_wr: 256,
-                max_recv_wr: try_recv_wr as u32,
-                max_send_sge: 1,
-                max_recv_sge: 1,
-                max_inline_data: 0,
-            };
-            qp = unsafe { (lib.create_qp)(pd, &mut ia) };
-            if !qp.is_null() {
-                max_recv_wr = try_recv_wr;
-                break;
+        'outer: for &try_send_wr in &send_candidates {
+            if try_send_wr > req_send_wr {
+                continue;
+            }
+            for &try_recv_wr in &recv_candidates {
+                if try_recv_wr > req_recv_wr && try_recv_wr > 64 {
+                    continue;
+                }
+                let mut ia = IbvQpInitAttr::default();
+                ia.send_cq = send_cq;
+                ia.recv_cq = recv_cq;
+                ia.qp_type = if qp_mode == RdmaQpMode::Uc {
+                    IBV_QPT_UC
+                } else {
+                    IBV_QPT_RC
+                };
+                ia.cap = IbvQpCap {
+                    max_send_wr: try_send_wr as u32,
+                    max_recv_wr: try_recv_wr as u32,
+                    max_send_sge: 1,
+                    max_recv_sge: 1,
+                    max_inline_data: 0,
+                };
+                qp = unsafe { (lib.create_qp)(pd, &mut ia) };
+                if !qp.is_null() {
+                    max_send_wr = try_send_wr;
+                    max_recv_wr = try_recv_wr;
+                    break 'outer;
+                }
             }
         }
         if qp.is_null() {
             unsafe {
-                let _ = (lib.destroy_cq)(cq);
+                let _ = (lib.destroy_cq)(send_cq);
+                let _ = (lib.destroy_cq)(recv_cq);
                 let _ = (lib.dealloc_pd)(pd);
                 (lib.close_device)(ctx);
             }
@@ -1384,11 +1501,14 @@ impl RdmaEndpoint {
             gid,
             port,
             qp_mode,
+            supports_remote_write: qp_mode == RdmaQpMode::Rc,
             ctx,
             pd,
-            cq,
+            send_cq,
+            recv_cq,
             qp,
             qpn,
+            max_send_wr,
             max_recv_wr,
             mr: None,
         };
@@ -1424,6 +1544,7 @@ impl RdmaEndpoint {
             remote_addr,
             rkey,
             max_msg_sz: self.port.max_msg_sz,
+            max_recv_wr: self.max_recv_wr as u32,
         }
     }
 
@@ -1443,36 +1564,44 @@ impl RdmaEndpoint {
         Ok(())
     }
 
-    fn post_uc_recv_slots(&self, slots: &[usize]) -> Result<()> {
+    fn post_uc_recv_slots_reusable(
+        &self,
+        slots: &[usize],
+        slot_bytes: usize,
+        sges: &mut Vec<IbvSge>,
+        wrs: &mut Vec<IbvRecvWr>,
+    ) -> Result<()> {
         if slots.is_empty() {
             return Ok(());
         }
         let mr = self.mr.as_ref().context("missing UC recv MR")?;
         let base_addr = mr.buf.as_ptr_u64();
         let lkey = mr.lkey;
-        let mut sges = Vec::with_capacity(slots.len());
-        let mut wrs = Vec::with_capacity(slots.len());
+        sges.clear();
+        wrs.clear();
         for &slot in slots {
             sges.push(IbvSge {
-                addr: base_addr + (slot * TB_PACKET) as u64,
-                length: TB_PACKET as u32,
+                addr: base_addr + (slot * slot_bytes) as u64,
+                length: slot_bytes as u32,
                 lkey,
             });
         }
+        let sge_ptr = sges.as_mut_ptr();
         for (idx, &slot) in slots.iter().enumerate() {
             wrs.push(IbvRecvWr {
                 wr_id: slot as u64,
                 next: ptr::null_mut(),
-                sg_list: &mut sges[idx] as *mut IbvSge,
+                sg_list: unsafe { sge_ptr.add(idx) },
                 num_sge: 1,
                 _pad: 0,
             });
         }
+        let wr_ptr = wrs.as_mut_ptr();
         for i in 0..wrs.len().saturating_sub(1) {
-            wrs[i].next = &mut wrs[i + 1] as *mut IbvRecvWr;
+            wrs[i].next = unsafe { wr_ptr.add(i + 1) };
         }
         let mut bad: *mut IbvRecvWr = ptr::null_mut();
-        let rc = unsafe { self.lib.post_recv(self.qp, wrs.as_mut_ptr(), &mut bad) };
+        let rc = unsafe { self.lib.post_recv(self.qp, wr_ptr, &mut bad) };
         if rc != 0 {
             let os = std::io::Error::last_os_error();
             bail!("ibv_post_recv(batch={}) failed rc={rc} os={os}", slots.len());
@@ -1480,100 +1609,435 @@ impl RdmaEndpoint {
         Ok(())
     }
 
-}
-
-fn uc_send_slice(
-    ep: &mut RdmaEndpoint,
-    src: &[u8],
-    chunk_bytes: usize,
-) -> Result<()> {
-    if src.is_empty() {
-        return Ok(());
-    }
-    let mr = ep.mr.as_mut().context("missing UC send MR")?;
-    if src.len() > mr.buf.len {
-        bail!("UC window {} exceeds send MR {}", src.len(), mr.buf.len);
-    }
-    mr.buf.as_mut_slice()[..src.len()].copy_from_slice(src);
-    let base_addr = mr.buf.as_ptr_u64();
-    let lkey = mr.lkey;
-    let max_chunk = chunk_bytes.clamp(TB_PACKET, 65536);
-
-    let mut offsets = Vec::new();
-    let mut off = 0usize;
-    while off < src.len() {
-        let len = (src.len() - off).min(max_chunk);
-        offsets.push((off, len));
-        off += len;
-    }
-
-    let mut inflight_wrs = 0usize;
-    let mut pending_signaled = 0usize;
-    let mut wc = [IbvWc::default(); 32];
-    let total_wrs = offsets.len();
-
-    for (idx, &(w_off, w_len)) in offsets.iter().enumerate() {
-        let signaled = (idx % 4 == 3) || (idx + 1 == total_wrs);
-        let mut sge = IbvSge {
-            addr: base_addr + w_off as u64,
-            length: w_len as u32,
-            lkey,
-        };
-        let mut wr = IbvSendWr {
-            wr_id: idx as u64,
-            next: ptr::null_mut(),
-            sg_list: &mut sge as *mut IbvSge,
-            num_sge: 1,
-            opcode: IBV_WR_SEND,
-            send_flags: if signaled { IBV_SEND_SIGNALED } else { 0 },
-            ..IbvSendWr::default()
-        };
-        let mut bad: *mut IbvSendWr = ptr::null_mut();
-        let rc = unsafe { ep.lib.post_send(ep.qp, &mut wr, &mut bad) };
+    fn post_ack_recv_slots(&self, slots: &[usize]) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let mr = self.mr.as_ref().context("missing ack recv MR")?;
+        let base_addr = mr.buf.as_ptr_u64() + ACK_REGION_OFFSET as u64;
+        let lkey = mr.lkey;
+        let mut sges = Vec::with_capacity(slots.len());
+        let mut wrs = Vec::with_capacity(slots.len());
+        for &slot in slots {
+            sges.push(IbvSge {
+                addr: base_addr + (slot * ACK_SLOT_BYTES) as u64,
+                length: ACK_SLOT_BYTES as u32,
+                lkey,
+            });
+        }
+        let sge_ptr = sges.as_mut_ptr();
+        for (idx, &slot) in slots.iter().enumerate() {
+            wrs.push(IbvRecvWr {
+                wr_id: slot as u64,
+                next: ptr::null_mut(),
+                sg_list: unsafe { sge_ptr.add(idx) },
+                num_sge: 1,
+                _pad: 0,
+            });
+        }
+        let wr_ptr = wrs.as_mut_ptr();
+        for i in 0..wrs.len().saturating_sub(1) {
+            wrs[i].next = unsafe { wr_ptr.add(i + 1) };
+        }
+        let mut bad: *mut IbvRecvWr = ptr::null_mut();
+        let rc = unsafe { self.lib.post_recv(self.qp, wr_ptr, &mut bad) };
         if rc != 0 {
             let os = std::io::Error::last_os_error();
-            bail!("ibv_post_send(UC wr={idx}, len={w_len}) failed rc={rc} os={os}");
+            bail!("ibv_post_recv(ack batch={}) failed rc={rc} os={os}", slots.len());
         }
-        inflight_wrs += 1;
-        if signaled {
-            pending_signaled += 1;
+        Ok(())
+    }
+
+    fn post_write_imm_recv_slots(&self, slots: &[usize]) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
         }
-        while inflight_wrs >= 16 || (idx + 1 == total_wrs && pending_signaled > 0) {
-            let n = unsafe { ep.lib.poll_cq(ep.cq, 32, wc.as_mut_ptr()) };
-            if n < 0 {
-                bail!("ibv_poll_cq(UC TX) failed rc={n}");
-            }
-            if n > 0 {
-                for item in &wc[..n as usize] {
-                    if item.status != IBV_WC_SUCCESS {
-                        bail!(
-                            "UC TX CQE error status={} wr_id={} vendor_err={}",
-                            item.status,
-                            item.wr_id,
-                            item.vendor_err
-                        );
-                    }
-                    pending_signaled = pending_signaled.saturating_sub(1);
-                    inflight_wrs = inflight_wrs.saturating_sub(4);
-                }
-            } else {
-                std::hint::spin_loop();
-            }
+        let mr = self.mr.as_ref().context("missing WRITE recv MR")?;
+        let addr = mr.buf.as_ptr_u64() + (ACK_REGION_OFFSET + ACK_SLOT_BYTES) as u64;
+        let lkey = mr.lkey;
+        let mut sges = Vec::with_capacity(slots.len());
+        let mut wrs = Vec::with_capacity(slots.len());
+        for _ in slots {
+            sges.push(IbvSge {
+                addr,
+                length: 4,
+                lkey,
+            });
+        }
+        let sge_ptr = sges.as_mut_ptr();
+        for (idx, &slot) in slots.iter().enumerate() {
+            wrs.push(IbvRecvWr {
+                wr_id: slot as u64,
+                next: ptr::null_mut(),
+                sg_list: unsafe { sge_ptr.add(idx) },
+                num_sge: 1,
+                _pad: 0,
+            });
+        }
+        let wr_ptr = wrs.as_mut_ptr();
+        for i in 0..wrs.len().saturating_sub(1) {
+            wrs[i].next = unsafe { wr_ptr.add(i + 1) };
+        }
+        let mut bad: *mut IbvRecvWr = ptr::null_mut();
+        let rc = unsafe { self.lib.post_recv(self.qp, wr_ptr, &mut bad) };
+        if rc != 0 {
+            let os = std::io::Error::last_os_error();
+            bail!("ibv_post_recv(write-imm batch={}) failed rc={rc} os={os}", slots.len());
+        }
+        Ok(())
+    }
+}
+
+/// Coalesce consecutive CQE `(slot, byte_len)` entries into a single contiguous memcpy run.
+pub fn coalesce_contiguous_slots(
+    items: &[(usize, usize)],
+    start_idx: usize,
+    slot_bytes: usize,
+    max_bytes: usize,
+) -> (usize, usize) {
+    let (s0, l0) = items[start_idx];
+    let take0 = l0.min(max_bytes);
+    if l0 != slot_bytes || take0 < slot_bytes {
+        return (1, take0);
+    }
+    let mut count = 1usize;
+    let mut total = slot_bytes;
+    while start_idx + count < items.len() {
+        let (ns, nl) = items[start_idx + count];
+        if ns == s0 + count && nl == slot_bytes && total + slot_bytes <= max_bytes {
+            count += 1;
+            total += slot_bytes;
+        } else {
+            break;
+        }
+    }
+    (count, total)
+}
+
+#[allow(dead_code)]
+#[inline]
+pub fn ack_count_for_windows(total_windows: usize, inflight_windows: usize) -> usize {
+    total_windows.saturating_sub(inflight_windows)
+}
+
+const LAST_TX_WR_FLAG: u64 = 1u64 << 63;
+
+fn process_tx_cqes(
+    items: &[IbvWc],
+    tx_wr_inflight: &mut usize,
+    pending_tx_cqes: &mut usize,
+    last_completed_win: &mut Option<usize>,
+) -> Result<()> {
+    for item in items {
+        if item.status != IBV_WC_SUCCESS {
+            bail!(
+                "RDMA TX CQE error status={} wr_id=0x{:x} vendor_err={}",
+                item.status,
+                item.wr_id,
+                item.vendor_err
+            );
+        }
+        let batch_wrs = (item.wr_id & 0xffff) as usize;
+        *tx_wr_inflight = tx_wr_inflight.saturating_sub(batch_wrs);
+        *pending_tx_cqes = pending_tx_cqes.saturating_sub(1);
+        if (item.wr_id & LAST_TX_WR_FLAG) != 0 {
+            let win = ((item.wr_id & !LAST_TX_WR_FLAG) >> 16) as usize;
+            *last_completed_win = Some(last_completed_win.map_or(win, |prev| prev.max(win)));
         }
     }
     Ok(())
 }
 
-fn uc_recv_slice(ep: &mut RdmaEndpoint, dst: &mut [u8]) -> Result<()> {
+fn drain_send_cq_all(ep: &RdmaEndpoint, pending_cqes: &mut usize) -> Result<()> {
+    if *pending_cqes == 0 {
+        return Ok(());
+    }
+    let mut wc = [IbvWc::default(); 32];
+    while *pending_cqes > 0 {
+        let n = unsafe { ep.lib.poll_cq(ep.send_cq, 32, wc.as_mut_ptr()) };
+        if n < 0 {
+            bail!("ibv_poll_cq(TX drain) failed rc={n}");
+        }
+        if n > 0 {
+            for item in &wc[..n as usize] {
+                if item.status != IBV_WC_SUCCESS {
+                    bail!(
+                        "RDMA TX drain CQE error status={} wr_id={} vendor_err={}",
+                        item.status,
+                        item.wr_id,
+                        item.vendor_err
+                    );
+                }
+                *pending_cqes = pending_cqes.saturating_sub(1);
+            }
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    Ok(())
+}
+
+fn post_credit_ack(ep: &RdmaEndpoint, ack_tx_inflight: &mut usize) -> Result<()> {
+    let mut wc = [IbvWc::default(); 32];
+    while *ack_tx_inflight >= 16 {
+        let n = unsafe { ep.lib.poll_cq(ep.send_cq, 32, wc.as_mut_ptr()) };
+        if n < 0 {
+            bail!("ibv_poll_cq(ack TX) failed rc={n}");
+        }
+        if n > 0 {
+            for item in &wc[..n as usize] {
+                if item.status != IBV_WC_SUCCESS {
+                    bail!(
+                        "RDMA ack TX CQE error status={} vendor_err={}",
+                        item.status,
+                        item.vendor_err
+                    );
+                }
+                *ack_tx_inflight = ack_tx_inflight.saturating_sub(1);
+            }
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    let mr = ep.mr.as_ref().context("missing ack TX MR")?;
+    let mut sge = IbvSge {
+        addr: mr.buf.as_ptr_u64() + ACK_REGION_OFFSET as u64,
+        length: 64,
+        lkey: mr.lkey,
+    };
+    let mut wr = IbvSendWr {
+        wr_id: 0,
+        next: ptr::null_mut(),
+        sg_list: &mut sge as *mut IbvSge,
+        num_sge: 1,
+        opcode: IBV_WR_SEND,
+        send_flags: IBV_SEND_SIGNALED,
+        ..IbvSendWr::default()
+    };
+    let mut bad: *mut IbvSendWr = ptr::null_mut();
+    let rc = unsafe { ep.lib.post_send(ep.qp, &mut wr, &mut bad) };
+    if rc != 0 {
+        let os = std::io::Error::last_os_error();
+        bail!("ibv_post_send(credit ack) failed rc={rc} os={os}");
+    }
+    *ack_tx_inflight += 1;
+    Ok(())
+}
+
+fn poll_credit_acks(ep: &RdmaEndpoint, ack_slots: &mut Vec<usize>) -> Result<usize> {
+    let mut wc = [IbvWc::default(); 16];
+    loop {
+        let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 16, wc.as_mut_ptr()) };
+        if n < 0 {
+            bail!("ibv_poll_cq(ack RX) failed rc={n}");
+        }
+        if n > 0 {
+            ack_slots.clear();
+            for item in &wc[..n as usize] {
+                if item.status != IBV_WC_SUCCESS {
+                    bail!(
+                        "RDMA ack RX CQE error status={} wr_id={} vendor_err={}",
+                        item.status,
+                        item.wr_id,
+                        item.vendor_err
+                    );
+                }
+                let slot = item.wr_id as usize;
+                if slot >= ACK_RECV_COUNT {
+                    bail!("invalid RDMA ack RX slot={slot}");
+                }
+                ack_slots.push(slot);
+            }
+            ep.post_ack_recv_slots(ack_slots)?;
+            return Ok(ack_slots.len());
+        }
+        std::hint::spin_loop();
+    }
+}
+
+fn uc_send_stream(
+    ep: &mut RdmaEndpoint,
+    peer: &HandshakeRail,
+    src: &[u8],
+    chunk_bytes: usize,
+    slot_bytes: usize,
+) -> Result<()> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let peer_max_wr = (peer.max_recv_wr as usize)
+        .max(64)
+        .min(MR_DATA_BYTES / slot_bytes.max(TB_PACKET));
+    let plan = plan_uc_window(peer_max_wr, slot_bytes);
+    let credit_bytes = plan.credit_bytes;
+    let mut max_chunk = chunk_bytes.clamp(TB_PACKET, credit_bytes);
+    if peer.max_msg_sz > 0 {
+        max_chunk = max_chunk.min(peer.max_msg_sz as usize).max(TB_PACKET);
+    }
+    let total_windows = (src.len() + credit_bytes - 1) / credit_bytes;
+
+    // AppleThunderboltRDMA accounts 4 KiB MTU packets against `max_send_wr`.
+    let tx_pkt_limit = (ep.max_send_wr * 3 / 4).max(16);
+    let mut credits = UC_INFLIGHT_WINDOWS;
+    let mut tx_pkts_inflight = 0usize;
+    let mut pending_tx_cqes = 0usize;
+    let mut last_completed_win: Option<usize> = None;
+    let mut ack_slots = Vec::with_capacity(16);
+    let mut wc = [IbvWc::default(); 32];
+
+    for w in 0..total_windows {
+        while credits == 0 {
+            credits += poll_credit_acks(ep, &mut ack_slots)?;
+        }
+        while w >= 3 && last_completed_win.map_or(true, |cw| cw < w - 3) {
+            let n = unsafe { ep.lib.poll_cq(ep.send_cq, 32, wc.as_mut_ptr()) };
+            if n < 0 {
+                bail!("ibv_poll_cq(UC TX buf) failed rc={n}");
+            }
+            if n > 0 {
+                process_tx_cqes(
+                    &wc[..n as usize],
+                    &mut tx_pkts_inflight,
+                    &mut pending_tx_cqes,
+                    &mut last_completed_win,
+                )?;
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+
+        let start = w * credit_bytes;
+        let end = (start + credit_bytes).min(src.len());
+        let win_len = end - start;
+        let slot = w % 3;
+        let mr_off = slot * credit_bytes;
+        let (mr_base, lkey) = {
+            let mr = ep.mr.as_mut().context("missing UC send MR")?;
+            if mr_off + win_len > MR_DATA_BYTES {
+                bail!("UC window {} exceeds data MR {}", mr_off + win_len, MR_DATA_BYTES);
+            }
+            mr.buf.as_mut_slice()[mr_off..mr_off + win_len].copy_from_slice(&src[start..end]);
+            (mr.buf.as_ptr_u64(), mr.lkey)
+        };
+
+        let mut off = 0usize;
+        let mut group_pkts = 0usize;
+        let mut group_wrs = 0usize;
+        while off < win_len {
+            let len = (win_len - off).min(max_chunk);
+            let wr_pkts = (len + TB_PACKET - 1) / TB_PACKET;
+            while tx_pkts_inflight + wr_pkts > tx_pkt_limit {
+                let n = unsafe { ep.lib.poll_cq(ep.send_cq, 32, wc.as_mut_ptr()) };
+                if n < 0 {
+                    bail!("ibv_poll_cq(UC TX sq) failed rc={n}");
+                }
+                if n > 0 {
+                    process_tx_cqes(
+                        &wc[..n as usize],
+                        &mut tx_pkts_inflight,
+                        &mut pending_tx_cqes,
+                        &mut last_completed_win,
+                    )?;
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            let is_last = off + len >= win_len;
+            group_pkts += wr_pkts;
+            group_wrs += 1;
+            let signaled = is_last || group_wrs >= 4 || group_pkts >= 64;
+            let wr_id = if signaled {
+                ((w as u64) << 16)
+                    | ((group_pkts as u64) & 0xffff)
+                    | if is_last { LAST_TX_WR_FLAG } else { 0 }
+            } else {
+                0
+            };
+            let mut sge = IbvSge {
+                addr: mr_base + (mr_off + off) as u64,
+                length: len as u32,
+                lkey,
+            };
+            let mut wr = IbvSendWr {
+                wr_id,
+                next: ptr::null_mut(),
+                sg_list: &mut sge as *mut IbvSge,
+                num_sge: 1,
+                opcode: IBV_WR_SEND,
+                send_flags: if signaled { IBV_SEND_SIGNALED } else { 0 },
+                ..IbvSendWr::default()
+            };
+            let mut bad: *mut IbvSendWr = ptr::null_mut();
+            let rc = unsafe { ep.lib.post_send(ep.qp, &mut wr, &mut bad) };
+            if rc != 0 {
+                let os = std::io::Error::last_os_error();
+                bail!(
+                    "ibv_post_send(UC w={w}, off={off}, len={len}, pkts_inflight={tx_pkts_inflight}) failed rc={rc} os={os}"
+                );
+            }
+            tx_pkts_inflight += wr_pkts;
+            if signaled {
+                pending_tx_cqes += 1;
+                group_pkts = 0;
+                group_wrs = 0;
+            }
+            off += len;
+        }
+        credits -= 1;
+        let n = unsafe { ep.lib.poll_cq(ep.send_cq, 32, wc.as_mut_ptr()) };
+        if n > 0 {
+            process_tx_cqes(
+                &wc[..n as usize],
+                &mut tx_pkts_inflight,
+                &mut pending_tx_cqes,
+                &mut last_completed_win,
+            )?;
+        } else if n < 0 {
+            bail!("ibv_poll_cq(UC TX reap) failed rc={n}");
+        }
+    }
+
+    while pending_tx_cqes > 0 {
+        let n = unsafe { ep.lib.poll_cq(ep.send_cq, 32, wc.as_mut_ptr()) };
+        if n < 0 {
+            bail!("ibv_poll_cq(UC TX drain) failed rc={n}");
+        }
+        if n > 0 {
+            process_tx_cqes(
+                &wc[..n as usize],
+                &mut tx_pkts_inflight,
+                &mut pending_tx_cqes,
+                &mut last_completed_win,
+            )?;
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    Ok(())
+}
+
+fn uc_recv_stream(ep: &mut RdmaEndpoint, dst: &mut [u8], slot_bytes: usize) -> Result<()> {
     if dst.is_empty() {
         return Ok(());
     }
-    let mut received = 0usize;
-    let mut wc = [IbvWc::default(); 32];
-    let mut refill = Vec::with_capacity(64);
+    let usable_recv_wr = ep.max_recv_wr.min(MR_DATA_BYTES / slot_bytes.max(TB_PACKET));
+    let plan = plan_uc_window(usable_recv_wr, slot_bytes);
+    let credit_bytes = plan.credit_bytes;
+    let total_windows = (dst.len() + credit_bytes - 1) / credit_bytes;
+    let refill_thresh = (plan.credit_slots / 8).clamp(8, 128);
 
-    while received < dst.len() {
-        let n = unsafe { ep.lib.poll_cq(ep.cq, 32, wc.as_mut_ptr()) };
+    let mut dst_offset = 0usize;
+    let mut cur_win = 0usize;
+    let mut cur_win_end = credit_bytes.min(dst.len());
+    let mut ack_tx_inflight = 0usize;
+    let mut wc = [IbvWc::default(); 64];
+    let mut items = Vec::with_capacity(64);
+    let mut refill_slots = Vec::with_capacity(256);
+    let mut refill_sges = Vec::with_capacity(256);
+    let mut refill_wrs = Vec::with_capacity(256);
+
+    while dst_offset < dst.len() {
+        let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 64, wc.as_mut_ptr()) };
         if n < 0 {
             bail!("ibv_poll_cq(UC RX) failed rc={n}");
         }
@@ -1581,185 +2045,241 @@ fn uc_recv_slice(ep: &mut RdmaEndpoint, dst: &mut [u8]) -> Result<()> {
             std::hint::spin_loop();
             continue;
         }
+        items.clear();
+        for item in &wc[..n as usize] {
+            let blen = item.byte_len as usize;
+            let valid = item.status == IBV_WC_SUCCESS
+                || (item.status == IBV_WC_LOC_LEN_ERR && (blen == slot_bytes || blen == TB_PACKET));
+            if !valid {
+                bail!(
+                    "UC RX CQE error status={} byte_len={} wr_id={} vendor_err={}",
+                    item.status,
+                    item.byte_len,
+                    item.wr_id,
+                    item.vendor_err
+                );
+            }
+            let slot = item.wr_id as usize;
+            if slot >= usable_recv_wr || blen == 0 || blen > slot_bytes {
+                bail!("invalid UC RX slot={slot} byte_len={blen} (max_wr={usable_recv_wr}, slot_bytes={slot_bytes})");
+            }
+            items.push((slot, blen));
+        }
+
         {
             let mr = ep.mr.as_ref().context("missing UC recv MR")?;
             let ring_slice = unsafe { std::slice::from_raw_parts(mr.buf.ptr, mr.buf.len) };
+            let mut idx = 0usize;
+            while idx < items.len() && dst_offset < dst.len() {
+                let rem = dst.len() - dst_offset;
+                let (cnt, copy_len) = coalesce_contiguous_slots(&items, idx, slot_bytes, rem);
+                let src_start = items[idx].0 * slot_bytes;
+                dst[dst_offset..dst_offset + copy_len]
+                    .copy_from_slice(&ring_slice[src_start..src_start + copy_len]);
+                dst_offset += copy_len;
+                for k in 0..cnt {
+                    refill_slots.push(items[idx + k].0);
+                }
+                idx += cnt;
+            }
+            for &(extra_slot, _) in &items[idx..] {
+                refill_slots.push(extra_slot);
+            }
+        }
+
+        if refill_slots.len() >= refill_thresh || dst_offset >= cur_win_end || dst_offset >= dst.len()
+        {
+            if !refill_slots.is_empty() {
+                ep.post_uc_recv_slots_reusable(
+                    &refill_slots,
+                    slot_bytes,
+                    &mut refill_sges,
+                    &mut refill_wrs,
+                )?;
+                refill_slots.clear();
+            }
+        }
+        while cur_win < total_windows && dst_offset >= cur_win_end {
+            if cur_win + UC_INFLIGHT_WINDOWS < total_windows {
+                post_credit_ack(ep, &mut ack_tx_inflight)?;
+            }
+            cur_win += 1;
+            cur_win_end = ((cur_win + 1) * credit_bytes).min(dst.len());
+        }
+    }
+
+    if !refill_slots.is_empty() {
+        ep.post_uc_recv_slots_reusable(&refill_slots, slot_bytes, &mut refill_sges, &mut refill_wrs)?;
+    }
+    drain_send_cq_all(ep, &mut ack_tx_inflight)?;
+    Ok(())
+}
+
+fn write_imm_send_stream(ep: &mut RdmaEndpoint, peer: &HandshakeRail, src: &[u8]) -> Result<()> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let total_windows = (src.len() + WRITE_SLOT_BYTES - 1) / WRITE_SLOT_BYTES;
+    let mut credits = WRITE_SLOTS;
+    let mut tx_inflight = 0usize;
+    let mut ack_slots = Vec::with_capacity(16);
+    let mut wc = [IbvWc::default(); 16];
+
+    for w in 0..total_windows {
+        while credits == 0 {
+            credits += poll_credit_acks(ep, &mut ack_slots)?;
+        }
+        while tx_inflight >= WRITE_SLOTS {
+            let n = unsafe { ep.lib.poll_cq(ep.send_cq, 16, wc.as_mut_ptr()) };
+            if n < 0 {
+                bail!("ibv_poll_cq(WRITE TX) failed rc={n}");
+            }
+            if n > 0 {
+                for item in &wc[..n as usize] {
+                    if item.status != IBV_WC_SUCCESS {
+                        bail!(
+                            "WRITE TX CQE error status={} wr_id={} vendor_err={}",
+                            item.status,
+                            item.wr_id,
+                            item.vendor_err
+                        );
+                    }
+                    tx_inflight = tx_inflight.saturating_sub(1);
+                }
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+
+        let start = w * WRITE_SLOT_BYTES;
+        let end = (start + WRITE_SLOT_BYTES).min(src.len());
+        let len = end - start;
+        let slot = w % WRITE_SLOTS;
+        let mr_off = slot * WRITE_SLOT_BYTES;
+        let (mr_base, lkey) = {
+            let mr = ep.mr.as_mut().context("missing WRITE send MR")?;
+            mr.buf.as_mut_slice()[mr_off..mr_off + len].copy_from_slice(&src[start..end]);
+            (mr.buf.as_ptr_u64(), mr.lkey)
+        };
+
+        let mut sge = IbvSge {
+            addr: mr_base + mr_off as u64,
+            length: len as u32,
+            lkey,
+        };
+        let mut wr = IbvSendWr {
+            wr_id: w as u64,
+            next: ptr::null_mut(),
+            sg_list: &mut sge as *mut IbvSge,
+            num_sge: 1,
+            opcode: IBV_WR_RDMA_WRITE_WITH_IMM,
+            send_flags: IBV_SEND_SIGNALED,
+            imm_data: (w as u32).to_be(),
+            remote_addr: peer.remote_addr + mr_off as u64,
+            rkey: peer.rkey,
+            _tail: [0u8; 76],
+        };
+        let mut bad: *mut IbvSendWr = ptr::null_mut();
+        let rc = unsafe { ep.lib.post_send(ep.qp, &mut wr, &mut bad) };
+        if rc != 0 {
+            let os = std::io::Error::last_os_error();
+            bail!("ibv_post_send(WRITE_WITH_IMM w={w}) failed rc={rc} os={os}");
+        }
+        credits -= 1;
+        tx_inflight += 1;
+
+        let n = unsafe { ep.lib.poll_cq(ep.send_cq, 16, wc.as_mut_ptr()) };
+        if n > 0 {
             for item in &wc[..n as usize] {
-                let valid = item.status == IBV_WC_SUCCESS
-                    || (item.status == IBV_WC_LOC_LEN_ERR && item.byte_len == TB_PACKET as u32);
-                if !valid {
+                if item.status != IBV_WC_SUCCESS {
                     bail!(
-                        "UC RX CQE error status={} byte_len={} wr_id={} vendor_err={}",
+                        "WRITE TX CQE error status={} wr_id={} vendor_err={}",
                         item.status,
-                        item.byte_len,
                         item.wr_id,
                         item.vendor_err
                     );
                 }
-                let blen = item.byte_len as usize;
-                let slot = item.wr_id as usize;
-                if slot >= ep.max_recv_wr || blen == 0 || blen > TB_PACKET {
-                    bail!("invalid UC RX slot={slot} byte_len={blen}");
-                }
-                let rem = dst.len() - received;
-                let take = blen.min(rem);
-                let src_start = slot * TB_PACKET;
-                dst[received..received + take]
-                    .copy_from_slice(&ring_slice[src_start..src_start + take]);
-                received += take;
-                refill.push(slot);
+                tx_inflight = tx_inflight.saturating_sub(1);
             }
-        }
-        if refill.len() >= 32 || received >= dst.len() {
-            ep.post_uc_recv_slots(&refill)?;
-            refill.clear();
+        } else if n < 0 {
+            bail!("ibv_poll_cq(WRITE TX reap) failed rc={n}");
         }
     }
-    if !refill.is_empty() {
-        ep.post_uc_recv_slots(&refill)?;
-    }
+
+    drain_send_cq_all(ep, &mut tx_inflight)?;
     Ok(())
 }
 
-fn rc_post_recv_token(ep: &RdmaEndpoint, wr_id: u64) -> Result<()> {
-    let mr = ep.mr.as_ref().context("missing RC MR")?;
-    let mut sge = IbvSge {
-        addr: mr.buf.as_ptr_u64(),
-        length: 4,
-        lkey: mr.lkey,
-    };
-    let mut wr = IbvRecvWr {
-        wr_id,
-        next: ptr::null_mut(),
-        sg_list: &mut sge as *mut IbvSge,
-        num_sge: 1,
-        _pad: 0,
-    };
-    let mut bad: *mut IbvRecvWr = ptr::null_mut();
-    let rc = unsafe { ep.lib.post_recv(ep.qp, &mut wr, &mut bad) };
-    if rc != 0 {
-        bail!("ibv_post_recv(RC) failed rc={rc}");
-    }
-    Ok(())
-}
-
-fn rc_send_slice(
-    ep: &mut RdmaEndpoint,
-    src: &[u8],
-    remote_addr: u64,
-    rkey: u32,
-    seq: u32,
-) -> Result<()> {
-    if src.is_empty() {
-        return Ok(());
-    }
-    let mr = ep.mr.as_mut().context("missing RC send MR")?;
-    if src.len() > mr.buf.len {
-        bail!("RC window {} exceeds MR {}", src.len(), mr.buf.len);
-    }
-    mr.buf.as_mut_slice()[..src.len()].copy_from_slice(src);
-    let base_local = mr.buf.as_ptr_u64();
-    let lkey = mr.lkey;
-
-    let mut segs = Vec::new();
-    let mut off = 0usize;
-    while off < src.len() {
-        let len = (src.len() - off).min(RC_SEG_BYTES);
-        segs.push((off, len));
-        off += len;
-    }
-
-    let mut sges = Vec::with_capacity(segs.len());
-    let mut wrs = Vec::with_capacity(segs.len());
-    for (idx, &(s_off, s_len)) in segs.iter().enumerate() {
-        let is_last = idx + 1 == segs.len();
-        sges.push(IbvSge {
-            addr: base_local + s_off as u64,
-            length: s_len as u32,
-            lkey,
-        });
-        let mut wr = IbvSendWr {
-            wr_id: (u64::from(seq) << 16) | idx as u64,
-            next: ptr::null_mut(),
-            sg_list: ptr::null_mut(),
-            num_sge: 1,
-            opcode: if is_last {
-                IBV_WR_RDMA_WRITE_WITH_IMM
-            } else {
-                IBV_WR_RDMA_WRITE
-            },
-            send_flags: if is_last { IBV_SEND_SIGNALED } else { 0 },
-            imm_data: if is_last { seq.to_be() } else { 0 },
-            remote_addr: remote_addr + s_off as u64,
-            rkey,
-            _tail: [0u8; 76],
-        };
-        if is_last && s_len == 0 {
-            wr.num_sge = 0;
-        }
-        wrs.push(wr);
-    }
-    for i in 0..wrs.len() {
-        wrs[i].sg_list = &mut sges[i] as *mut IbvSge;
-        if i + 1 < wrs.len() {
-            wrs[i].next = &mut wrs[i + 1] as *mut IbvSendWr;
-        }
-    }
-
-    let mut bad: *mut IbvSendWr = ptr::null_mut();
-    let rc = unsafe { ep.lib.post_send(ep.qp, wrs.as_mut_ptr(), &mut bad) };
-    if rc != 0 {
-        bail!("ibv_post_send(RC WRITE_WITH_IMM) failed rc={rc}");
-    }
-    let mut wc = IbvWc::default();
-    loop {
-        let n = unsafe { ep.lib.poll_cq(ep.cq, 1, &mut wc) };
-        if n < 0 {
-            bail!("ibv_poll_cq(RC TX) failed rc={n}");
-        }
-        if n > 0 {
-            if wc.status != IBV_WC_SUCCESS {
-                bail!("RC TX CQE error status={} vendor_err={}", wc.status, wc.vendor_err);
-            }
-            break;
-        }
-        std::hint::spin_loop();
-    }
-    Ok(())
-}
-
-fn rc_recv_slice(ep: &mut RdmaEndpoint, dst: &mut [u8], expected_seq: u32) -> Result<()> {
+fn write_imm_recv_stream(ep: &mut RdmaEndpoint, dst: &mut [u8]) -> Result<()> {
     if dst.is_empty() {
         return Ok(());
     }
-    let mut wc = IbvWc::default();
-    loop {
-        let n = unsafe { ep.lib.poll_cq(ep.cq, 1, &mut wc) };
+    let total_windows = (dst.len() + WRITE_SLOT_BYTES - 1) / WRITE_SLOT_BYTES;
+    let mut w = 0usize;
+    let mut ack_tx_inflight = 0usize;
+    let mut repost = Vec::with_capacity(16);
+    let mut wc = [IbvWc::default(); 16];
+
+    while w < total_windows {
+        let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 16, wc.as_mut_ptr()) };
         if n < 0 {
-            bail!("ibv_poll_cq(RC RX) failed rc={n}");
+            bail!("ibv_poll_cq(WRITE RX) failed rc={n}");
         }
-        if n > 0 {
-            if wc.status != IBV_WC_SUCCESS {
-                bail!("RC RX CQE error status={} vendor_err={}", wc.status, wc.vendor_err);
-            }
-            if wc.opcode != IBV_WC_RECV_RDMA_WITH_IMM {
-                bail!("RC RX unexpected CQE opcode={}", wc.opcode);
-            }
-            let got_seq = u32::from_be(wc.imm_data);
-            if got_seq != expected_seq {
-                bail!("RC RX seq mismatch: expected {expected_seq}, got {got_seq}");
-            }
-            let mr = ep.mr.as_ref().context("missing RC recv MR")?;
-            let src_slice = unsafe { std::slice::from_raw_parts(mr.buf.ptr, dst.len()) };
-            dst.copy_from_slice(src_slice);
-            rc_post_recv_token(ep, u64::from(expected_seq) + 1)?;
-            return Ok(());
+        if n == 0 {
+            std::hint::spin_loop();
+            continue;
         }
-        std::hint::spin_loop();
+        {
+            let mr = ep.mr.as_ref().context("missing WRITE recv MR")?;
+            let ring_slice = unsafe { std::slice::from_raw_parts(mr.buf.ptr, mr.buf.len) };
+            for item in &wc[..n as usize] {
+                if item.status != IBV_WC_SUCCESS {
+                    bail!(
+                        "WRITE RX CQE error status={} vendor_err={}",
+                        item.status,
+                        item.vendor_err
+                    );
+                }
+                if item.opcode != IBV_WC_RECV_RDMA_WITH_IMM {
+                    bail!("WRITE RX unexpected CQE opcode={}", item.opcode);
+                }
+                let got_seq = u32::from_be(item.imm_data);
+                if got_seq != w as u32 {
+                    bail!("WRITE RX seq mismatch: expected {w}, got {got_seq}");
+                }
+                let slot = w % WRITE_SLOTS;
+                let start = w * WRITE_SLOT_BYTES;
+                let end = (start + WRITE_SLOT_BYTES).min(dst.len());
+                let len = end - start;
+                let mr_off = slot * WRITE_SLOT_BYTES;
+                dst[start..end].copy_from_slice(&ring_slice[mr_off..mr_off + len]);
+                repost.push(item.wr_id as usize);
+                w += 1;
+            }
+        }
+        if !repost.is_empty() {
+            let sent_count = repost.len();
+            ep.post_write_imm_recv_slots(&repost)?;
+            repost.clear();
+            let prev_w = w - sent_count;
+            for idx in prev_w..w {
+                if idx + WRITE_SLOTS < total_windows {
+                    post_credit_ack(ep, &mut ack_tx_inflight)?;
+                }
+            }
+        }
     }
+
+    drain_send_cq_all(ep, &mut ack_tx_inflight)?;
+    Ok(())
 }
 
-fn open_rail_endpoints(cfg: &RdmaConfig, rail_count: Option<usize>) -> Result<(Arc<VerbsLib>, Vec<RdmaEndpoint>)> {
+fn open_rail_endpoints(
+    cfg: &RdmaConfig,
+    rail_count: Option<usize>,
+    target_send_wr: usize,
+    target_recv_wr: usize,
+) -> Result<(Arc<VerbsLib>, Vec<RdmaEndpoint>)> {
     let lib = VerbsLib::open(&cfg.devices)?;
     let count = rail_count.unwrap_or_else(|| cfg.devices.len().max(1));
     if !cfg.devices.is_empty() && cfg.devices.len() != count {
@@ -1772,38 +2292,43 @@ fn open_rail_endpoints(cfg: &RdmaConfig, rail_count: Option<usize>) -> Result<(A
     let mut eps = Vec::with_capacity(count);
     for i in 0..count {
         let want = cfg.devices.get(i).map(String::as_str);
-        let probe_mode = cfg.qp_mode;
-        // Pick MR size from selected mode after checking link_layer/device name.
-        let preliminary_uc = match probe_mode {
-            RdmaQpMode::Uc => true,
-            RdmaQpMode::Rc => false,
-            RdmaQpMode::Auto => want
-                .map(|d| d.starts_with("rdma_en") || d.starts_with("usb4_rdma"))
-                .unwrap_or(cfg!(target_os = "macos")),
-        };
-        let mr_bytes = if preliminary_uc {
-            TB_SEND_MR_BYTES.max(TB_RECV_RING * TB_PACKET)
-        } else {
-            RC_MR_BYTES
-        };
         let ep = RdmaEndpoint::open(
             Arc::clone(&lib),
             want,
-            probe_mode,
+            cfg.qp_mode,
             cfg.gid_for_rail(i),
-            mr_bytes,
+            target_send_wr,
+            target_recv_wr,
+            TOTAL_MR_BYTES,
         )?;
         eps.push(ep);
     }
     Ok((lib, eps))
 }
 
-fn window_size_for_ep(ep: &RdmaEndpoint) -> usize {
-    if ep.qp_mode == RdmaQpMode::Uc {
-        TB_WINDOW_BYTES.min((ep.max_recv_wr / 2).max(16) * TB_PACKET)
-    } else {
-        RC_MR_BYTES
+fn arm_client_ack_recvs(endpoints: &[RdmaEndpoint]) -> Result<()> {
+    let slots: Vec<usize> = (0..ACK_RECV_COUNT).collect();
+    for ep in endpoints {
+        ep.post_ack_recv_slots(&slots)?;
     }
+    Ok(())
+}
+
+fn arm_server_data_recvs(endpoints: &[RdmaEndpoint], uc_write: bool, slot_bytes: usize) -> Result<()> {
+    for ep in endpoints {
+        let use_write = ep.qp_mode == RdmaQpMode::Rc || (ep.qp_mode == RdmaQpMode::Uc && uc_write);
+        if use_write {
+            let slots: Vec<usize> = (0..WRITE_RECV_RING).collect();
+            ep.post_write_imm_recv_slots(&slots)?;
+        } else {
+            let usable = ep.max_recv_wr.min(MR_DATA_BYTES / slot_bytes.max(TB_PACKET));
+            let all_slots: Vec<usize> = (0..usable).collect();
+            let mut sges = Vec::with_capacity(usable);
+            let mut wrs = Vec::with_capacity(usable);
+            ep.post_uc_recv_slots_reusable(&all_slots, slot_bytes, &mut sges, &mut wrs)?;
+        }
+    }
+    Ok(())
 }
 
 fn transfer_client_stripes(
@@ -1812,91 +2337,45 @@ fn transfer_client_stripes(
     peer_rails: &[HandshakeRail],
     payload: &[u8],
     chunk_kb: usize,
+    uc_write: bool,
+    slot_bytes: usize,
 ) -> Result<()> {
-    if payload.is_empty() {
-        let mut ready = [0u8; 1];
-        stream.read_exact(&mut ready)?;
-        if ready[0] != b'R' {
-            bail!("expected RDMA READY 'R', got {:?}", ready[0]);
-        }
-        return Ok(());
-    }
-    let n = endpoints.len();
-    let stripes = plan_rail_stripes(payload.len(), n, TB_PACKET);
-    let win = endpoints
-        .iter()
-        .map(window_size_for_ep)
-        .min()
-        .unwrap_or(TB_WINDOW_BYTES);
-    let max_rounds = stripes
-        .iter()
-        .map(|s| if s.len == 0 { 0 } else { (s.len + win - 1) / win })
-        .max()
-        .unwrap_or(0);
-
+    stream.write_all(b"C")?;
+    stream.flush()?;
     let mut ready = [0u8; 1];
     stream.read_exact(&mut ready).context("waiting for RDMA server READY")?;
     if ready[0] != b'R' {
         bail!("expected RDMA READY 'R', got {:?}", ready[0]);
     }
+    if payload.is_empty() {
+        let mut done = [0u8; 1];
+        stream.read_exact(&mut done).context("waiting for RDMA DONE")?;
+        if done[0] != b'D' {
+            bail!("expected RDMA DONE 'D', got {:?}", done[0]);
+        }
+        return Ok(());
+    }
 
+    let n = endpoints.len();
+    let stripes = plan_rail_stripes(payload.len(), n, TB_PACKET);
     let chunk_bytes = chunk_kb * 1024;
-    let barrier = Barrier::new(n);
-    let aborted = AtomicBool::new(false);
-    let stream_mu = std::sync::Mutex::new(stream);
 
     std::thread::scope(|s| -> Result<()> {
         let mut handles = Vec::with_capacity(n);
         for (r, (ep, stripe)) in endpoints.iter_mut().zip(stripes.iter()).enumerate() {
             let stripe_slice = &payload[stripe.offset..stripe.offset + stripe.len];
             let peer = &peer_rails[r];
-            let barrier_ref = &barrier;
-            let aborted_ref = &aborted;
-            let stream_ref = &stream_mu;
             handles.push(s.spawn(move || -> Result<()> {
-                for round in 0..max_rounds {
-                    let start = round * win;
-                    if start < stripe_slice.len() && !aborted_ref.load(Ordering::Relaxed) {
-                        let end = (start + win).min(stripe_slice.len());
-                        let sub = &stripe_slice[start..end];
-                        let res = if ep.qp_mode == RdmaQpMode::Uc {
-                            let cap = if peer.max_msg_sz > 0 {
-                                chunk_bytes.min(peer.max_msg_sz as usize)
-                            } else {
-                                chunk_bytes
-                            };
-                            uc_send_slice(ep, sub, cap)
-                        } else {
-                            rc_send_slice(ep, sub, peer.remote_addr, peer.rkey, round as u32)
-                        };
-                        if let Err(e) = res {
-                            aborted_ref.store(true, Ordering::Relaxed);
-                            barrier_ref.wait();
-                            return Err(e);
-                        }
-                    }
-                    barrier_ref.wait();
-                    if r == 0 {
-                        if aborted_ref.load(Ordering::Relaxed) {
-                            return Ok(());
-                        }
-                        let mut ack = [0u8; 1];
-                        let mut guard = stream_ref.lock().unwrap();
-                        guard
-                            .read_exact(&mut ack)
-                            .with_context(|| format!("waiting for RDMA round {round} credit ack"))?;
-                        if ack[0] != b'A' {
-                            aborted_ref.store(true, Ordering::Relaxed);
-                            barrier_ref.wait();
-                            bail!("expected RDMA credit ack 'A', got {:?}", ack[0]);
-                        }
-                    }
-                    barrier_ref.wait();
-                    if aborted_ref.load(Ordering::Relaxed) {
-                        return Ok(());
-                    }
+                if stripe_slice.is_empty() {
+                    return Ok(());
                 }
-                Ok(())
+                let use_write = ep.qp_mode == RdmaQpMode::Rc
+                    || (ep.qp_mode == RdmaQpMode::Uc && uc_write);
+                if use_write {
+                    write_imm_send_stream(ep, peer, stripe_slice)
+                } else {
+                    uc_send_stream(ep, peer, stripe_slice, chunk_bytes, slot_bytes)
+                }
             }));
         }
         for h in handles {
@@ -1905,94 +2384,57 @@ fn transfer_client_stripes(
         Ok(())
     })?;
 
+    let mut done = [0u8; 1];
+    stream.read_exact(&mut done).context("waiting for RDMA DONE")?;
+    if done[0] != b'D' {
+        bail!("expected RDMA DONE 'D', got {:?}", done[0]);
+    }
     Ok(())
 }
 
-fn transfer_server_stripes(
+fn transfer_server_stripes_into(
     stream: &mut TcpStream,
     endpoints: &mut [RdmaEndpoint],
-    total_bytes: usize,
-) -> Result<Vec<u8>> {
-    if total_bytes == 0 {
-        stream.write_all(b"R")?;
-        stream.flush()?;
-        return Ok(Vec::new());
-    }
-    let n = endpoints.len();
-    let stripes = plan_rail_stripes(total_bytes, n, TB_PACKET);
-    let win = endpoints
-        .iter()
-        .map(window_size_for_ep)
-        .min()
-        .unwrap_or(TB_WINDOW_BYTES);
-    let max_rounds = stripes
-        .iter()
-        .map(|s| if s.len == 0 { 0 } else { (s.len + win - 1) / win })
-        .max()
-        .unwrap_or(0);
-
-    // Post initial receive WRs AFTER QPs are in RTS, before signaling READY.
-    for (r, ep) in endpoints.iter().enumerate() {
-        if stripes[r].len == 0 {
-            continue;
-        }
-        if ep.qp_mode == RdmaQpMode::Uc {
-            let all_slots: Vec<usize> = (0..ep.max_recv_wr).collect();
-            ep.post_uc_recv_slots(&all_slots)?;
-        } else {
-            rc_post_recv_token(ep, 1)?;
-        }
+    dst: &mut [u8],
+    uc_write: bool,
+    slot_bytes: usize,
+) -> Result<()> {
+    let mut client_ready = [0u8; 1];
+    stream
+        .read_exact(&mut client_ready)
+        .context("waiting for RDMA client READY 'C'")?;
+    if client_ready[0] != b'C' {
+        bail!("expected RDMA client READY 'C', got {:?}", client_ready[0]);
     }
     stream.write_all(b"R")?;
     stream.flush()?;
+    if dst.is_empty() {
+        stream.write_all(b"D")?;
+        stream.flush()?;
+        return Ok(());
+    }
 
-    let mut out = vec![0u8; total_bytes];
-    let out_ptr = out.as_mut_ptr() as usize;
-    let barrier = Barrier::new(n);
-    let aborted = AtomicBool::new(false);
-    let stream_mu = std::sync::Mutex::new(stream);
+    let n = endpoints.len();
+    let stripes = plan_rail_stripes(dst.len(), n, TB_PACKET);
+    let out_ptr = dst.as_mut_ptr() as usize;
 
     std::thread::scope(|s| -> Result<()> {
         let mut handles = Vec::with_capacity(n);
-        for (r, (ep, stripe)) in endpoints.iter_mut().zip(stripes.iter()).enumerate() {
+        for (ep, stripe) in endpoints.iter_mut().zip(stripes.iter()) {
             let dst_slice = unsafe {
                 std::slice::from_raw_parts_mut((out_ptr + stripe.offset) as *mut u8, stripe.len)
             };
-            let barrier_ref = &barrier;
-            let aborted_ref = &aborted;
-            let stream_ref = &stream_mu;
             handles.push(s.spawn(move || -> Result<()> {
-                for round in 0..max_rounds {
-                    let start = round * win;
-                    if start < dst_slice.len() && !aborted_ref.load(Ordering::Relaxed) {
-                        let end = (start + win).min(dst_slice.len());
-                        let sub = &mut dst_slice[start..end];
-                        let res = if ep.qp_mode == RdmaQpMode::Uc {
-                            uc_recv_slice(ep, sub)
-                        } else {
-                            rc_recv_slice(ep, sub, round as u32)
-                        };
-                        if let Err(e) = res {
-                            aborted_ref.store(true, Ordering::Relaxed);
-                            barrier_ref.wait();
-                            return Err(e);
-                        }
-                    }
-                    barrier_ref.wait();
-                    if r == 0 {
-                        if aborted_ref.load(Ordering::Relaxed) {
-                            return Ok(());
-                        }
-                        let mut guard = stream_ref.lock().unwrap();
-                        guard.write_all(b"A")?;
-                        guard.flush()?;
-                    }
-                    barrier_ref.wait();
-                    if aborted_ref.load(Ordering::Relaxed) {
-                        return Ok(());
-                    }
+                if dst_slice.is_empty() {
+                    return Ok(());
                 }
-                Ok(())
+                let use_write = ep.qp_mode == RdmaQpMode::Rc
+                    || (ep.qp_mode == RdmaQpMode::Uc && uc_write);
+                if use_write {
+                    write_imm_recv_stream(ep, dst_slice)
+                } else {
+                    uc_recv_stream(ep, dst_slice, slot_bytes)
+                }
             }));
         }
         for h in handles {
@@ -2001,7 +2443,9 @@ fn transfer_server_stripes(
         Ok(())
     })?;
 
-    Ok(out)
+    stream.write_all(b"D")?;
+    stream.flush()?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -2055,12 +2499,18 @@ pub fn send_snapshot_rdma(
         .with_context(|| format!("connecting RDMA control stream to {host_port}"))?;
     stream.set_nodelay(true)?;
 
-    let (_lib, mut eps) = open_rail_endpoints(cfg, None)?;
+    let uc_write = cfg.qp_mode == RdmaQpMode::Rc || UcTransportMode::from_env().resolve_uc_write();
+    let slot_kb = env_uc_slot_kb();
+    let slot_bytes = slot_kb * 1024;
+    let (_lib, mut eps) = open_rail_endpoints(cfg, None, 2048, ACK_RECV_COUNT.max(64))?;
     let req = HandshakeReq {
         op: "push".to_owned(),
         model: model.to_owned(),
         meta_json: meta_json.to_owned(),
         total_bytes: payload.len(),
+        iters: 1,
+        uc_write,
+        slot_kb,
         rails: eps.iter().map(RdmaEndpoint::handshake_info).collect(),
     };
     write_magic_value(&mut stream, &req.to_json())?;
@@ -2080,9 +2530,18 @@ pub fn send_snapshot_rdma(
     for (ep, peer) in eps.iter().zip(resp.rails.iter()) {
         ep.connect(peer)?;
     }
+    arm_client_ack_recvs(&eps)?;
 
     let t0 = Instant::now();
-    transfer_client_stripes(&mut stream, &mut eps, &resp.rails, payload, cfg.chunk_kb)?;
+    transfer_client_stripes(
+        &mut stream,
+        &mut eps,
+        &resp.rails,
+        payload,
+        cfg.chunk_kb,
+        uc_write,
+        slot_bytes,
+    )?;
     let transfer_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     let mut len_buf = [0u8; 4];
@@ -2109,16 +2568,19 @@ pub struct ServerRdmaPayload {
     pub transfer_ms: f64,
 }
 
-pub fn receive_rdma_request(
+fn setup_server_endpoints(
     stream: &mut TcpStream,
-    prefetched_magic: Option<[u8; 8]>,
+    req: &HandshakeReq,
     cfg: &RdmaConfig,
-) -> Result<ServerRdmaPayload> {
-    let _ = stream.set_nodelay(true);
-    let req_val = read_magic_value(stream, prefetched_magic)?;
-    let req = HandshakeReq::from_json(&req_val)?;
-    let open_res = open_rail_endpoints(cfg, Some(req.rails.len()));
-    let (_lib, mut eps) = match open_res {
+) -> Result<(Arc<VerbsLib>, Vec<RdmaEndpoint>, usize)> {
+    let slot_bytes = req.slot_kb * 1024;
+    let target_recv_wr = if req.uc_write {
+        WRITE_RECV_RING.max(64)
+    } else {
+        (MR_DATA_BYTES / slot_bytes.max(TB_PACKET)).clamp(16, TB_RECV_RING)
+    };
+    let open_res = open_rail_endpoints(cfg, Some(req.rails.len()), 128, target_recv_wr);
+    let (lib, eps) = match open_res {
         Ok(pair) => pair,
         Err(e) => {
             let err_resp = HandshakeResp {
@@ -2130,6 +2592,16 @@ pub fn receive_rdma_request(
             return Err(e);
         }
     };
+    if req.uc_write && eps.iter().any(|e| !e.supports_remote_write) {
+        let msg = "RDMA server endpoint does not support REMOTE_WRITE on UC".to_owned();
+        let err_resp = HandshakeResp {
+            ok: false,
+            error: msg.clone(),
+            rails: Vec::new(),
+        };
+        let _ = write_magic_value(stream, &err_resp.to_json());
+        bail!("{msg}");
+    }
     for (ep, peer) in eps.iter().zip(req.rails.iter()) {
         if let Err(e) = ep.connect(peer) {
             let err_resp = HandshakeResp {
@@ -2141,15 +2613,37 @@ pub fn receive_rdma_request(
             return Err(e);
         }
     }
+    if let Err(e) = arm_server_data_recvs(&eps, req.uc_write, slot_bytes) {
+        let err_resp = HandshakeResp {
+            ok: false,
+            error: format!("{e:#}"),
+            rails: Vec::new(),
+        };
+        let _ = write_magic_value(stream, &err_resp.to_json());
+        return Err(e);
+    }
     let resp = HandshakeResp {
         ok: true,
         error: String::new(),
         rails: eps.iter().map(RdmaEndpoint::handshake_info).collect(),
     };
     write_magic_value(stream, &resp.to_json())?;
+    Ok((lib, eps, slot_bytes))
+}
 
+pub fn receive_rdma_request(
+    stream: &mut TcpStream,
+    prefetched_magic: Option<[u8; 8]>,
+    cfg: &RdmaConfig,
+) -> Result<ServerRdmaPayload> {
+    let _ = stream.set_nodelay(true);
+    let req_val = read_magic_value(stream, prefetched_magic)?;
+    let req = HandshakeReq::from_json(&req_val)?;
+    let (_lib, mut eps, slot_bytes) = setup_server_endpoints(stream, &req, cfg)?;
+
+    let mut payload = vec![0u8; req.total_bytes];
     let t0 = Instant::now();
-    let payload = transfer_server_stripes(stream, &mut eps, req.total_bytes)?;
+    transfer_server_stripes_into(stream, &mut eps, &mut payload, req.uc_write, slot_bytes)?;
     let transfer_ms = t0.elapsed().as_secs_f64() * 1e3;
     let rails = eps.len();
     Ok(ServerRdmaPayload {
@@ -2180,6 +2674,12 @@ pub struct RdmaBenchReceipt {
     pub devices_client: Vec<String>,
     pub devices_server: Vec<String>,
     pub qp_mode: String,
+    pub uc_mode: String,
+    pub slot_kb: usize,
+    pub chunk_kb: usize,
+    pub credit_kb: usize,
+    pub persistent_qp: bool,
+    pub qp_setup_ms: f64,
     pub rails: usize,
     pub bytes: usize,
     pub warmup_iters: usize,
@@ -2189,6 +2689,7 @@ pub struct RdmaBenchReceipt {
     pub median_gbps: f64,
     pub max_gbps: f64,
     pub median_ms: f64,
+    pub server_median_gbps: f64,
 }
 
 impl RdmaBenchReceipt {
@@ -2199,6 +2700,12 @@ impl RdmaBenchReceipt {
             "devices_client": self.devices_client,
             "devices_server": self.devices_server,
             "qp_mode": self.qp_mode,
+            "uc_mode": self.uc_mode,
+            "slot_kb": self.slot_kb,
+            "chunk_kb": self.chunk_kb,
+            "credit_kb": self.credit_kb,
+            "persistent_qp": self.persistent_qp,
+            "qp_setup_ms": self.qp_setup_ms,
             "rails": self.rails,
             "bytes": self.bytes,
             "warmup_iters": self.warmup_iters,
@@ -2208,41 +2715,82 @@ impl RdmaBenchReceipt {
             "median_gbps": self.median_gbps,
             "max_gbps": self.max_gbps,
             "median_ms": self.median_ms,
+            "server_median_gbps": self.server_median_gbps,
         })
     }
 }
 
-pub fn run_rdma_bench_server(bind_addr: &str, cfg: &RdmaConfig) -> Result<()> {
-    let listener = TcpListener::bind(bind_addr)
-        .with_context(|| format!("binding RDMA bench server on {bind_addr}"))?;
-    eprintln!("rlx-openai rdma bench server listening on {bind_addr}");
-    for conn in listener.incoming() {
-        let mut stream = conn?;
-        let srv = receive_rdma_request(&mut stream, None, cfg)?;
-        let digest = fnv1a_64(&srv.payload);
-        let devices: Vec<String> = if cfg.devices.is_empty() {
-            vec!["auto".to_owned()]
+fn handle_bench_conn(
+    mut stream: TcpStream,
+    cfg: &RdmaConfig,
+    devices: &[String],
+) -> Result<()> {
+    let _ = stream.set_nodelay(true);
+    let req_val = read_magic_value(&mut stream, None)?;
+    let req = HandshakeReq::from_json(&req_val)?;
+    let (_lib, mut eps, slot_bytes) = setup_server_endpoints(&mut stream, &req, cfg)?;
+    let mut dst = vec![0u8; req.total_bytes];
+    let rails = eps.len();
+    let qp_mode = eps
+        .first()
+        .map(|e| e.qp_mode.as_str().to_owned())
+        .unwrap_or_else(|| cfg.qp_mode.as_str().to_owned());
+
+    for _iter in 0..req.iters {
+        let t0 = Instant::now();
+        transfer_server_stripes_into(&mut stream, &mut eps, &mut dst, req.uc_write, slot_bytes)?;
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        let digest = fnv1a_64(&dst);
+        let gbps = if elapsed_s > 0.0 {
+            (dst.len() as f64 * 8.0) / elapsed_s / 1e9
         } else {
-            cfg.devices.clone()
+            0.0
         };
         let ack = json!({
             "ok": true,
             "fnv1a": digest,
-            "bytes": srv.payload.len(),
-            "transfer_ms": srv.transfer_ms,
+            "bytes": dst.len(),
+            "transfer_ms": (elapsed_s * 1e3 * 1000.0).round() / 1000.0,
+            "gbps": (gbps * 1000.0).round() / 1000.0,
             "devices": devices,
-            "qp_mode": srv
-                .req
-                .rails
-                .first()
-                .map(|r| r.qp_mode.as_str().to_owned())
-                .unwrap_or_else(|| cfg.qp_mode.as_str().to_owned()),
-            "rails": srv.rails,
+            "qp_mode": qp_mode,
+            "rails": rails,
         });
         let body = serde_json::to_vec(&ack)?;
         stream.write_all(&(body.len() as u32).to_le_bytes())?;
         stream.write_all(&body)?;
         stream.flush()?;
+    }
+    Ok(())
+}
+
+pub fn run_rdma_bench_server(bind_addr: &str, cfg: &RdmaConfig) -> Result<()> {
+    let listener = TcpListener::bind(bind_addr)
+        .with_context(|| format!("binding RDMA bench server on {bind_addr}"))?;
+    let max_sessions = std::env::var("RLX_RDMA_BENCH_SESSIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    eprintln!(
+        "rlx-openai rdma bench server listening on {bind_addr} (max_sessions={:?})",
+        max_sessions
+    );
+    let devices: Vec<String> = if cfg.devices.is_empty() {
+        vec!["auto".to_owned()]
+    } else {
+        cfg.devices.clone()
+    };
+
+    let mut handled = 0usize;
+    for conn in listener.incoming() {
+        let stream = conn?;
+        if let Err(e) = handle_bench_conn(stream, cfg, &devices) {
+            eprintln!("rdma bench server session error: {e:#}");
+        }
+        handled += 1;
+        if max_sessions.is_some_and(|m| handled >= m) {
+            break;
+        }
     }
     Ok(())
 }
@@ -2261,42 +2809,86 @@ pub fn run_rdma_bench_client(
 
     let warmup_iters = 1usize;
     let timed_iters = 5usize;
+    let total_iters = warmup_iters + timed_iters;
+    let uc_mode_env = UcTransportMode::from_env();
+    let uc_write = cfg.qp_mode == RdmaQpMode::Rc || uc_mode_env.resolve_uc_write();
+    let slot_kb = env_uc_slot_kb();
+    let slot_bytes = slot_kb * 1024;
+
+    let t_setup = Instant::now();
+    let mut stream = TcpStream::connect(peer_addr)
+        .with_context(|| format!("connecting RDMA bench client to {peer_addr}"))?;
+    stream.set_nodelay(true)?;
+    let (_lib, mut eps) = open_rail_endpoints(cfg, None, 2048, ACK_RECV_COUNT.max(64))?;
+    if uc_write && eps.iter().any(|e| !e.supports_remote_write) {
+        bail!("local RDMA device does not support REMOTE_WRITE on UC");
+    }
+    let req = HandshakeReq {
+        op: "bench".to_owned(),
+        model: "bench".to_owned(),
+        meta_json: "{}".to_owned(),
+        total_bytes: payload.len(),
+        iters: total_iters,
+        uc_write,
+        slot_kb,
+        rails: eps.iter().map(RdmaEndpoint::handshake_info).collect(),
+    };
+    write_magic_value(&mut stream, &req.to_json())?;
+    let resp_val = read_magic_value(&mut stream, None)?;
+    let resp = HandshakeResp::from_json(&resp_val)?;
+    if !resp.ok {
+        bail!("RDMA bench server rejected handshake: {}", resp.error);
+    }
+    for (ep, peer) in eps.iter().zip(resp.rails.iter()) {
+        ep.connect(peer)?;
+    }
+    arm_client_ack_recvs(&eps)?;
+    let qp_setup_ms = (t_setup.elapsed().as_secs_f64() * 1e3 * 1000.0).round() / 1000.0;
+
+    let resolved_mode = eps
+        .first()
+        .map(|e| e.qp_mode.as_str().to_owned())
+        .unwrap_or_else(|| "uc".to_owned());
+    let resolved_rails = eps.len();
+    let effective_write = eps
+        .first()
+        .map(|e| e.qp_mode == RdmaQpMode::Rc || uc_write)
+        .unwrap_or(uc_write);
+    let uc_mode_str = if resolved_mode == "rc" {
+        "rc_write_imm"
+    } else if effective_write {
+        "uc_write_imm"
+    } else {
+        "uc_send"
+    };
+    let credit_kb = if effective_write {
+        WRITE_SLOT_BYTES / 1024
+    } else {
+        let peer_wr = resp
+            .rails
+            .first()
+            .map(|r| r.max_recv_wr as usize)
+            .unwrap_or(TB_RECV_RING);
+        plan_uc_window(peer_wr, slot_bytes).credit_bytes / 1024
+    };
+
     let mut iters_gbps = Vec::with_capacity(timed_iters);
     let mut iters_ms = Vec::with_capacity(timed_iters);
+    let mut srv_gbps_list = Vec::with_capacity(timed_iters);
     let mut server_devs = Vec::new();
-    let mut resolved_mode = cfg.qp_mode.as_str().to_owned();
-    let mut resolved_rails = cfg.devices.len().max(1);
     let checksum_ok = true;
 
-    for iter in 0..(warmup_iters + timed_iters) {
-        let mut stream = TcpStream::connect(peer_addr)
-            .with_context(|| format!("connecting RDMA bench client to {peer_addr}"))?;
-        stream.set_nodelay(true)?;
-        let (_lib, mut eps) = open_rail_endpoints(cfg, None)?;
-        let req = HandshakeReq {
-            op: "bench".to_owned(),
-            model: "bench".to_owned(),
-            meta_json: "{}".to_owned(),
-            total_bytes: payload.len(),
-            rails: eps.iter().map(RdmaEndpoint::handshake_info).collect(),
-        };
-        write_magic_value(&mut stream, &req.to_json())?;
-        let resp_val = read_magic_value(&mut stream, None)?;
-        let resp = HandshakeResp::from_json(&resp_val)?;
-        if !resp.ok {
-            bail!("RDMA bench server rejected handshake: {}", resp.error);
-        }
-        for (ep, peer) in eps.iter().zip(resp.rails.iter()) {
-            ep.connect(peer)?;
-        }
-        resolved_mode = eps
-            .first()
-            .map(|e| e.qp_mode.as_str().to_owned())
-            .unwrap_or_else(|| "uc".to_owned());
-        resolved_rails = eps.len();
-
+    for iter in 0..total_iters {
         let t0 = Instant::now();
-        transfer_client_stripes(&mut stream, &mut eps, &resp.rails, &payload, cfg.chunk_kb)?;
+        transfer_client_stripes(
+            &mut stream,
+            &mut eps,
+            &resp.rails,
+            &payload,
+            cfg.chunk_kb,
+            uc_write,
+            slot_bytes,
+        )?;
         let elapsed_s = t0.elapsed().as_secs_f64();
 
         let mut len_buf = [0u8; 4];
@@ -2323,10 +2915,12 @@ pub fn run_rdma_bench_client(
                     .collect()
             })
             .unwrap_or_default();
+        let srv_gbps = ack.get("gbps").and_then(Value::as_f64).unwrap_or(0.0);
         if iter >= warmup_iters {
             let gbps = (bytes as f64 * 8.0) / elapsed_s / 1e9;
             iters_gbps.push((gbps * 1000.0).round() / 1000.0);
             iters_ms.push((elapsed_s * 1000.0 * 1000.0).round() / 1000.0);
+            srv_gbps_list.push(srv_gbps);
         }
     }
 
@@ -2334,6 +2928,8 @@ pub fn run_rdma_bench_client(
     sorted_gbps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mut sorted_ms = iters_ms.clone();
     sorted_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut sorted_srv = srv_gbps_list.clone();
+    sorted_srv.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
     let receipt = RdmaBenchReceipt {
         transport: "rdma",
@@ -2345,6 +2941,12 @@ pub fn run_rdma_bench_client(
         },
         devices_server: server_devs,
         qp_mode: resolved_mode,
+        uc_mode: uc_mode_str.to_owned(),
+        slot_kb,
+        chunk_kb: cfg.chunk_kb,
+        credit_kb,
+        persistent_qp: true,
+        qp_setup_ms,
         rails: resolved_rails,
         bytes,
         warmup_iters,
@@ -2354,6 +2956,7 @@ pub fn run_rdma_bench_client(
         median_gbps: sorted_gbps[sorted_gbps.len() / 2],
         max_gbps: *sorted_gbps.last().unwrap_or(&0.0),
         median_ms: sorted_ms[sorted_ms.len() / 2],
+        server_median_gbps: sorted_srv[sorted_srv.len() / 2],
     };
     println!("{}", serde_json::to_string_pretty(&receipt.to_json())?);
     Ok(receipt)
@@ -2452,6 +3055,54 @@ mod tests {
     }
 
     #[test]
+    fn uc_window_plan_respects_ring_and_mr_budgets() {
+        for max_wr in [3072usize, 2048, 1024, 512, 256, 64] {
+            for slot_kb in [4usize, 64, 256, 1024] {
+                let slot = slot_kb * 1024;
+                let usable_wr = max_wr.min(MR_DATA_BYTES / slot);
+                if usable_wr < 3 {
+                    continue;
+                }
+                let plan = plan_uc_window(usable_wr, slot);
+                assert!(plan.credit_slots >= 1);
+                assert!(2 * plan.credit_slots < usable_wr || usable_wr == 3);
+                assert!(3 * plan.credit_bytes <= MR_DATA_BYTES);
+                assert!(plan.credit_bytes >= slot);
+            }
+        }
+        let mac_4k = plan_uc_window(2048, 4096);
+        assert_eq!(mac_4k.credit_slots, 512);
+        assert_eq!(mac_4k.credit_bytes, 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn coalesce_contiguous_slots_merges_only_contiguous_full_slots() {
+        let items = [
+            (10usize, 4096usize),
+            (11, 4096),
+            (12, 4096),
+            (14, 4096), // non-contiguous gap
+            (15, 2048), // short final packet
+            (16, 4096),
+        ];
+        assert_eq!(coalesce_contiguous_slots(&items, 0, 4096, 65536), (3, 12288));
+        assert_eq!(coalesce_contiguous_slots(&items, 0, 4096, 8192), (2, 8192));
+        assert_eq!(coalesce_contiguous_slots(&items, 3, 4096, 65536), (1, 4096));
+        assert_eq!(coalesce_contiguous_slots(&items, 4, 4096, 65536), (1, 2048));
+        assert_eq!(coalesce_contiguous_slots(&items, 4, 4096, 1024), (1, 1024));
+    }
+
+    #[test]
+    fn credit_ack_drain_count_matches_exact_windows() {
+        assert_eq!(ack_count_for_windows(0, 2), 0);
+        assert_eq!(ack_count_for_windows(1, 2), 0);
+        assert_eq!(ack_count_for_windows(2, 2), 0);
+        assert_eq!(ack_count_for_windows(3, 2), 1);
+        assert_eq!(ack_count_for_windows(4, 2), 2);
+        assert_eq!(ack_count_for_windows(64, 2), 62);
+    }
+
+    #[test]
     fn qp_mode_selection_and_parsing() {
         assert_eq!(RdmaQpMode::parse("auto").unwrap(), RdmaQpMode::Auto);
         assert_eq!(RdmaQpMode::parse("RC").unwrap(), RdmaQpMode::Rc);
@@ -2483,6 +3134,9 @@ mod tests {
             model: "qwen4".to_owned(),
             meta_json: "{\"id\":1}".to_owned(),
             total_bytes: 65536,
+            iters: 6,
+            uc_write: false,
+            slot_kb: 4,
             rails: vec![HandshakeRail {
                 qpn: 2320,
                 lid: 4,
@@ -2492,6 +3146,7 @@ mod tests {
                 remote_addr: 0x1000,
                 rkey: 0x42,
                 max_msg_sz: 0x100_0000,
+                max_recv_wr: 3072,
             }],
         };
         let mut buf = Vec::new();
@@ -2512,7 +3167,7 @@ mod tests {
             qp_mode: RdmaQpMode::Uc,
             gid_indices: vec![1],
             require_rdma: true,
-            chunk_kb: 64,
+            chunk_kb: 256,
         };
         let err = send_snapshot_rdma("127.0.0.1:1", "m", "{}", b"abc", &cfg);
         assert!(err.is_err());
