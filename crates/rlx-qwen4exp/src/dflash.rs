@@ -1483,6 +1483,21 @@ pub trait RemoteDflashBackend: Send {
     fn propose(&mut self, anchor: u32) -> Result<Vec<u32>>;
     fn record_history(&mut self, tokens: &[u32]);
     fn notify_accepted(&mut self, drafted: usize, accepted: usize);
+    fn inject_and_propose_f16(
+        &mut self,
+        rows: usize,
+        tap_dim: usize,
+        f16_bytes: &[u8],
+        committed: &[u32],
+        drafted: usize,
+        accepted: usize,
+        next_anchor: u32,
+    ) -> Result<Vec<u32>> {
+        self.inject_f16(rows, tap_dim, f16_bytes)?;
+        self.record_history(committed);
+        self.notify_accepted(drafted, accepted);
+        self.propose(next_anchor)
+    }
     fn log_request_summary(&self) {}
 }
 
@@ -1578,6 +1593,53 @@ impl DrafterImpl {
         match self {
             Self::Local(d) => d.notify_accepted(drafted, accepted),
             Self::Remote(r) => r.notify_accepted(drafted, accepted),
+        }
+    }
+
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    fn inject_and_propose(
+        &mut self,
+        taps: &[f32],
+        tap_dim: usize,
+        committed: &[u32],
+        drafted: usize,
+        accepted: usize,
+        next_anchor: u32,
+    ) -> Result<Vec<u32>> {
+        match self {
+            Self::Local(d) => {
+                d.inject(taps)?;
+                d.record_history(committed);
+                d.notify_accepted(drafted, accepted);
+                d.propose(next_anchor).map(|(toks, _)| toks)
+            }
+            Self::Remote(r) => {
+                if taps.is_empty() {
+                    r.record_history(committed);
+                    r.notify_accepted(drafted, accepted);
+                    return r.propose(next_anchor);
+                }
+                if tap_dim == 0 || !taps.len().is_multiple_of(tap_dim) {
+                    bail!(
+                        "dflash remote: taps len {} not divisible by tap_dim {tap_dim}",
+                        taps.len()
+                    );
+                }
+                let rows = taps.len() / tap_dim;
+                let f16_bytes = pack_taps_f32_to_f16_bytes(taps);
+                r.inject_and_propose_f16(
+                    rows,
+                    tap_dim,
+                    &f16_bytes,
+                    committed,
+                    drafted,
+                    accepted,
+                    next_anchor,
+                )
+            }
         }
     }
 
@@ -3402,6 +3464,7 @@ impl Qwen4DflashRunner {
         let mut adaptive = AdaptiveVerifyController::new(
             self.target.slim_verify.is_some() && rlx_ir::env::flag("RLX_DFLASH_ADAPTIVE_M"),
         );
+        let mut prefetched_draft: Option<Vec<u32>> = None;
 
         while out.len() < n_new && self.target.consumed < self.target.cap {
             let room = self.target.cap - self.target.consumed;
@@ -3422,8 +3485,12 @@ impl Qwen4DflashRunner {
             }
             let t_d = Instant::now();
             let mut draft = if draft_limit > 0 {
-                self.drafter.propose(anchor)?
+                match prefetched_draft.take() {
+                    Some(d) => d,
+                    None => self.drafter.propose(anchor)?,
+                }
             } else {
+                prefetched_draft = None;
                 Vec::new()
             };
             draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
@@ -3449,29 +3516,50 @@ impl Qwen4DflashRunner {
 
             let inject_rows = accepted + 1;
             let can_inject = self.drafter.n_past() + inject_rows <= self.target.cap;
-            if can_inject && self.target.consumed < self.target.cap {
-                let t_i = Instant::now();
-                self.drafter
-                    .inject(&step.taps[..inject_rows * tap_dim], tap_dim)?;
-                inject_ms += t_i.elapsed().as_secs_f64() * 1e3;
-            }
-
             let mut committed = draft[..accepted].to_vec();
             committed.push(bonus);
-            self.drafter.record_history(&committed);
-            self.drafter.notify_accepted(draft.len(), accepted);
             adaptive.record(draft.len(), accepted);
             stats.record(draft.len(), accepted, committed.len());
             anchor = bonus;
             self.target.last_argmax_token = Some(anchor);
 
             let mut stop = false;
-            for tok in committed {
+            for &tok in &committed {
                 out.push(tok);
                 if !on_token(tok) || out.len() >= n_new {
                     stop = true;
                     break;
                 }
+            }
+            let want_next_draft = !stop
+                && self.target.consumed < self.target.cap
+                && n_new.saturating_sub(out.len()) > 1
+                && self.target.cap.saturating_sub(self.target.consumed) > 1;
+            if self.drafter.is_remote()
+                && can_inject
+                && self.target.consumed < self.target.cap
+                && want_next_draft
+            {
+                let t_i = Instant::now();
+                let next_d = self.drafter.inject_and_propose(
+                    &step.taps[..inject_rows * tap_dim],
+                    tap_dim,
+                    &committed,
+                    draft.len(),
+                    accepted,
+                    anchor,
+                )?;
+                inject_ms += t_i.elapsed().as_secs_f64() * 1e3;
+                prefetched_draft = Some(next_d);
+            } else {
+                if can_inject && self.target.consumed < self.target.cap {
+                    let t_i = Instant::now();
+                    self.drafter
+                        .inject(&step.taps[..inject_rows * tap_dim], tap_dim)?;
+                    inject_ms += t_i.elapsed().as_secs_f64() * 1e3;
+                }
+                self.drafter.record_history(&committed);
+                self.drafter.notify_accepted(draft.len(), accepted);
             }
             if stop {
                 break;
@@ -3808,6 +3896,7 @@ impl Qwen4DflashRunner {
             ));
         }
 
+        let mut prefetched_full_draft: Option<Vec<u32>> = None;
         while out.len() < n_new && self.target.consumed < self.target.cap {
             let room = self.target.cap - self.target.consumed;
             let remaining = n_new - out.len();
@@ -3827,8 +3916,12 @@ impl Qwen4DflashRunner {
             }
             let t_d = Instant::now();
             let mut draft = if draft_limit > 0 {
-                self.drafter.propose(anchor)?
+                match prefetched_full_draft.take() {
+                    Some(d) => d,
+                    None => self.drafter.propose(anchor)?,
+                }
             } else {
+                prefetched_full_draft = None;
                 Vec::new()
             };
             draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
@@ -3894,29 +3987,50 @@ impl Qwen4DflashRunner {
                 }
             }
             let can_inject = self.drafter.n_past() + inject_rows <= self.target.cap;
-            if can_inject && self.target.consumed < self.target.cap {
-                let t_i = Instant::now();
-                self.drafter
-                    .inject(&step.taps[..inject_rows * tap_dim], tap_dim)?;
-                inject_ms += t_i.elapsed().as_secs_f64() * 1e3;
-            }
-
             let mut committed = draft[..accepted].to_vec();
             committed.push(bonus);
-            self.drafter.record_history(&committed);
-            self.drafter.notify_accepted(draft.len(), accepted);
             adaptive.record(draft.len(), accepted);
             stats.record(draft.len(), accepted, committed.len());
             anchor = bonus;
             self.target.last_argmax_token = Some(anchor);
 
             let mut stop = false;
-            for tok in committed {
+            for &tok in &committed {
                 out.push(tok);
                 if !on_token(tok) || out.len() >= n_new {
                     stop = true;
                     break;
                 }
+            }
+            let want_next_draft = !stop
+                && self.target.consumed < self.target.cap
+                && n_new.saturating_sub(out.len()) > 1
+                && self.target.cap.saturating_sub(self.target.consumed) > 1;
+            if self.drafter.is_remote()
+                && can_inject
+                && self.target.consumed < self.target.cap
+                && want_next_draft
+            {
+                let t_i = Instant::now();
+                let next_d = self.drafter.inject_and_propose(
+                    &step.taps[..inject_rows * tap_dim],
+                    tap_dim,
+                    &committed,
+                    draft.len(),
+                    accepted,
+                    anchor,
+                )?;
+                inject_ms += t_i.elapsed().as_secs_f64() * 1e3;
+                prefetched_full_draft = Some(next_d);
+            } else {
+                if can_inject && self.target.consumed < self.target.cap {
+                    let t_i = Instant::now();
+                    self.drafter
+                        .inject(&step.taps[..inject_rows * tap_dim], tap_dim)?;
+                    inject_ms += t_i.elapsed().as_secs_f64() * 1e3;
+                }
+                self.drafter.record_history(&committed);
+                self.drafter.notify_accepted(draft.len(), accepted);
             }
             if stop {
                 break;

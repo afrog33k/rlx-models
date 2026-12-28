@@ -1574,7 +1574,7 @@ pub fn serve_rlxrdma2_stream(
                 qp_reused: reused,
             },
         };
-        crate::rdma::write_push_receipt(stream, &receipt)?;
+        sess.send_push_receipt(stream, &receipt)?;
     }
     Ok(())
 }
