@@ -2205,6 +2205,11 @@ impl Qwen4ExpRunner {
         Ok(argmax(&logits))
     }
 
+    /// Whether single-token decode is enabled (`false` when built with `--prefill-only`).
+    pub fn supports_decode(&self) -> bool {
+        !self.prefill_only
+    }
+
     /// Feed one token and return the next-position logits.
     pub fn decode_logits(&mut self, token: u32) -> Result<Vec<f32>> {
         let out = self.step_on(StepGraph::Decode, &[token])?;
@@ -3040,6 +3045,10 @@ impl LmRunner for Qwen4ExpRunner {
 
     fn decode_logits(&mut self, token: u32) -> Result<Vec<f32>> {
         Qwen4ExpRunner::decode_logits(self, token)
+    }
+
+    fn supports_decode(&self) -> bool {
+        Qwen4ExpRunner::supports_decode(self)
     }
 
     fn generate(

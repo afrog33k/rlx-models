@@ -628,6 +628,10 @@ pub mod qwen4exp {
             self.inner.decode_logits(token)
         }
 
+        fn supports_decode(&self) -> bool {
+            self.inner.supports_decode()
+        }
+
         fn generate(
             &mut self,
             prompt_ids: &[u32],

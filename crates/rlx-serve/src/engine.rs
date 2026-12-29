@@ -549,10 +549,12 @@ fn decode_loop_tracking(
             return Ok(()); // client disconnected
         }
         emitted = candidate;
-        history.push(tok);
-        logits = runner.decode_logits(tok)?;
-        if let Some(live) = live_tokens.as_deref_mut() {
-            live.push(tok);
+        if runner.supports_decode() || step + 1 < req.max_tokens {
+            history.push(tok);
+            logits = runner.decode_logits(tok)?;
+            if let Some(live) = live_tokens.as_deref_mut() {
+                live.push(tok);
+            }
         }
     }
 
@@ -2327,5 +2329,87 @@ mod tests {
         let cont_src = run_engine_req(&src, cont.clone(), 2);
         let cont_dst = run_engine_req(&dst, cont, 2);
         assert_eq!(cont_dst, cont_src);
+    }
+
+    #[test]
+    fn prefill_only_runner_skips_trailing_decode_on_max_tokens_one() {
+        struct PrefillOnlyMockRunner {
+            inner: StatefulMockRunner,
+            decode_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl LmRunner for PrefillOnlyMockRunner {
+            fn family(&self) -> &'static str {
+                "prefill-only-mock"
+            }
+            fn vocab_size(&self) -> usize {
+                self.inner.vocab_size()
+            }
+            fn predict_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+                self.prefill_logits(prompt_ids)
+            }
+            fn prefill_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+                self.inner.prefill_logits(prompt_ids)
+            }
+            fn decode_logits(&mut self, _token: u32) -> Result<Vec<f32>> {
+                self.decode_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                anyhow::bail!("decode is disabled on a --prefill-only runner")
+            }
+            fn supports_decode(&self) -> bool {
+                false
+            }
+            fn export_session(&self) -> Option<SessionSnapshot> {
+                self.inner.export_session()
+            }
+        }
+
+        let decode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = SingleEngine::new(
+            Box::new(PrefillOnlyMockRunner {
+                inner: StatefulMockRunner::new(64, 256),
+                decode_calls: Arc::clone(&decode_calls),
+            }),
+            test_tokenizer(),
+            None,
+            vec![],
+            "qwen4".into(),
+        );
+        let dst = SingleEngine::new(
+            Box::new(StatefulMockRunner::new(64, 256)),
+            test_tokenizer(),
+            None,
+            vec![],
+            "qwen4".into(),
+        );
+
+        let out = run_engine_req(&engine, vec![10, 20, 30], 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(decode_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let wire = engine.export_session_wire().expect("prompt wire snapshot");
+        let info = dst.import_session_wire(&wire).expect("import prompt wire");
+        assert_eq!(info.tokens, 3);
+        assert_eq!(info.past_len, 3);
+
+        // Requesting >1 tokens still invokes decode_logits and propagates the error.
+        let mut got_err = false;
+        let req2 = GenRequest {
+            prompt_ids: vec![10, 20, 30],
+            opts: SampleOpts::greedy(),
+            bias: vec![],
+            max_tokens: 2,
+            stop_ids: vec![],
+            stop_strings: vec![],
+            want_logprobs: None,
+            json_schema: None,
+        };
+        engine.run(&req2, &mut |item| {
+            if matches!(item, StreamItem::Error(_)) {
+                got_err = true;
+            }
+            true
+        });
+        assert!(got_err, "max_tokens=2 must still fail on prefill-only runner");
+        assert_eq!(decode_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }
