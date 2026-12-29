@@ -1429,6 +1429,19 @@ impl Qwen4ExpRunner {
     ///
     /// Returns `None` when no tokens have been consumed or when the runner uses
     /// non-portable on-device scan / resident handles.
+    fn borrow_in_place_gdn_scans(&self) -> Option<Vec<&[f32]>> {
+        let g = self.prefill.as_ref().or(self.decode.as_ref())?;
+        let mut scans = Vec::with_capacity(self.names.gdn.len());
+        for [_, scan_name] in &self.names.gdn {
+            let scan = g.compiled.read_gpu_handle_f32_slice(scan_name)?;
+            if scan.is_empty() {
+                return None;
+            }
+            scans.push(scan);
+        }
+        Some(scans)
+    }
+
     fn read_in_place_gdn_scans(&self) -> Option<Vec<Vec<f32>>> {
         let g = self.prefill.as_ref().or(self.decode.as_ref())?;
         let mut scans = Vec::with_capacity(self.names.gdn.len());
@@ -1590,25 +1603,30 @@ impl Qwen4ExpRunner {
 
         let n_gdn = self.names.gdn.len();
         let n_ple = self.names.ple.len();
-        let in_place_scans = if self.scan == ScanState::InPlace {
-            Some(self.read_in_place_gdn_scans()?)
-        } else {
-            None
-        };
+        let mut in_place_borrowed: Option<Vec<&[f32]>> = None;
+        let mut in_place_owned: Option<Vec<Vec<f32>>> = None;
+        if self.scan == ScanState::InPlace {
+            if let Some(borrowed) = self.borrow_in_place_gdn_scans() {
+                in_place_borrowed = Some(borrowed);
+            } else {
+                in_place_owned = Some(self.read_in_place_gdn_scans()?);
+            }
+        }
         let mut tensor_names: Vec<String> =
             Vec::with_capacity(n_gdn * 2 + n_ple + usize::from(self.last_hc.is_some()) + 1);
         let mut tensor_slices: Vec<&[f32]> = Vec::with_capacity(tensor_names.capacity());
         for gi in 0..n_gdn {
             let conv = self.session.gdn_conv(gi);
-            let scan = match in_place_scans.as_ref() {
-                Some(scans) => scans[gi].as_slice(),
-                None => {
-                    let s = self.session.gdn_scan(gi);
-                    if s.is_empty() {
-                        return None;
-                    }
-                    s
+            let scan = if let Some(scans) = in_place_borrowed.as_ref() {
+                scans[gi]
+            } else if let Some(scans) = in_place_owned.as_ref() {
+                scans[gi].as_slice()
+            } else {
+                let s = self.session.gdn_scan(gi);
+                if s.is_empty() {
+                    return None;
                 }
+                s
             };
             tensor_names.push(format!("gdn.{gi}.conv"));
             tensor_slices.push(conv);
