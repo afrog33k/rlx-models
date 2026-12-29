@@ -100,7 +100,7 @@ fn sharded_expert_weight_source_slices_dense_and_packed_asymmetrically() {
 
     let shexp = vec![3.5f32; 12];
 
-    let outs = run_local_ranks(2, move |tp| {
+    let outs = run_local_ranks(2, move |tp| -> Result<_> {
         tp.set_shares(&[0.6, 0.4])?;
         let (lo, hi) = expert_range(num_experts, &tp)?;
         if tp.rank() == 0 {
@@ -203,7 +203,7 @@ fn run_tp2_asymmetric_trace(
 ) -> Vec<(Vec<Vec<f32>>, Vec<u32>)> {
     let cfg = cfg.clone();
     let prompt = prompt.to_vec();
-    let outs = run_local_ranks(2, move |tp| {
+    let outs = run_local_ranks(2, move |tp| -> Result<_> {
         tp.set_shares(&shares)?;
         let _scope = TpScope::enter(&tp);
         let mut wm = target_weights(&cfg);
