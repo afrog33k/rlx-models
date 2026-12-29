@@ -58,6 +58,20 @@ use crate::common::{
 use crate::config::Qwen4ExpConfig;
 use crate::tp::HirTpExt;
 
+fn const_f32_fill(gb: &mut HirMut<'_>, dims: &[usize], v: f32) -> HirNodeId {
+    let numel: usize = dims.iter().product();
+    let bytes = v.to_le_bytes();
+    let mut data = Vec::with_capacity(numel * 4);
+    for _ in 0..numel {
+        data.extend_from_slice(&bytes);
+    }
+    gb.add_node(
+        rlx_ir::op::Op::Constant { data },
+        vec![],
+        Shape::new(dims, DType::F32),
+    )
+}
+
 /// Maps global expert indices `eidx` (`[n]`) into rank-local indices in
 /// `0..local_e` for owned experts `[lo, hi)`, and sentinel `local_e` for
 /// non-owned experts, returning `(local_eidx, in_slice)` (both `[n]` F32).
@@ -70,15 +84,15 @@ fn shard_expert_indices(
 ) -> (HirNodeId, HirNodeId) {
     let f = DType::F32;
     let local_e = hi - lo;
-    let lo_c = gb.full(&[n], (lo as f32) - 0.5, f);
-    let hi_c = gb.full(&[n], (hi as f32) - 0.5, f);
+    let lo_c = const_f32_fill(gb, &[n], (lo as f32) - 0.5);
+    let hi_c = const_f32_fill(gb, &[n], (hi as f32) - 0.5);
     let ge_lo = gb.lt(lo_c, eidx);
     let lt_hi = gb.lt(eidx, hi_c);
     let in_slice = gb.mul(ge_lo, lt_hi);
 
-    let lo_off = gb.full(&[n], lo as f32, f);
+    let lo_off = const_f32_fill(gb, &[n], lo as f32);
     let shifted = gb.sub(eidx, lo_off);
-    let junk_idx = gb.full(&[n], local_e as f32, f);
+    let junk_idx = const_f32_fill(gb, &[n], local_e as f32);
     let local_eidx = gb.add_node(
         rlx_ir::op::Op::Where,
         vec![in_slice, shifted, junk_idx],
@@ -99,7 +113,7 @@ fn mask_routed_output(
     let f = DType::F32;
     let cond_2d = gb.reshape_(in_slice, vec![n as i64, 1]);
     let cond = gb.expand_(cond_2d, vec![n as i64, hidden as i64]);
-    let zeros = gb.full(&[n, hidden], 0.0, f);
+    let zeros = const_f32_fill(gb, &[n, hidden], 0.0);
     gb.add_node(
         rlx_ir::op::Op::Where,
         vec![cond, out, zeros],
