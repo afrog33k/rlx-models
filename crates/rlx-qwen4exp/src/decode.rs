@@ -2535,6 +2535,28 @@ impl DecodeSession {
         self.history.extend_from_slice(history);
         true
     }
+
+    pub(crate) fn ngram_context(&self) -> usize {
+        self.ngram_context
+    }
+
+    /// Update only host control/mask metadata (`pos`, `mask`, `pad`, `shift`,
+    /// `history`) without copying KV/GDN/PLE payloads into dead host buffers
+    /// when GPU-resident handles own the state.
+    pub(crate) fn restore_metadata_only(&mut self, pos: usize, history: &[u32]) -> bool {
+        if pos > self.cap || history.len() > self.ngram_context {
+            return false;
+        }
+        self.pos = pos;
+        self.mask[..pos].fill(1.0);
+        self.mask[pos..self.cap].fill(0.0);
+        self.mask[self.cap..].fill(1.0);
+        self.pad.fill(1.0);
+        self.shift = [0.0];
+        self.history.clear();
+        self.history.extend_from_slice(history);
+        true
+    }
 }
 
 /// Pop a reusable `Vec<f32>` buffer from `recycle` (preferring the smallest
@@ -3098,5 +3120,49 @@ mod tests {
                 "commit={commit} post-rollback next_tok logits max_diff={max_diff}"
             );
         }
+    }
+
+    #[test]
+    fn restore_metadata_only_updates_control_without_touching_kv_buffers() {
+        let cfg = tiny_config(128);
+        let cap = 16usize;
+        let layout = DecodeLayout::build_with_longctx_opts(
+            &cfg,
+            cfg.vocab_size,
+            4,
+            ScanState::Portable,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            &[],
+            false,
+            KvQuantMode::F32,
+            false,
+        );
+        let mut session = DecodeSession::with_chunk(&cfg, layout, cap, 4);
+
+        // Sentinel values inside KV/GDN/PLE host slices must remain untouched.
+        session.attn_cache_mut(0).0.fill(42.5);
+        session.gdn_conv_mut(0).fill(-7.25);
+        session.gdn_scan_mut(0).fill(3.5);
+        session.ple_conv_mut(0).fill(-1.75);
+
+        let hist = vec![10u32, 20u32];
+        assert!(session.restore_metadata_only(5, &hist));
+        assert!(!session.restore_metadata_only(cap + 1, &hist));
+        assert_eq!(session.position(), 5);
+        assert_eq!(session.ngram_history(), &[10, 20]);
+        assert!(session.mask[..5].iter().all(|&m| m == 1.0));
+        assert!(session.mask[5..cap].iter().all(|&m| m == 0.0));
+        assert!(session.mask[cap..].iter().all(|&m| m == 1.0));
+        assert!(session.pad.iter().all(|&p| p == 1.0));
+        assert_eq!(session.shift, [0.0]);
+        assert!(session.attn_cache(0).0.iter().all(|&v| v == 42.5));
+        assert!(session.gdn_conv(0).iter().all(|&v| v == -7.25));
+        assert!(session.gdn_scan(0).iter().all(|&v| v == 3.5));
+        assert!(session.ple_conv(0).iter().all(|&v| v == -1.75));
     }
 }

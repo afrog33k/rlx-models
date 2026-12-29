@@ -1214,12 +1214,16 @@ impl DflashDrafter {
         if self.resident_kv {
             for (_, dec, _) in &mut self.decoders {
                 for n in &self.kv_handle_names {
-                    let _ = dec.prepare_resident_gpu_handle(n);
+                    if !dec.mark_gpu_handle_resident(n) {
+                        let _ = dec.prepare_resident_gpu_handle(n);
+                    }
                 }
             }
             for (_, dec, _) in &mut self.burst_decoders {
                 for n in &self.kv_handle_names {
-                    let _ = dec.prepare_resident_gpu_handle(n);
+                    if !dec.mark_gpu_handle_resident(n) {
+                        let _ = dec.prepare_resident_gpu_handle(n);
+                    }
                 }
             }
         }

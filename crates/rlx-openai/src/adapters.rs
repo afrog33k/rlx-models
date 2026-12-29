@@ -1252,6 +1252,22 @@ pub mod qwen4exp {
         }
 
         fn import_session_wire(&self, wire: &[u8]) -> Result<SessionImportInfo> {
+            let cache_imports = std::env::var("RLX_DFLASH_CACHE_IMPORTS")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+            if !cache_imports {
+                let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
+                let (tokens_len, past_len) = runner.restore_session_wire(wire)?;
+                drop(runner);
+                self.imported_session
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Ok(SessionImportInfo {
+                    model: self.model_id.clone(),
+                    tokens: tokens_len,
+                    past_len,
+                    wire_bytes: wire.len(),
+                });
+            }
+
             let mut pool = std::mem::take(
                 &mut *self
                     .import_recycle
@@ -1282,20 +1298,10 @@ pub mod qwen4exp {
             drop(runner);
             self.imported_session
                 .store(true, std::sync::atomic::Ordering::Release);
-            if std::env::var("RLX_DFLASH_CACHE_IMPORTS")
-                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
-            {
-                self.text_prefix_kv
-                    .lock()
-                    .expect("dflash text_prefix_kv mutex poisoned")
-                    .insert(snap.tokens.clone(), Vec::new(), snap);
-            } else {
-                let mut guard = self
-                    .import_recycle
-                    .lock()
-                    .expect("dflash import_recycle mutex poisoned");
-                return_snapshot_buffers(snap, &mut guard);
-            }
+            self.text_prefix_kv
+                .lock()
+                .expect("dflash text_prefix_kv mutex poisoned")
+                .insert(snap.tokens.clone(), Vec::new(), snap);
             Ok(SessionImportInfo {
                 model: self.model_id.clone(),
                 tokens: tokens_len,

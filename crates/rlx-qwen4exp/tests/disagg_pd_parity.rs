@@ -176,15 +176,16 @@ fn tiny_dflash_cfg(cfg: &Qwen4ExpConfig, sliding_window: Option<usize>) -> Dflas
     }
 }
 
-fn build_dflash_runner(
+fn build_dflash_runner_on(
     cfg: &Qwen4ExpConfig,
     sliding_window: Option<usize>,
     cap: usize,
+    device: Device,
 ) -> Qwen4DflashRunner {
     let mut wm = target_weights(cfg);
     let dcfg = tiny_dflash_cfg(cfg, sliding_window);
     let mut dloader = SynthDflashLoader::for_target(cfg, &dcfg);
-    let mut opts = RunnerOptions::new(Device::Cpu);
+    let mut opts = RunnerOptions::new(device);
     opts.cap = cap;
     Qwen4DflashRunner::from_sources(
         cfg.clone(),
@@ -196,6 +197,14 @@ fn build_dflash_runner(
         1,
     )
     .expect("build synthetic Qwen4DflashRunner")
+}
+
+fn build_dflash_runner(
+    cfg: &Qwen4ExpConfig,
+    sliding_window: Option<usize>,
+    cap: usize,
+) -> Qwen4DflashRunner {
+    build_dflash_runner_on(cfg, sliding_window, cap, Device::Cpu)
 }
 
 /// Bug #1 regression: a short Turn-2 suffix after session import bypasses the
@@ -432,5 +441,101 @@ fn bug2_target_only_taps_to_dflash_decode_parity_single_and_multiturn() {
             got_full_multi, want_multi,
             "full dflash roundtrip (win={sliding_window:?}) diverged"
         );
+    }
+}
+
+#[test]
+fn restore_session_wire_matches_ar_oracle_cpu_and_metal() {
+    let cfg = tiny_cfg();
+    let prompt_t1: Vec<u32> = vec![5, 19, 3, 42, 11, 27, 8, 64, 15, 2, 13, 7];
+    let suffix_t2: Vec<u32> = vec![9, 31, 4, 22];
+    let mut full_t2 = prompt_t1.clone();
+    full_t2.extend_from_slice(&suffix_t2);
+
+    let mut o_opts = RunnerOptions::new(Device::Cpu);
+    o_opts.scan = Some(ScanState::Portable);
+    o_opts.cap = 64;
+    let want_single = build_ar_runner(&cfg, o_opts.clone())
+        .generate_greedy(&prompt_t1, 8, |_| true)
+        .expect("oracle single");
+    let want_multi = build_ar_runner(&cfg, o_opts)
+        .generate_greedy(&full_t2, 8, |_| true)
+        .expect("oracle multi");
+
+    let mut pre_opts = RunnerOptions::new(Device::Cpu)
+        .prefill_chunk(4)
+        .tap_layers(vec![1, 2])
+        .tap_window(8);
+    pre_opts.scan = Some(ScanState::Portable);
+    pre_opts.cap = 64;
+    let mut pre_taps = build_ar_runner(&cfg, pre_opts);
+    let _ = pre_taps.prefill_logits(&prompt_t1).expect("pre_taps");
+    let wire_taps_q8 = pre_taps
+        .export_session()
+        .expect("export taps")
+        .to_wire_bytes_with_format(SnapshotWireFormat::Q8);
+    let wire_taps_f32 = pre_taps
+        .export_session()
+        .expect("export taps f32")
+        .to_wire_bytes_with_format(SnapshotWireFormat::F32);
+
+    let mut cold_opts = RunnerOptions::new(Device::Cpu).prefill_chunk(4);
+    cold_opts.scan = Some(ScanState::Portable);
+    cold_opts.cap = 64;
+    let mut pre_cold = build_ar_runner(&cfg, cold_opts);
+    let _ = pre_cold.prefill_logits(&prompt_t1).expect("pre_cold");
+    let wire_cold_q8 = pre_cold
+        .export_session()
+        .expect("export cold")
+        .to_wire_bytes_with_format(SnapshotWireFormat::Q8);
+
+    let mut devices = vec![Device::Cpu];
+    if rlx_runtime::device_ext::is_available(Device::Gpu) {
+        devices.push(Device::Gpu);
+    }
+    for dev in devices {
+        let mut runner = build_dflash_runner_on(&cfg, Some(16), 64, dev);
+
+        for (label, wire) in [
+            ("taps_q8", &wire_taps_q8),
+            ("taps_f32", &wire_taps_f32),
+            ("cold_q8", &wire_cold_q8),
+        ] {
+            let (toks_len, past_len) = runner
+                .restore_session_wire(wire)
+                .unwrap_or_else(|e| panic!("restore_session_wire ({dev:?}, {label}): {e:#}"));
+            assert_eq!(toks_len, prompt_t1.len());
+            assert_eq!(past_len, prompt_t1.len());
+            let anchor = runner.pending_anchor().expect("pending_anchor");
+            let (got_single, _) = runner
+                .generate_greedy_from_anchor(None, anchor, 8, |_| true)
+                .expect("zero-prefill single");
+            assert_eq!(got_single, want_single, "single mismatch ({dev:?}, {label})");
+
+            // Re-restore then continue multi-turn (also verifies lazy sync when needed).
+            runner
+                .restore_session_wire(wire)
+                .expect("re-restore before continue");
+            let (got_multi, _) = runner
+                .generate_greedy_continue(&suffix_t2, 8, |_| true)
+                .expect("multi continue");
+            assert_eq!(got_multi, want_multi, "multi mismatch ({dev:?}, {label})");
+        }
+
+        // Full DFlash roundtrip over restore_session_wire.
+        runner
+            .restore_session_wire(&wire_taps_q8)
+            .expect("restore taps before full export");
+        let full_wire = runner
+            .export_session()
+            .expect("export full")
+            .to_wire_bytes_with_format(SnapshotWireFormat::Q8);
+        runner
+            .restore_session_wire(&full_wire)
+            .expect("restore full wire");
+        let (got_full, _) = runner
+            .generate_greedy_continue(&suffix_t2, 8, |_| true)
+            .expect("full continue");
+        assert_eq!(got_full, want_multi, "full mismatch ({dev:?})");
     }
 }

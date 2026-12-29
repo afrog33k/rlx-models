@@ -22,6 +22,7 @@
 //!   `tap_layers`) with GPU-resident KV caches, GDN conv/scan, and PLE conv
 //!   handles committed/rolled back in-place via [`CompiledGraph::copy_output_to_handle`].
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -34,7 +35,9 @@ use rlx_dflash::runner::{
 };
 pub use rlx_dflash::runner::DflashDrafter;
 use rlx_dflash::speculate::{SpecStats, accepted_prefix};
-use rlx_runtime::lm::{SessionExtraState, SessionSnapshot};
+use rlx_runtime::lm::{
+    SessionExtraState, SessionSnapshot, WireTensorSlice, decode_wire_floats_into_slice,
+};
 use rlx_runtime::model::json_schema::{JsonSchema, SchemaPrefix};
 use rlx_runtime::spec_decode::SparseDist;
 use rlx_runtime::{CompiledGraph, search::argmax_u32};
@@ -322,6 +325,7 @@ struct Qwen4DflashTarget {
     tokens: Vec<u32>,
     handles_bound: bool,
     kv_handles_bound: bool,
+    host_session_stale: bool,
     prefill_handles_prepared: bool,
     prefill_tail_handles_prepared: bool,
     dflash_window: Option<usize>,
@@ -405,9 +409,137 @@ impl Qwen4DflashTarget {
         Ok(ple_bufs)
     }
 
+    fn sync_host_session_from_gpu(&mut self) -> Result<()> {
+        if !self.host_session_stale {
+            return Ok(());
+        }
+        if !self.handles_bound || self.consumed == 0 {
+            self.host_session_stale = false;
+            return Ok(());
+        }
+        let active_graph = match self.active_verify_bucket {
+            VerifyBucket::Slim => self
+                .slim_verify
+                .as_ref()
+                .map(|(g, _, _)| g)
+                .unwrap_or(&self.verify),
+            VerifyBucket::Base => &self.verify,
+            VerifyBucket::Burst => self
+                .burst_verify
+                .as_ref()
+                .map(|(g, _, _)| g)
+                .unwrap_or(&self.verify),
+        };
+        let n = self.consumed;
+        let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let span = n * kv_w;
+        let mut layers_k = Vec::with_capacity(self.names.attn.len());
+        let mut layers_v = Vec::with_capacity(self.names.attn.len());
+        for ai in 0..self.names.attn.len() {
+            let mut k = active_graph
+                .read_gpu_handle(&self.names.attn[ai][0])
+                .with_context(|| format!("sync host K handle layer {ai}"))?;
+            let mut v = active_graph
+                .read_gpu_handle(&self.names.attn[ai][1])
+                .with_context(|| format!("sync host V handle layer {ai}"))?;
+            if k.len() < span || v.len() < span {
+                bail!("sync_host_session_from_gpu: truncated KV on layer {ai}");
+            }
+            k.truncate(span);
+            v.truncate(span);
+            layers_k.push(k);
+            layers_v.push(v);
+        }
+        let conv_dim = self.cfg.gdn_conv_dim();
+        let hist_slots = self.cfg.ssm_conv_kernel - 1;
+        let mut gdn_conv_owned = Vec::with_capacity(self.names.gdn.len());
+        let mut gdn_scan_owned = Vec::with_capacity(self.names.gdn.len());
+        for gi in 0..self.names.gdn.len() {
+            let c = active_graph
+                .read_gpu_handle(&self.names.gdn[gi][0])
+                .with_context(|| format!("sync host GDN conv handle {gi}"))?;
+            let lin = if self.verify_layout.lazy_gdn_ring {
+                unwrap_gdn_conv_ring(&c, conv_dim, hist_slots, self.gdn_conv_write)
+                    .context("sync host GDN conv ring unwrap")?
+            } else {
+                c
+            };
+            let s = active_graph
+                .read_gpu_handle(&self.names.gdn[gi][1])
+                .with_context(|| format!("sync host GDN scan handle {gi}"))?;
+            gdn_conv_owned.push(lin);
+            gdn_scan_owned.push(s);
+        }
+        let mut ple_owned = Vec::with_capacity(self.names.ple.len());
+        for pi in 0..self.names.ple.len() {
+            let p = active_graph
+                .read_gpu_handle(&self.names.ple[pi])
+                .with_context(|| format!("sync host PLE handle {pi}"))?;
+            ple_owned.push(p);
+        }
+        let gdn_conv_refs: Vec<&[f32]> = gdn_conv_owned.iter().map(Vec::as_slice).collect();
+        let gdn_scan_refs: Vec<&[f32]> = gdn_scan_owned.iter().map(Vec::as_slice).collect();
+        let ple_refs: Vec<&[f32]> = ple_owned.iter().map(Vec::as_slice).collect();
+        let history = self.session.ngram_history().to_vec();
+        if !self.session.restore_from_parts(
+            n,
+            kv_w,
+            &layers_k,
+            &layers_v,
+            &gdn_conv_refs,
+            &gdn_scan_refs,
+            &ple_refs,
+            &history,
+        ) {
+            bail!("sync_host_session_from_gpu: host DecodeSession shape mismatch");
+        }
+        self.host_session_stale = false;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_restored_bookkeeping(
+        &mut self,
+        n: usize,
+        mrope_pos: usize,
+        last_argmax_token: Option<u32>,
+        tokens: &[u32],
+        src_is_ring: bool,
+        hist_slots: usize,
+        src_conv_write: usize,
+        gdn_state_base: usize,
+        gdn_unflushed: usize,
+        host_session_stale: bool,
+    ) {
+        if let Some(rows) = self.ple.as_mut() {
+            rows.reset_prefetch();
+        }
+        self.session.set_mrope_delta(n.saturating_sub(mrope_pos));
+        self.consumed = n;
+        self.mrope_pos = mrope_pos;
+        self.tokens.clear();
+        self.tokens.extend_from_slice(tokens);
+        self.last_step = None;
+        self.last_argmax_token = last_argmax_token;
+        self.active_verify_bucket = VerifyBucket::Base;
+        self.host_session_stale = host_session_stale;
+        if self.verify_layout.lazy_gdn_ring && !src_is_ring {
+            self.gdn_conv_write = hist_slots;
+            self.gdn_state_base = 0;
+            self.gdn_unflushed = 0;
+        } else {
+            self.gdn_conv_write = src_conv_write;
+            self.gdn_state_base = gdn_state_base;
+            self.gdn_unflushed = gdn_unflushed;
+        }
+    }
+
     fn bind_resident_handles(&mut self) -> Result<()> {
         if self.handles_bound {
             return Ok(());
+        }
+        if self.host_session_stale {
+            self.sync_host_session_from_gpu()?;
         }
         if self.verify_layout.gpu_lowered_qsa_kv {
             if !self.kv_handles_bound {
@@ -1040,6 +1172,9 @@ impl Qwen4DflashTarget {
         if prompt.len() > short_min
             && self.prefill.is_some()
         {
+            if self.consumed > 0 && self.host_session_stale {
+                self.sync_host_session_from_gpu()?;
+            }
             if self.handles_bound && self.active_verify_bucket != VerifyBucket::Base {
                 self.switch_verify_bucket(VerifyBucket::Base)?;
             }
@@ -1664,6 +1799,174 @@ impl DrafterImpl {
     }
 }
 
+enum DrafterRestoreWork<'a> {
+    Full(DflashDrafterState),
+    TargetTaps(&'a [f32]),
+    TargetTapsOwned(Vec<f32>),
+    TargetCold,
+}
+
+fn run_drafter_restore(
+    drafter: &mut DrafterImpl,
+    plan: DrafterRestoreWork<'_>,
+    tokens: &[u32],
+    cap: usize,
+    dflash_window: Option<usize>,
+    tap_width: usize,
+    prof: bool,
+) -> Option<(&'static str, f64)> {
+    match plan {
+        DrafterRestoreWork::Full(state) => {
+            if !drafter.restore_session_state(&state) {
+                return None;
+            }
+            Some(("full", 0.0))
+        }
+        DrafterRestoreWork::TargetTaps(taps) => seed_drafter_taps(
+            drafter,
+            taps,
+            tokens,
+            cap,
+            dflash_window,
+            tap_width,
+            prof,
+        ),
+        DrafterRestoreWork::TargetTapsOwned(ref taps) => seed_drafter_taps(
+            drafter,
+            taps,
+            tokens,
+            cap,
+            dflash_window,
+            tap_width,
+            prof,
+        ),
+        DrafterRestoreWork::TargetCold => {
+            if drafter.reset().is_err() {
+                return None;
+            }
+            drafter.record_history(tokens);
+            Some(("target_cold", 0.0))
+        }
+    }
+}
+
+fn seed_drafter_taps(
+    drafter: &mut DrafterImpl,
+    taps: &[f32],
+    tokens: &[u32],
+    cap: usize,
+    dflash_window: Option<usize>,
+    tap_width: usize,
+    prof: bool,
+) -> Option<(&'static str, f64)> {
+    let td = Instant::now();
+    let t_reset = prof.then(Instant::now);
+    if drafter.reset().is_err() {
+        return None;
+    }
+    let reset_ms = t_reset.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+    let rows = taps.len() / tap_width;
+    let max_rows = dflash_window.unwrap_or(cap).min(cap);
+    let keep = rows.min(max_rows);
+    let skip_rows = rows.saturating_sub(keep);
+    let slice = &taps[skip_rows * tap_width..];
+    let t_inj = prof.then(Instant::now);
+    if keep > 0 && drafter.inject(slice, tap_width).is_err() {
+        return None;
+    }
+    let inject_ms = t_inj.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+    let t_hist = prof.then(Instant::now);
+    drafter.record_history(tokens);
+    let hist_ms = t_hist.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+    let seed_ms = if prof {
+        let elapsed = td.elapsed().as_secs_f64() * 1e3;
+        if rlx_ir::env::flag("RLX_DFLASH_TAP_AUDIT") {
+            let (mut nonfinite, mut subnormal) = (0usize, 0usize);
+            for &v in slice {
+                if !v.is_finite() {
+                    nonfinite += 1;
+                } else if v != 0.0 && v.abs() < 1e-30 {
+                    subnormal += 1;
+                }
+            }
+            eprintln!(
+                "[rlx-dflash-tap-seed-prof] rows={rows} keep={keep} tap_width={tap_width} reset_ms={reset_ms:.2} inject_ms={inject_ms:.2} hist_ms={hist_ms:.2} nonfinite={nonfinite} subnormal={subnormal}"
+            );
+        } else {
+            eprintln!(
+                "[rlx-dflash-tap-seed-prof] rows={rows} keep={keep} tap_width={tap_width} reset_ms={reset_ms:.2} inject_ms={inject_ms:.2} hist_ms={hist_ms:.2}"
+            );
+        }
+        elapsed
+    } else {
+        0.0
+    };
+    Some(("target_taps", seed_ms))
+}
+
+fn bind_verify_handles_from_parts(
+    target: &mut Qwen4DflashTarget,
+    gpu_gdn_conv: &[&[f32]],
+    gdn_scan: &[&[f32]],
+    gdn_ring: &[Option<&[f32]>],
+    ple_conv: &[&[f32]],
+) -> bool {
+    for ai in 0..target.names.attn.len() {
+        let (k_buf, v_buf) = target.session.attn_cache(ai);
+        if !target.verify.bind_gpu_handle(&target.names.attn[ai][0], k_buf)
+            || !target.verify.bind_gpu_handle(&target.names.attn[ai][1], v_buf)
+        {
+            return false;
+        }
+    }
+    let gdn_ring_stride =
+        2 * target.cfg.n_v_heads() * target.cfg.ssm_state_size + target.cfg.n_v_heads();
+    let mut zero_gdn_ring: Option<Vec<f32>> = None;
+    for gi in 0..target.names.gdn.len() {
+        if !target
+            .verify
+            .bind_gpu_handle(&target.names.gdn[gi][0], gpu_gdn_conv[gi])
+            || !target
+                .verify
+                .bind_gpu_handle(&target.names.gdn[gi][1], gdn_scan[gi])
+        {
+            return false;
+        }
+        if target.verify_layout.lazy_gdn_ring {
+            let bound = match gdn_ring[gi] {
+                Some(ring) => target
+                    .verify
+                    .bind_gpu_handle(&target.names.gdn_ring[gi], ring),
+                None => {
+                    target
+                        .verify
+                        .bind_gpu_handle_zeroed(&target.names.gdn_ring[gi])
+                        || {
+                            let zeros = zero_gdn_ring.get_or_insert_with(|| {
+                                vec![0.0f32; GDN_SCAN_RING_SLOTS * gdn_ring_stride]
+                            });
+                            target
+                                .verify
+                                .bind_gpu_handle(&target.names.gdn_ring[gi], zeros)
+                        }
+                }
+            };
+            if !bound {
+                return false;
+            }
+        }
+    }
+    for pi in 0..target.names.ple.len() {
+        if !target
+            .verify
+            .bind_gpu_handle(&target.names.ple[pi], ple_conv[pi])
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Integrated Qwen4Exp + DFlash2 speculative decoding runner.
 pub struct Qwen4DflashRunner {
     drafter: DrafterImpl,
@@ -2283,6 +2586,7 @@ impl Qwen4DflashRunner {
                 tokens: Vec::new(),
                 handles_bound: false,
                 kv_handles_bound: false,
+                host_session_stale: false,
                 prefill_handles_prepared: false,
                 prefill_tail_handles_prepared: false,
                 dflash_window,
@@ -2430,6 +2734,7 @@ impl Qwen4DflashRunner {
                 tokens: Vec::new(),
                 handles_bound: false,
                 kv_handles_bound: false,
+                host_session_stale: false,
                 prefill_handles_prepared: false,
                 prefill_tail_handles_prepared: false,
                 dflash_window,
@@ -2531,6 +2836,7 @@ impl Qwen4DflashRunner {
         self.target.tokens.clear();
         self.target.handles_bound = false;
         self.target.kv_handles_bound = false;
+        self.target.host_session_stale = false;
         self.target.prefill_handles_prepared = false;
         self.target.prefill_tail_handles_prepared = false;
         self.target.active_verify_bucket = VerifyBucket::Base;
@@ -2744,17 +3050,11 @@ impl Qwen4DflashRunner {
             return false;
         };
 
-        // Determine drafter restore mode:
-        // 1. Full (`dflash.kv.*` + metadata): restore full DFlash2 drafter KV state.
-        // 2. Target-only + lightweight taps (`dflash.taps`): seed drafter KV in ~1-2 ms
-        //    with exact relative RoPE (zero dead zero-key slots!).
-        // 3. Plain target-only (no `dflash.*`): cold-start drafter + verbatim history
-        //    (warms up on first verify/suffix step, 100% greedy-exact via target verify).
-        enum DrafterRestorePlan<'a> {
-            Full(DflashDrafterState),
-            TargetTaps(&'a [f32]),
-            TargetCold,
+        let mut tensor_map: HashMap<&str, &[f32]> = HashMap::with_capacity(extra.tensors.len());
+        for (k, v) in &extra.tensors {
+            tensor_map.insert(k.as_str(), v.as_slice());
         }
+
         let drafter_plan = if let Some(d_slots) = scalar("dflash.kv_slots").map(|v| v as usize) {
             let Some(verbatim) = extra
                 .u32_vecs
@@ -2786,15 +3086,10 @@ impl Qwen4DflashRunner {
             let mut d_cache = Vec::with_capacity(d_slots);
             for slot in 0..d_slots {
                 let key = format!("dflash.kv.{slot}");
-                let Some(v) = extra
-                    .tensors
-                    .iter()
-                    .find(|(k, _)| k == &key)
-                    .map(|(_, v)| v.clone())
-                else {
+                let Some(&v) = tensor_map.get(key.as_str()) else {
                     return false;
                 };
-                d_cache.push(v);
+                d_cache.push(v.to_vec());
             }
             let calibrator_words = extra
                 .u32_vecs
@@ -2808,7 +3103,7 @@ impl Qwen4DflashRunner {
                         .collect()
                 })
                 .unwrap_or_default();
-            DrafterRestorePlan::Full(DflashDrafterState {
+            DrafterRestoreWork::Full(DflashDrafterState {
                 n_past: d_n_past,
                 kv_dim: d_kv_dim,
                 cache: d_cache,
@@ -2818,11 +3113,7 @@ impl Qwen4DflashRunner {
                 rng_words,
                 calibrator_words,
             })
-        } else if let Some(taps) = extra
-            .tensors
-            .iter()
-            .find(|(k, _)| k == "dflash.taps")
-            .map(|(_, v)| v.as_slice())
+        } else if let Some(&taps) = tensor_map.get("dflash.taps")
             && !taps.is_empty()
             && self.target.tap_width > 0
             && taps.len().is_multiple_of(self.target.tap_width)
@@ -2832,9 +3123,9 @@ impl Qwen4DflashRunner {
             {
                 return false;
             }
-            DrafterRestorePlan::TargetTaps(taps)
+            DrafterRestoreWork::TargetTaps(taps)
         } else {
-            DrafterRestorePlan::TargetCold
+            DrafterRestoreWork::TargetCold
         };
 
         let gdn_unflushed = scalar("gdn_unflushed").unwrap_or(0) as usize;
@@ -2845,8 +3136,19 @@ impl Qwen4DflashRunner {
         let src_conv_write = scalar("gdn_conv_write")
             .map(|v| v as usize)
             .unwrap_or(hist_slots);
+        let n_attn = self.target.names.attn.len();
         let n_gdn = self.target.names.gdn.len();
         let n_ple = self.target.names.ple.len();
+        let kv_w = self.target.cfg.num_key_value_heads * self.target.cfg.head_dim;
+        let need_kv = n * kv_w;
+        if snap.kv.layers_k.len() != n_attn || snap.kv.layers_v.len() != n_attn {
+            return false;
+        }
+        for ai in 0..n_attn {
+            if snap.kv.layers_k[ai].len() != need_kv || snap.kv.layers_v[ai].len() != need_kv {
+                return false;
+            }
+        }
         let mut gdn_conv_raw: Vec<&[f32]> = Vec::with_capacity(n_gdn);
         let mut gdn_scan: Vec<&[f32]> = Vec::with_capacity(n_gdn);
         let mut gdn_ring: Vec<Option<&[f32]>> = Vec::with_capacity(n_gdn);
@@ -2854,22 +3156,15 @@ impl Qwen4DflashRunner {
         for gi in 0..n_gdn {
             let ck = format!("gdn.{gi}.conv");
             let sk = format!("gdn.{gi}.scan");
-            let Some(c) = extra
-                .tensors
-                .iter()
-                .find(|(k, _)| k == &ck)
-                .map(|(_, v)| v.as_slice())
-            else {
+            let Some(&c) = tensor_map.get(ck.as_str()) else {
                 return false;
             };
-            let Some(s) = extra
-                .tensors
-                .iter()
-                .find(|(k, _)| k == &sk)
-                .map(|(_, v)| v.as_slice())
-            else {
+            let Some(&s) = tensor_map.get(sk.as_str()) else {
                 return false;
             };
+            if s.len() != self.target.session.gdn_scan(gi).len() {
+                return false;
+            }
             let is_ring = if c.len() == ring_conv_len {
                 true
             } else if c.len() == linear_conv_len {
@@ -2887,12 +3182,7 @@ impl Qwen4DflashRunner {
             gdn_scan.push(s);
             if self.target.verify_layout.lazy_gdn_ring {
                 let rk = format!("gdn.{gi}.ring");
-                if let Some(r) = extra
-                    .tensors
-                    .iter()
-                    .find(|(k, _)| k == &rk)
-                    .map(|(_, v)| v.as_slice())
-                {
+                if let Some(&r) = tensor_map.get(rk.as_str()) {
                     gdn_ring.push(Some(r));
                 } else if gdn_unflushed == 0 {
                     gdn_ring.push(None);
@@ -2908,22 +3198,252 @@ impl Qwen4DflashRunner {
         let mut ple_conv: Vec<&[f32]> = Vec::with_capacity(n_ple);
         for pi in 0..n_ple {
             let pk = format!("ple.{pi}.conv");
-            let Some(p) = extra
-                .tensors
-                .iter()
-                .find(|(k, _)| k == &pk)
-                .map(|(_, v)| v.as_slice())
-            else {
+            let Some(&p) = tensor_map.get(pk.as_str()) else {
                 return false;
             };
+            if p.len() != self.target.session.ple_conv(pi).len() {
+                return false;
+            }
             ple_conv.push(p);
+        }
+        if history.len() > self.target.session.ngram_context() {
+            return false;
+        }
+
+        let mrope_pos = scalar("mrope_pos").unwrap_or(n as u64) as usize;
+        let last_argmax_token = scalar("last_argmax_token").map(|v| v as u32);
+        let gdn_state_base = scalar("gdn_state_base").unwrap_or(0) as usize;
+        let _ = was_bound;
+
+        // Fast GPU-resident batch path (Metal unified memory): skip copying into
+        // dead host DecodeSession buffers, skip trailing zero-fills and empty
+        // gdn_ring memsets, write only active prefixes across P-cores, and run
+        // drafter seeding concurrently with target handle binding.
+        if !self.target.verify_layout.gpu_lowered_qsa_kv
+            && self.target.device != rlx_runtime::Device::Cpu
+        {
+            let mut linear_conv_owned: Vec<Vec<f32>> = Vec::new();
+            if src_is_ring && !self.target.verify_layout.lazy_gdn_ring {
+                linear_conv_owned.reserve(n_gdn);
+                for &c in &gdn_conv_raw {
+                    let Some(unwrapped) =
+                        unwrap_gdn_conv_ring(c, conv_dim, hist_slots, src_conv_write)
+                    else {
+                        return false;
+                    };
+                    linear_conv_owned.push(unwrapped);
+                }
+            }
+            let gpu_gdn_conv: &[&[f32]] = if src_is_ring && !self.target.verify_layout.lazy_gdn_ring
+            {
+                // Constructed below as a slice of references to `linear_conv_owned`.
+                &[]
+            } else {
+                // Both same-layout and linear->lazy_gdn_ring: writing `hist_slots * conv_dim`
+                // prefix directly initializes ring slots `0..hist_slots` with zero allocation.
+                &gdn_conv_raw
+            };
+            let linear_conv_refs: Vec<&[f32]> =
+                linear_conv_owned.iter().map(Vec::as_slice).collect();
+            let gdn_conv_src = if src_is_ring && !self.target.verify_layout.lazy_gdn_ring {
+                &linear_conv_refs
+            } else {
+                gpu_gdn_conv
+            };
+
+            let target = &mut self.target;
+            let drafter = &mut self.drafter;
+            let names = &target.names;
+            let mut prefix_items: Vec<(&str, &[f32])> =
+                Vec::with_capacity(n_attn * 2 + n_gdn * 3 + n_ple);
+            let mut mark_resident_only: Vec<&str> = Vec::with_capacity(n_gdn);
+            for ai in 0..n_attn {
+                prefix_items.push((names.attn[ai][0].as_str(), &snap.kv.layers_k[ai]));
+                prefix_items.push((names.attn[ai][1].as_str(), &snap.kv.layers_v[ai]));
+            }
+            for gi in 0..n_gdn {
+                prefix_items.push((names.gdn[gi][0].as_str(), gdn_conv_src[gi]));
+                prefix_items.push((names.gdn[gi][1].as_str(), gdn_scan[gi]));
+                if target.verify_layout.lazy_gdn_ring {
+                    match gdn_ring[gi] {
+                        Some(ring) => prefix_items.push((names.gdn_ring[gi].as_str(), ring)),
+                        None => mark_resident_only.push(names.gdn_ring[gi].as_str()),
+                    }
+                }
+            }
+            for pi in 0..n_ple {
+                prefix_items.push((names.ple[pi].as_str(), ple_conv[pi]));
+            }
+
+            let target_verify = &mut target.verify;
+            let target_session = &mut target.session;
+            let verify_layout = &target.verify_layout;
+            let block_size = target.block_size;
+            let cap = target.cap;
+            let dflash_window = target.dflash_window;
+            let tap_width = target.tap_width;
+
+            let (drafter_res, target_res) = std::thread::scope(|s| {
+                let th = s.spawn(|| -> Option<f64> {
+                    let tb = Instant::now();
+                    if !target_verify
+                        .bind_gpu_handles_prefix_batch(&prefix_items, &mark_resident_only)
+                    {
+                        return None;
+                    }
+                    if (!target_session.layout.verify_resident
+                        || target_session.chunk() != block_size)
+                        && target_session
+                            .set_chunk(verify_layout.clone(), block_size)
+                            .is_err()
+                    {
+                        return None;
+                    }
+                    if !target_session.restore_metadata_only(n, history) {
+                        return None;
+                    }
+                    Some(tb.elapsed().as_secs_f64() * 1e3)
+                });
+                let dr = run_drafter_restore(
+                    drafter,
+                    drafter_plan,
+                    &snap.tokens,
+                    cap,
+                    dflash_window,
+                    tap_width,
+                    prof,
+                );
+                let tr = th.join().unwrap_or(None);
+                (dr, tr)
+            });
+
+            let Some((drafter_mode_label, drafter_seed_ms)) = drafter_res else {
+                return false;
+            };
+            if let Some(bind_ms) = target_res {
+                target.apply_restored_bookkeeping(
+                    n,
+                    mrope_pos,
+                    last_argmax_token,
+                    &snap.tokens,
+                    src_is_ring,
+                    hist_slots,
+                    src_conv_write,
+                    gdn_state_base,
+                    gdn_unflushed,
+                    true,
+                );
+                target.kv_handles_bound = true;
+                target.handles_bound = true;
+                if prof {
+                    eprintln!(
+                        "[rlx-dflash-snap-prof] op=restore mode={drafter_mode_label} src_ring={src_is_ring} dst_ring={} drafter_n_past={} total_ms={:.2} drafter_seed_ms={:.2} bind_ms={:.2}",
+                        self.target.verify_layout.lazy_gdn_ring,
+                        self.drafter.n_past(),
+                        t0.elapsed().as_secs_f64() * 1e3,
+                        drafter_seed_ms,
+                        bind_ms
+                    );
+                }
+                return true;
+            }
+            // Fallback for backends whose bind_gpu_handles_prefix_batch returns false;
+            // drafter was already restored above, so proceed to host DecodeSession bind.
+            let mut linear_conv_owned: Vec<Vec<f32>> = Vec::new();
+            let mut ring_conv_owned: Vec<Vec<f32>> = Vec::new();
+            if src_is_ring {
+                linear_conv_owned.reserve(n_gdn);
+                for &c in &gdn_conv_raw {
+                    let Some(unwrapped) =
+                        unwrap_gdn_conv_ring(c, conv_dim, hist_slots, src_conv_write)
+                    else {
+                        return false;
+                    };
+                    linear_conv_owned.push(unwrapped);
+                }
+            } else if self.target.verify_layout.lazy_gdn_ring {
+                ring_conv_owned.reserve(n_gdn);
+                for &c in &gdn_conv_raw {
+                    let Some(packed) = pack_gdn_conv_to_ring(c, conv_dim, hist_slots) else {
+                        return false;
+                    };
+                    ring_conv_owned.push(packed);
+                }
+            }
+            let session_gdn_conv: Vec<&[f32]> = if src_is_ring {
+                linear_conv_owned.iter().map(Vec::as_slice).collect()
+            } else {
+                gdn_conv_raw.clone()
+            };
+            let gpu_gdn_conv: Vec<&[f32]> = if self.target.verify_layout.lazy_gdn_ring {
+                if src_is_ring {
+                    gdn_conv_raw
+                } else {
+                    ring_conv_owned.iter().map(Vec::as_slice).collect()
+                }
+            } else {
+                session_gdn_conv.clone()
+            };
+            if !self.target.session.restore_from_parts(
+                n,
+                kv_w,
+                &snap.kv.layers_k,
+                &snap.kv.layers_v,
+                &session_gdn_conv,
+                &gdn_scan,
+                &ple_conv,
+                history,
+            ) {
+                return false;
+            }
+            self.target.apply_restored_bookkeeping(
+                n,
+                mrope_pos,
+                last_argmax_token,
+                &snap.tokens,
+                src_is_ring,
+                hist_slots,
+                src_conv_write,
+                gdn_state_base,
+                gdn_unflushed,
+                false,
+            );
+            let tb = Instant::now();
+            if self
+                .target
+                .session
+                .set_chunk(self.target.verify_layout.clone(), self.target.block_size)
+                .is_err()
+            {
+                return false;
+            }
+            if !bind_verify_handles_from_parts(
+                &mut self.target,
+                &gpu_gdn_conv,
+                &gdn_scan,
+                &gdn_ring,
+                &ple_conv,
+            ) {
+                return false;
+            }
+            self.target.kv_handles_bound = true;
+            self.target.handles_bound = true;
+            let bind_ms = if prof { tb.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
+            if prof {
+                eprintln!(
+                    "[rlx-dflash-snap-prof] op=restore mode={drafter_mode_label} src_ring={src_is_ring} dst_ring={} drafter_n_past={} total_ms={:.2} drafter_seed_ms={:.2} bind_ms={:.2}",
+                    self.target.verify_layout.lazy_gdn_ring,
+                    self.drafter.n_past(),
+                    t0.elapsed().as_secs_f64() * 1e3,
+                    drafter_seed_ms,
+                    bind_ms
+                );
+            }
+            return true;
         }
 
         // Normalize GDN conv buffers for both DecodeSession (always linear) and the
-        // receiver's verify graph (lazy ring vs linear). Cross-node imports (e.g.
-        // fedora/odin with RLX_QWEN4_NO_LAZY_GDN=1 -> zeus Metal lazy_gdn_ring=true)
-        // must pack linear conv -> 32-slot ring so Metal's bind_gpu_handle keeps all
-        // conv tensors resident on GPU instead of falling back to host mirrors.
+        // receiver's verify graph (lazy ring vs linear).
         let mut linear_conv_owned: Vec<Vec<f32>> = Vec::new();
         let mut ring_conv_owned: Vec<Vec<f32>> = Vec::new();
         if src_is_ring {
@@ -2959,69 +3479,18 @@ impl Qwen4DflashRunner {
             session_gdn_conv.clone()
         };
 
-        // Restore drafter first, then target session & Base resident handles.
-        let mut drafter_seed_ms = 0.0f64;
-        let drafter_mode_label = match drafter_plan {
-            DrafterRestorePlan::Full(state) => {
-                if !self.drafter.restore_session_state(&state) {
-                    return false;
-                }
-                "full"
-            }
-            DrafterRestorePlan::TargetTaps(taps) => {
-                let td = Instant::now();
-                let t_reset = prof.then(Instant::now);
-                if self.drafter.reset().is_err() {
-                    return false;
-                }
-                let reset_ms = t_reset.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-                // Trim to the drafter's context capacity (or sliding window) and inject
-                // starting at logical pos 0 so RoPE relative distances match exact prompt
-                // tail offsets with zero dead zero-key attention slots.
-                let rows = taps.len() / self.target.tap_width;
-                let max_rows = self
-                    .target
-                    .dflash_window
-                    .unwrap_or(self.target.cap)
-                    .min(self.target.cap);
-                let keep = rows.min(max_rows);
-                let skip_rows = rows.saturating_sub(keep);
-                let slice = &taps[skip_rows * self.target.tap_width..];
-                let t_inj = prof.then(Instant::now);
-                if keep > 0 && self.drafter.inject(slice, self.target.tap_width).is_err() {
-                    return false;
-                }
-                let inject_ms = t_inj.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-                let t_hist = prof.then(Instant::now);
-                self.drafter.record_history(&snap.tokens);
-                let hist_ms = t_hist.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
-                if prof {
-                    drafter_seed_ms = td.elapsed().as_secs_f64() * 1e3;
-                    let (mut nonfinite, mut subnormal) = (0usize, 0usize);
-                    for &v in slice {
-                        if !v.is_finite() {
-                            nonfinite += 1;
-                        } else if v != 0.0 && v.abs() < 1e-30 {
-                            subnormal += 1;
-                        }
-                    }
-                    eprintln!(
-                        "[rlx-dflash-tap-seed-prof] rows={rows} keep={keep} tap_width={} reset_ms={reset_ms:.2} inject_ms={inject_ms:.2} hist_ms={hist_ms:.2} nonfinite={nonfinite} subnormal={subnormal}",
-                        self.target.tap_width
-                    );
-                }
-                "target_taps"
-            }
-            DrafterRestorePlan::TargetCold => {
-                if self.drafter.reset().is_err() {
-                    return false;
-                }
-                self.drafter.record_history(&snap.tokens);
-                "target_cold"
-            }
+        let Some((drafter_mode_label, drafter_seed_ms)) = run_drafter_restore(
+            &mut self.drafter,
+            drafter_plan,
+            &snap.tokens,
+            self.target.cap,
+            self.target.dflash_window,
+            self.target.tap_width,
+            prof,
+        ) else {
+            return false;
         };
 
-        let kv_w = self.target.cfg.num_key_value_heads * self.target.cfg.head_dim;
         if !self.target.session.restore_from_parts(
             n,
             kv_w,
@@ -3035,33 +3504,19 @@ impl Qwen4DflashRunner {
             return false;
         }
 
-        if let Some(rows) = self.target.ple.as_mut() {
-            rows.reset_prefetch();
-        }
-        let mrope_pos = scalar("mrope_pos").unwrap_or(n as u64) as usize;
-        self.target
-            .session
-            .set_mrope_delta(n.saturating_sub(mrope_pos));
-        self.target.consumed = n;
-        self.target.mrope_pos = mrope_pos;
-        self.target.tokens.clone_from(&snap.tokens);
-        self.target.last_step = None;
-        self.target.last_argmax_token = scalar("last_argmax_token").map(|v| v as u32);
-        self.target.active_verify_bucket = VerifyBucket::Base;
-        if self.target.verify_layout.lazy_gdn_ring && !src_is_ring {
-            self.target.gdn_conv_write = hist_slots;
-            self.target.gdn_state_base = 0;
-            self.target.gdn_unflushed = 0;
-        } else {
-            self.target.gdn_conv_write = src_conv_write;
-            self.target.gdn_state_base = scalar("gdn_state_base").unwrap_or(0) as usize;
-            self.target.gdn_unflushed = gdn_unflushed;
-        }
+        self.target.apply_restored_bookkeeping(
+            n,
+            mrope_pos,
+            last_argmax_token,
+            &snap.tokens,
+            src_is_ring,
+            hist_slots,
+            src_conv_write,
+            gdn_state_base,
+            gdn_unflushed,
+            false,
+        );
 
-        // Eagerly bind ONLY the Base verify graph during restore (avoiding 3x eager
-        // binding into slim/burst AND avoiding first-step bind stalls on target-only
-        // imports where `handles_bound` was 0 on the sender).
-        let _ = was_bound;
         let mut bind_ms = 0.0f64;
         if !self.target.verify_layout.gpu_lowered_qsa_kv {
             let tb = Instant::now();
@@ -3073,69 +3528,14 @@ impl Qwen4DflashRunner {
             {
                 return false;
             }
-            for ai in 0..self.target.names.attn.len() {
-                let (k_buf, v_buf) = self.target.session.attn_cache(ai);
-                if !self
-                    .target
-                    .verify
-                    .bind_gpu_handle(&self.target.names.attn[ai][0], k_buf)
-                    || !self
-                        .target
-                        .verify
-                        .bind_gpu_handle(&self.target.names.attn[ai][1], v_buf)
-                {
-                    return false;
-                }
-            }
-            let gdn_ring_stride =
-                2 * self.target.cfg.n_v_heads() * self.target.cfg.ssm_state_size
-                    + self.target.cfg.n_v_heads();
-            let mut zero_gdn_ring: Option<Vec<f32>> = None;
-            for gi in 0..n_gdn {
-                if !self
-                    .target
-                    .verify
-                    .bind_gpu_handle(&self.target.names.gdn[gi][0], gpu_gdn_conv[gi])
-                    || !self
-                        .target
-                        .verify
-                        .bind_gpu_handle(&self.target.names.gdn[gi][1], gdn_scan[gi])
-                {
-                    return false;
-                }
-                if self.target.verify_layout.lazy_gdn_ring {
-                    let bound = match gdn_ring[gi] {
-                        Some(ring) => self
-                            .target
-                            .verify
-                            .bind_gpu_handle(&self.target.names.gdn_ring[gi], ring),
-                        None => {
-                            self.target
-                                .verify
-                                .bind_gpu_handle_zeroed(&self.target.names.gdn_ring[gi])
-                                || {
-                                    let zeros = zero_gdn_ring.get_or_insert_with(|| {
-                                        vec![0.0f32; GDN_SCAN_RING_SLOTS * gdn_ring_stride]
-                                    });
-                                    self.target
-                                        .verify
-                                        .bind_gpu_handle(&self.target.names.gdn_ring[gi], zeros)
-                                }
-                        }
-                    };
-                    if !bound {
-                        return false;
-                    }
-                }
-            }
-            for pi in 0..n_ple {
-                if !self
-                    .target
-                    .verify
-                    .bind_gpu_handle(&self.target.names.ple[pi], ple_conv[pi])
-                {
-                    return false;
-                }
+            if !bind_verify_handles_from_parts(
+                &mut self.target,
+                &gpu_gdn_conv,
+                &gdn_scan,
+                &gdn_ring,
+                &ple_conv,
+            ) {
+                return false;
             }
             self.target.kv_handles_bound = true;
             self.target.handles_bound = true;
@@ -3156,6 +3556,397 @@ impl Qwen4DflashRunner {
             );
         }
         true
+    }
+
+    /// Directly decode and bind `RLXQ4SN1` wire bytes into Metal unified memory
+    /// in parallel across P-cores while concurrently seeding the drafter on GPU.
+    /// Falls back cleanly to [`SessionSnapshot::from_wire_bytes_into`] +
+    /// [`Self::restore_session`] when targeting a non-unified-memory backend.
+    pub fn restore_session_wire(&mut self, wire: &[u8]) -> Result<(usize, usize)> {
+        let prof = rlx_ir::env::flag("RLX_DFLASH_PROF");
+        let t0 = Instant::now();
+        let view = SessionSnapshot::parse_wire_view(wire)?;
+        let n = view.tokens.len();
+        let past_len = view.past_len;
+
+        if self.target.verify_layout.gpu_lowered_qsa_kv
+            || self.target.device == rlx_runtime::Device::Cpu
+            || !view.has_extra
+        {
+            let snap = SessionSnapshot::from_wire_bytes(wire)?;
+            if !self.restore_session(&snap) {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+            return Ok((snap.tokens.len(), snap.kv.past_len));
+        }
+
+        if n == 0 || n > self.target.cap || past_len != n {
+            bail!("runner declined restored RLXQ4SN1 session snapshot");
+        }
+        let scalar = |key: &str| -> Option<u64> {
+            view.scalars
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| *v)
+        };
+        if scalar("consumed") != Some(n as u64) {
+            bail!("runner declined restored RLXQ4SN1 session snapshot");
+        }
+        let Some(history) = view
+            .u32_vecs
+            .iter()
+            .find(|(k, _)| *k == "ple.history")
+            .map(|(_, v)| v.as_slice())
+        else {
+            bail!("runner declined restored RLXQ4SN1 session snapshot");
+        };
+        if history.len() > self.target.session.ngram_context() {
+            bail!("runner declined restored RLXQ4SN1 session snapshot");
+        }
+
+        let mut tensor_map: HashMap<&str, WireTensorSlice<'_>> =
+            HashMap::with_capacity(view.extra_tensors.len());
+        for &(k, w) in &view.extra_tensors {
+            tensor_map.insert(k, w);
+        }
+
+        let gdn_unflushed = scalar("gdn_unflushed").unwrap_or(0) as usize;
+        let conv_dim = self.target.cfg.gdn_conv_dim();
+        let hist_slots = self.target.cfg.ssm_conv_kernel - 1;
+        let linear_conv_len = hist_slots * conv_dim;
+        let ring_conv_len = GDN_CONV_RING_SLOTS * conv_dim;
+        let src_conv_write = scalar("gdn_conv_write")
+            .map(|v| v as usize)
+            .unwrap_or(hist_slots);
+        let n_attn = self.target.names.attn.len();
+        let n_gdn = self.target.names.gdn.len();
+        let n_ple = self.target.names.ple.len();
+        let kv_w = self.target.cfg.num_key_value_heads * self.target.cfg.head_dim;
+        let need_kv = n * kv_w;
+
+        if view.layers_k.len() != n_attn || view.layers_v.len() != n_attn {
+            bail!("runner declined restored RLXQ4SN1 session snapshot");
+        }
+        for ai in 0..n_attn {
+            if view.layers_k[ai].count != need_kv || view.layers_v[ai].count != need_kv {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+        }
+
+        let mut gdn_conv_wire: Vec<WireTensorSlice<'_>> = Vec::with_capacity(n_gdn);
+        let mut gdn_scan_wire: Vec<WireTensorSlice<'_>> = Vec::with_capacity(n_gdn);
+        let mut gdn_ring_wire: Vec<Option<WireTensorSlice<'_>>> = Vec::with_capacity(n_gdn);
+        let mut src_is_ring: Option<bool> = None;
+        for gi in 0..n_gdn {
+            let ck = format!("gdn.{gi}.conv");
+            let sk = format!("gdn.{gi}.scan");
+            let Some(&c) = tensor_map.get(ck.as_str()) else {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            };
+            let Some(&s) = tensor_map.get(sk.as_str()) else {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            };
+            if s.count != self.target.session.gdn_scan(gi).len() {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+            let is_ring = if c.count == ring_conv_len {
+                true
+            } else if c.count == linear_conv_len {
+                false
+            } else {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            };
+            if let Some(prev) = src_is_ring
+                && prev != is_ring
+            {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+            src_is_ring = Some(is_ring);
+            gdn_conv_wire.push(c);
+            gdn_scan_wire.push(s);
+            if self.target.verify_layout.lazy_gdn_ring {
+                let rk = format!("gdn.{gi}.ring");
+                if let Some(&r) = tensor_map.get(rk.as_str()) {
+                    gdn_ring_wire.push(Some(r));
+                } else if gdn_unflushed == 0 {
+                    gdn_ring_wire.push(None);
+                } else {
+                    bail!("runner declined restored RLXQ4SN1 session snapshot");
+                }
+            }
+        }
+        let src_is_ring = src_is_ring.unwrap_or(false);
+        if src_is_ring && !self.target.verify_layout.lazy_gdn_ring {
+            if gdn_unflushed > 0 {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+            // Needs ring-conv unwrapping: reuse standard Snapshot path cleanly.
+            let snap = SessionSnapshot::from_wire_bytes(wire)?;
+            if !self.restore_session(&snap) {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+            return Ok((snap.tokens.len(), snap.kv.past_len));
+        }
+
+        let mut ple_wire: Vec<WireTensorSlice<'_>> = Vec::with_capacity(n_ple);
+        for pi in 0..n_ple {
+            let pk = format!("ple.{pi}.conv");
+            let Some(&p) = tensor_map.get(pk.as_str()) else {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            };
+            if p.count != self.target.session.ple_conv(pi).len() {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+            ple_wire.push(p);
+        }
+
+        let drafter_plan = if let Some(d_slots) = scalar("dflash.kv_slots").map(|v| v as usize) {
+            let Some(verbatim) = view
+                .u32_vecs
+                .iter()
+                .find(|(k, _)| *k == "dflash.verbatim")
+                .map(|(_, v)| v.clone())
+            else {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            };
+            let Some(rng_slice) = view
+                .u32_vecs
+                .iter()
+                .find(|(k, _)| *k == "dflash.rng")
+                .map(|(_, v)| v.as_slice())
+            else {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            };
+            let Ok(rng_words): Result<[u32; 11], _> = rng_slice.try_into() else {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            };
+            let Some(d_n_past) = scalar("dflash.n_past").map(|v| v as usize) else {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            };
+            let Some(d_kv_dim) = scalar("dflash.kv_dim").map(|v| v as usize) else {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            };
+            let burst_in = scalar("dflash.burst_in") == Some(1);
+            let burst_streak = scalar("dflash.burst_streak").unwrap_or(0) as usize;
+            let mut d_cache = Vec::with_capacity(d_slots);
+            for slot in 0..d_slots {
+                let key = format!("dflash.kv.{slot}");
+                let Some(&w) = tensor_map.get(key.as_str()) else {
+                    bail!("runner declined restored RLXQ4SN1 session snapshot");
+                };
+                let mut v = vec![0.0f32; w.count];
+                decode_wire_floats_into_slice(w.src, &mut v, w.fmt);
+                d_cache.push(v);
+            }
+            let calibrator_words = view
+                .u32_vecs
+                .iter()
+                .find(|(k, _)| *k == "dflash.calibrator")
+                .map(|(_, v)| {
+                    v.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| f64::from_bits((c[0] as u64) | ((c[1] as u64) << 32)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            DrafterRestoreWork::Full(DflashDrafterState {
+                n_past: d_n_past,
+                kv_dim: d_kv_dim,
+                cache: d_cache,
+                verbatim_history: verbatim,
+                burst_in,
+                burst_streak,
+                rng_words,
+                calibrator_words,
+            })
+        } else if let Some(&taps_w) = tensor_map.get("dflash.taps")
+            && taps_w.count > 0
+            && self.target.tap_width > 0
+            && taps_w.count.is_multiple_of(self.target.tap_width)
+        {
+            if let Some(w) = scalar("dflash.taps.width").map(|v| v as usize)
+                && w != self.target.tap_width
+            {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+            let mut taps = Vec::with_capacity(taps_w.count);
+            // SAFETY: `f32` has no drop glue; `decode_wire_floats_into_slice` writes all elements.
+            unsafe {
+                taps.set_len(taps_w.count);
+            }
+            decode_wire_floats_into_slice(taps_w.src, &mut taps, taps_w.fmt);
+            DrafterRestoreWork::TargetTapsOwned(taps)
+        } else {
+            DrafterRestoreWork::TargetCold
+        };
+
+        let mrope_pos = scalar("mrope_pos").unwrap_or(n as u64) as usize;
+        let last_argmax_token = scalar("last_argmax_token").map(|v| v as u32);
+        let gdn_state_base = scalar("gdn_state_base").unwrap_or(0) as usize;
+
+        let target = &mut self.target;
+        let drafter = &mut self.drafter;
+        let names = &target.names;
+        let total_handles = n_attn * 2 + n_gdn * 3 + n_ple;
+        let mut handle_specs: Vec<(&str, usize)> = Vec::with_capacity(total_handles);
+        let mut wire_sources: Vec<WireTensorSlice<'_>> = Vec::with_capacity(total_handles);
+        let mut mark_resident_only: Vec<&str> = Vec::with_capacity(n_gdn);
+
+        for ai in 0..n_attn {
+            let kw = view.layers_k[ai];
+            let vw = view.layers_v[ai];
+            handle_specs.push((names.attn[ai][0].as_str(), kw.count));
+            wire_sources.push(kw);
+            handle_specs.push((names.attn[ai][1].as_str(), vw.count));
+            wire_sources.push(vw);
+        }
+        for gi in 0..n_gdn {
+            let cw = gdn_conv_wire[gi];
+            let sw = gdn_scan_wire[gi];
+            handle_specs.push((names.gdn[gi][0].as_str(), cw.count));
+            wire_sources.push(cw);
+            handle_specs.push((names.gdn[gi][1].as_str(), sw.count));
+            wire_sources.push(sw);
+            if target.verify_layout.lazy_gdn_ring {
+                match gdn_ring_wire[gi] {
+                    Some(rw) => {
+                        handle_specs.push((names.gdn_ring[gi].as_str(), rw.count));
+                        wire_sources.push(rw);
+                    }
+                    None => mark_resident_only.push(names.gdn_ring[gi].as_str()),
+                }
+            }
+        }
+        for pi in 0..n_ple {
+            let pw = ple_wire[pi];
+            handle_specs.push((names.ple[pi].as_str(), pw.count));
+            wire_sources.push(pw);
+        }
+
+        let target_verify = &mut target.verify;
+        let target_session = &mut target.session;
+        let verify_layout = &target.verify_layout;
+        let block_size = target.block_size;
+        let cap = target.cap;
+        let dflash_window = target.dflash_window;
+        let tap_width = target.tap_width;
+
+        let (drafter_res, target_res) = std::thread::scope(|s| {
+            let th = s.spawn(|| -> Option<f64> {
+                let tb = Instant::now();
+                let bound = target_verify.write_gpu_handles_f32_in_place(
+                    &handle_specs,
+                    &mark_resident_only,
+                    &mut |dst_slices| {
+                        let total_elems: usize = wire_sources.iter().map(|w| w.count).sum();
+                        let n_workers = std::thread::available_parallelism()
+                            .map_or(4, |nw| nw.get())
+                            .min(8);
+                        if total_elems < 65_536 || wire_sources.len() <= 1 || n_workers <= 1 {
+                            for (w, dst) in wire_sources.iter().zip(dst_slices.iter_mut()) {
+                                decode_wire_floats_into_slice(w.src, dst, w.fmt);
+                            }
+                        } else {
+                            let mut jobs: Vec<(WireTensorSlice<'_>, &mut [f32])> = wire_sources
+                                .iter()
+                                .copied()
+                                .zip(dst_slices.iter_mut().map(|sl| &mut **sl))
+                                .filter(|(w, _)| w.count > 0)
+                                .collect();
+                            jobs.sort_unstable_by(|a, b| b.0.count.cmp(&a.0.count));
+                            let mut buckets: Vec<(usize, Vec<(WireTensorSlice<'_>, &mut [f32])>)> =
+                                (0..n_workers).map(|_| (0usize, Vec::new())).collect();
+                            for job in jobs {
+                                let best = buckets
+                                    .iter()
+                                    .enumerate()
+                                    .min_by_key(|(_, (w, _))| *w)
+                                    .map_or(0, |(i, _)| i);
+                                buckets[best].0 += job.0.count;
+                                buckets[best].1.push(job);
+                            }
+                            std::thread::scope(|inner| {
+                                for (_, wjobs) in buckets {
+                                    if wjobs.is_empty() {
+                                        continue;
+                                    }
+                                    inner.spawn(move || {
+                                        for (w, dst) in wjobs {
+                                            decode_wire_floats_into_slice(w.src, dst, w.fmt);
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    },
+                );
+                if !bound {
+                    return None;
+                }
+                if (!target_session.layout.verify_resident
+                    || target_session.chunk() != block_size)
+                    && target_session
+                        .set_chunk(verify_layout.clone(), block_size)
+                        .is_err()
+                {
+                    return None;
+                }
+                if !target_session.restore_metadata_only(n, history) {
+                    return None;
+                }
+                Some(tb.elapsed().as_secs_f64() * 1e3)
+            });
+            let dr = run_drafter_restore(
+                drafter,
+                drafter_plan,
+                &view.tokens,
+                cap,
+                dflash_window,
+                tap_width,
+                prof,
+            );
+            let tr = th.join().unwrap_or(None);
+            (dr, tr)
+        });
+
+        let Some((drafter_mode_label, drafter_seed_ms)) = drafter_res else {
+            bail!("runner declined restored RLXQ4SN1 session snapshot");
+        };
+        let Some(bind_ms) = target_res else {
+            // Non-Metal fallback when backend declines in-place unified-memory writes.
+            let snap = SessionSnapshot::from_wire_bytes(wire)?;
+            if !self.restore_session(&snap) {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+            return Ok((snap.tokens.len(), snap.kv.past_len));
+        };
+
+        target.apply_restored_bookkeeping(
+            n,
+            mrope_pos,
+            last_argmax_token,
+            &view.tokens,
+            src_is_ring,
+            hist_slots,
+            src_conv_write,
+            gdn_state_base,
+            gdn_unflushed,
+            true,
+        );
+        target.kv_handles_bound = true;
+        target.handles_bound = true;
+        if prof {
+            eprintln!(
+                "[rlx-dflash-snap-prof] op=restore_wire mode={drafter_mode_label} src_ring={src_is_ring} dst_ring={} drafter_n_past={} total_ms={:.2} drafter_seed_ms={:.2} target_decode_bind_ms={:.2}",
+                self.target.verify_layout.lazy_gdn_ring,
+                self.drafter.n_past(),
+                t0.elapsed().as_secs_f64() * 1e3,
+                drafter_seed_ms,
+                bind_ms
+            );
+        }
+        Ok((n, past_len))
     }
 
     pub fn generate_greedy(
