@@ -17,7 +17,9 @@ use rlx_core::lm_host_driven::HostDriven;
 use rlx_core::prompt_cache::{PromptCache, lower_current_thread_priority};
 use rlx_qwen3::SampleOpts;
 use rlx_qwen3::sampling::{apply_logit_bias, sample_token_with_history, softmax_logits};
-use rlx_runtime::lm::{LmRunner, SessionExtraState, SessionSnapshot, SnapshotWireFormat};
+use rlx_runtime::lm::{
+    LmRunner, SessionExtraState, SessionSnapshot, SnapshotWireFormat, WirePayloadSource,
+};
 use rlx_text::{ChatTemplate, StreamingDetokenizer, TokenizerHandle};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -773,9 +775,42 @@ pub trait Engine: Send + Sync {
         out[..n].copy_from_slice(&wire);
         Ok(n)
     }
+    /// Zero-copy serialize ONLY captured `dflash.taps` pre-seed metadata into `out`
+    /// for two-stage pipelined RDMA overlap. Returns `Ok(None)` when unsupported.
+    fn export_taps_preseed_wire_into(
+        &self,
+        _fmt: SnapshotWireFormat,
+        _out: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    /// Zero-copy serialize the session wire payload without duplicating `dflash.taps`.
+    fn export_session_wire_without_taps_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Result<usize> {
+        self.export_session_wire_into(fmt, out)
+    }
     /// Import a raw `RLXQ4SN1` binary session snapshot into this engine's runner.
     fn import_session_wire(&self, _wire: &[u8]) -> Result<SessionImportInfo> {
         anyhow::bail!("session import is unsupported by this engine")
+    }
+    /// Import a pipelined two-stage session (`taps_wire` followed by `recv_main`),
+    /// overlapping drafter tap seeding with the main RDMA transfer.
+    /// Returns `(info, import_after_xfer_ms)`.
+    fn import_session_wire_pipelined(
+        &self,
+        taps_wire: &[u8],
+        recv_main: &mut dyn WirePayloadSource,
+    ) -> Result<(SessionImportInfo, f64)> {
+        let _ = taps_wire;
+        let (main_wire, _xfer_ms) = recv_main
+            .recv_payload()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let t_imp = std::time::Instant::now();
+        let info = self.import_session_wire(main_wire)?;
+        Ok((info, t_imp.elapsed().as_secs_f64() * 1e3))
     }
     /// Speculative decoding telemetry snapshot for `/metrics`, if supported.
     fn spec_metrics(&self) -> Option<SpecMetricsSnapshot> {
@@ -1501,6 +1536,9 @@ impl Engine for SingleEngine {
 
     fn export_session_wire_into(&self, fmt: SnapshotWireFormat, out: &mut Vec<u8>) -> Result<usize> {
         let runner = self.runner.lock().expect("runner mutex poisoned");
+        if let Some(n) = runner.export_session_wire_into(fmt, out) {
+            return Ok(n);
+        }
         if let Some(snap) = self.export_using_pool(runner.as_ref()) {
             let n = snap.to_wire_bytes_with_format_into(fmt, out);
             self.pool.recycle_snapshot(snap);
@@ -1512,6 +1550,28 @@ impl Engine for SingleEngine {
             return Ok(snap.to_wire_bytes_with_format_into(fmt, out));
         }
         anyhow::bail!("no active or parked session snapshot available to export")
+    }
+
+    fn export_taps_preseed_wire_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        let runner = self.runner.lock().expect("runner mutex poisoned");
+        Ok(runner.export_taps_preseed_wire_into(fmt, out))
+    }
+
+    fn export_session_wire_without_taps_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Result<usize> {
+        let runner = self.runner.lock().expect("runner mutex poisoned");
+        if let Some(n) = runner.export_session_wire_without_taps_into(fmt, out) {
+            return Ok(n);
+        }
+        drop(runner);
+        self.export_session_wire_into(fmt, out)
     }
 
     fn import_session_wire(&self, wire: &[u8]) -> Result<SessionImportInfo> {

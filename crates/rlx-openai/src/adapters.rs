@@ -86,7 +86,7 @@ pub mod qwen4exp {
     use rlx_qwen4exp::vision::{ImageSpan, VisionEncodeOutput, VisionEncoder, ple_vision_token};
     use rlx_qwen4exp::{QWEN4_BOS_TOKEN_ID, QWEN4_IM_END_TOKEN_ID};
     use rlx_runtime::LmRunner;
-    use rlx_runtime::lm::{SessionSnapshot, SnapshotWireFormat};
+    use rlx_runtime::lm::{SessionSnapshot, SnapshotWireFormat, WirePayloadSource};
     use rlx_serve::engine::{
         ChatTemplateOptions, ChatTurn, Engine, FinishReason, GenRequest, ModelCard,
         SessionImportInfo, Sha256LruCache, SpecDecodeStats, SpecMetricsSnapshot, StreamItem,
@@ -578,6 +578,30 @@ pub mod qwen4exp {
 
         fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
             self.inner.export_session_into(recycle)
+        }
+
+        fn export_session_wire_into(
+            &self,
+            fmt: SnapshotWireFormat,
+            out: &mut Vec<u8>,
+        ) -> Option<usize> {
+            self.inner.export_session_wire_into(fmt, out)
+        }
+
+        fn export_taps_preseed_wire_into(
+            &self,
+            fmt: SnapshotWireFormat,
+            out: &mut Vec<u8>,
+        ) -> Option<usize> {
+            self.inner.export_taps_preseed_wire_into(fmt, out)
+        }
+
+        fn export_session_wire_without_taps_into(
+            &self,
+            fmt: SnapshotWireFormat,
+            out: &mut Vec<u8>,
+        ) -> Option<usize> {
+            self.inner.export_session_wire_without_taps_into(fmt, out)
         }
 
         fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
@@ -1310,6 +1334,38 @@ pub mod qwen4exp {
             })
         }
 
+        fn import_session_wire_pipelined(
+            &self,
+            taps_wire: &[u8],
+            recv_main: &mut dyn WirePayloadSource,
+        ) -> Result<(SessionImportInfo, f64)> {
+            let cache_imports = std::env::var("RLX_DFLASH_CACHE_IMPORTS")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+            if !cache_imports {
+                let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
+                let (tokens_len, past_len, main_bytes, after_xfer_ms) =
+                    runner.restore_session_wire_pipelined(taps_wire, recv_main)?;
+                drop(runner);
+                self.imported_session
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Ok((
+                    SessionImportInfo {
+                        model: self.model_id.clone(),
+                        tokens: tokens_len,
+                        past_len,
+                        wire_bytes: main_bytes,
+                    },
+                    after_xfer_ms,
+                ));
+            }
+            let (main_wire, _xfer_ms) = recv_main
+                .recv_payload()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let t_imp = std::time::Instant::now();
+            let info = Self::import_session_wire(self, main_wire)?;
+            Ok((info, t_imp.elapsed().as_secs_f64() * 1e3))
+        }
+
         fn spec_metrics(&self) -> Option<SpecMetricsSnapshot> {
             Some(
                 self.metrics
@@ -1365,6 +1421,9 @@ pub mod qwen4exp {
             out: &mut Vec<u8>,
         ) -> Result<usize> {
             let runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
+            if let Some(n) = runner.export_session_wire_into(fmt, out) {
+                return Ok(n);
+            }
             let mut pool = self
                 .export_recycle
                 .lock()
@@ -1375,6 +1434,28 @@ pub mod qwen4exp {
                 return Ok(n);
             }
             anyhow::bail!("session export returned None")
+        }
+
+        pub fn export_taps_preseed_wire_into(
+            &self,
+            fmt: SnapshotWireFormat,
+            out: &mut Vec<u8>,
+        ) -> Result<Option<usize>> {
+            let runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
+            Ok(runner.export_taps_preseed_wire_into(fmt, out))
+        }
+
+        pub fn export_session_wire_without_taps_into(
+            &self,
+            fmt: SnapshotWireFormat,
+            out: &mut Vec<u8>,
+        ) -> Result<usize> {
+            let runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
+            if let Some(n) = runner.export_session_wire_without_taps_into(fmt, out) {
+                return Ok(n);
+            }
+            drop(runner);
+            Self::export_session_wire_into(self, fmt, out)
         }
 
         #[cfg(test)]
@@ -1806,6 +1887,22 @@ pub mod qwen4exp {
             out: &mut Vec<u8>,
         ) -> Result<usize> {
             Self::export_session_wire_into(self, fmt, out)
+        }
+
+        fn export_taps_preseed_wire_into(
+            &self,
+            fmt: SnapshotWireFormat,
+            out: &mut Vec<u8>,
+        ) -> Result<Option<usize>> {
+            Self::export_taps_preseed_wire_into(self, fmt, out)
+        }
+
+        fn export_session_wire_without_taps_into(
+            &self,
+            fmt: SnapshotWireFormat,
+            out: &mut Vec<u8>,
+        ) -> Result<usize> {
+            Self::export_session_wire_without_taps_into(self, fmt, out)
         }
 
         fn import_session_wire(&self, wire: &[u8]) -> Result<SessionImportInfo> {

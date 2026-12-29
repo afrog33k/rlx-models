@@ -27,7 +27,7 @@
 //!    orchestrator Python double-hop (`export -> Python RAM -> import`).
 
 use anyhow::{Context, Result, bail};
-use rlx_runtime::lm::SnapshotWireFormat;
+use rlx_runtime::lm::{SnapshotWireFormat, WirePayloadSource};
 use rlx_serve::Engine;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -1046,6 +1046,7 @@ pub struct PushServerState {
     peer_pool: Mutex<HashMap<String, Vec<TcpStream>>>,
     rdma_pool: Mutex<HashMap<String, crate::rdma::PersistentRdmaClient>>,
     export_wire_buf: Mutex<Vec<u8>>,
+    taps_wire_buf: Mutex<Vec<u8>>,
     next_session_id: AtomicU64,
     rdma_cfg: crate::rdma::RdmaConfig,
 }
@@ -1066,6 +1067,7 @@ impl PushServerState {
             peer_pool: Mutex::new(HashMap::new()),
             rdma_pool: Mutex::new(HashMap::new()),
             export_wire_buf: Mutex::new(Vec::new()),
+            taps_wire_buf: Mutex::new(Vec::new()),
             next_session_id: AtomicU64::new(1),
             rdma_cfg,
         }
@@ -1146,6 +1148,65 @@ impl PushServerState {
             .unwrap()
             .insert(host_port.to_owned(), client);
         Ok(rcp)
+    }
+
+    fn push_rlxrdma2_persistent_pipelined(
+        &self,
+        host_port: &str,
+        model: &str,
+        taps_wire: &[u8],
+        eng: &Arc<dyn Engine>,
+        fmt: SnapshotWireFormat,
+        main_buf: &mut Vec<u8>,
+    ) -> Result<(crate::rdma::RdmaPushReceipt, usize, f64, u64)> {
+        let mut pooled = {
+            let mut map = self.rdma_pool.lock().unwrap();
+            map.remove(host_port)
+        };
+        let mut active_client = None;
+        let mut stage1_info = None;
+        if let Some(mut client) = pooled.take() {
+            match client.send_push_only(model, r#"{"stage":"taps_preseed"}"#, taps_wire) {
+                Ok(info) => {
+                    stage1_info = Some(info);
+                    active_client = Some(client);
+                }
+                Err(_) => {
+                    // Drop stale persistent QP and establish a fresh RDMA connection once.
+                }
+            }
+        }
+        let mut client = match active_client {
+            Some(c) => c,
+            None => crate::rdma::PersistentRdmaClient::connect_with_magic(
+                host_port,
+                crate::rdma::RLXRDMA2_MAGIC,
+                "persistent_push",
+                model,
+                &self.rdma_cfg,
+            )?,
+        };
+        let (stage1_reused, t1_ms) = match stage1_info {
+            Some(info) => info,
+            None => client.send_push_only(model, r#"{"stage":"taps_preseed"}"#, taps_wire)?,
+        };
+        let t_exp2 = Instant::now();
+        let main_len = eng.export_session_wire_without_taps_into(fmt, main_buf)?;
+        let exp2_ms = t_exp2.elapsed().as_secs_f64() * 1e3;
+        let main_wire = &main_buf[..main_len];
+        let csum = if rdma_wire_csum_enabled() {
+            fnv1a_64(main_wire)
+        } else {
+            0u64
+        };
+        let (_, t2_ms) =
+            client.send_push_only(model, r#"{"stage":"main_after_taps"}"#, main_wire)?;
+        let rcp = client.recv_push_receipt(stage1_reused, t1_ms + t2_ms)?;
+        self.rdma_pool
+            .lock()
+            .unwrap()
+            .insert(host_port.to_owned(), client);
+        Ok((rcp, main_len, exp2_ms, csum))
     }
 
     fn push_rlxsnap_once(
@@ -1523,6 +1584,34 @@ fn rdma_wire_csum_enabled() -> bool {
     parse_rdma_wire_csum_env(std::env::var("RLX_RDMA_WIRE_CSUM").ok().as_deref())
 }
 
+fn pipeline_taps_enabled() -> bool {
+    std::env::var("RLX_RDMA_PIPELINE_TAPS")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
+
+struct PersistentRdmaMainReceiver<'a> {
+    sess: &'a mut crate::rdma::PersistentRdmaServerSession,
+    stream: &'a mut TcpStream,
+    main_xfer_ms: &'a mut f64,
+}
+
+impl WirePayloadSource for PersistentRdmaMainReceiver<'_> {
+    fn recv_payload(&mut self) -> std::result::Result<(&[u8], f64), String> {
+        let (_m2, _meta2, main_bytes) = self
+            .sess
+            .recv_push_header(self.stream)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or_else(|| "missing main_after_taps RDMA push header".to_owned())?;
+        let (main_payload, xfer_ms) = self
+            .sess
+            .recv_rdma_payload(main_bytes)
+            .map_err(|e| format!("{e:#}"))?;
+        *self.main_xfer_ms = xfer_ms;
+        Ok((main_payload, xfer_ms))
+    }
+}
+
 /// Receive a stream of `RLXRDMA2` persistent-QP session snapshots on an open Verbs connection.
 pub fn serve_rlxrdma2_stream(
     state: &PushServerState,
@@ -1536,12 +1625,83 @@ pub fn serve_rlxrdma2_stream(
     )?;
     let rails = sess.rails();
     let mut req_idx = 0u64;
-    while let Some((model, _meta_json, total_bytes)) = sess.recv_push_header(stream)? {
+    let mut taps_stage_buf: Vec<u8> = Vec::new();
+    while let Some((model, meta_json, total_bytes)) = sess.recv_push_header(stream)? {
         let reused = req_idx > 0;
         req_idx += 1;
+        let is_taps_preseed = meta_json.contains("\"taps_preseed\"");
         let (payload, transfer_ms) = sess.recv_rdma_payload(total_bytes)?;
-        let payload_len = payload.len();
         let sid = state.next_session_id.fetch_add(1, Ordering::Relaxed);
+        if is_taps_preseed {
+            let taps_len = payload.len();
+            let taps_xfer_ms = transfer_ms;
+            if taps_len > taps_stage_buf.len() {
+                taps_stage_buf.resize(taps_len, 0);
+            }
+            taps_stage_buf[..taps_len].copy_from_slice(payload);
+            let mut main_xfer_ms = 0.0f64;
+            let receipt = match state.resolve_engine(Some(&model)) {
+                Ok((_, eng)) => {
+                    let mut rx = PersistentRdmaMainReceiver {
+                        sess: &mut sess,
+                        stream,
+                        main_xfer_ms: &mut main_xfer_ms,
+                    };
+                    match eng.import_session_wire_pipelined(&taps_stage_buf[..taps_len], &mut rx) {
+                        Ok((info, after_xfer_ms)) => crate::rdma::RdmaPushReceipt {
+                            ok: true,
+                            session_id: format!("rdma2-{sid}"),
+                            error: String::new(),
+                            transport: "rdma".to_owned(),
+                            fallback_count: 0,
+                            rails,
+                            bytes: taps_len + info.wire_bytes,
+                            transfer_ms: ((taps_xfer_ms + main_xfer_ms) * 100.0).round() / 100.0,
+                            import_ms: (after_xfer_ms * 100.0).round() / 100.0,
+                            persistent_qp: true,
+                            qp_reused: reused,
+                        },
+                        Err(e) => crate::rdma::RdmaPushReceipt {
+                            ok: false,
+                            session_id: String::new(),
+                            error: format!("import_session_wire_pipelined failed: {e}"),
+                            transport: "rdma".to_owned(),
+                            fallback_count: 0,
+                            rails,
+                            bytes: taps_len,
+                            transfer_ms: ((taps_xfer_ms + main_xfer_ms) * 100.0).round() / 100.0,
+                            import_ms: 0.0,
+                            persistent_qp: true,
+                            qp_reused: reused,
+                        },
+                    }
+                }
+                Err(e) => {
+                    let mut rx = PersistentRdmaMainReceiver {
+                        sess: &mut sess,
+                        stream,
+                        main_xfer_ms: &mut main_xfer_ms,
+                    };
+                    let _ = rx.recv_payload();
+                    crate::rdma::RdmaPushReceipt {
+                        ok: false,
+                        session_id: String::new(),
+                        error: format!("{e}"),
+                        transport: "rdma".to_owned(),
+                        fallback_count: 0,
+                        rails,
+                        bytes: taps_len,
+                        transfer_ms: ((taps_xfer_ms + main_xfer_ms) * 100.0).round() / 100.0,
+                        import_ms: 0.0,
+                        persistent_qp: true,
+                        qp_reused: reused,
+                    }
+                }
+            };
+            sess.send_push_receipt(stream, &receipt)?;
+            continue;
+        }
+        let payload_len = payload.len();
         let t_imp = Instant::now();
         let receipt = match state.resolve_engine(Some(&model)) {
             Ok((_, eng)) => match eng.import_session_wire(payload) {
@@ -1832,169 +1992,263 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
 
     let t_total = Instant::now();
     let t_exp = Instant::now();
-    let mut wire_guard = state
-        .export_wire_buf
-        .lock()
-        .expect("export_wire_buf mutex poisoned");
-    let wire_bytes = match eng.export_session_wire_into(fmt, &mut wire_guard) {
-        Ok(n) => n,
-        Err(e) => {
-            drop(wire_guard);
-            write_http_json(
-                &mut writer,
-                409,
-                "Conflict",
-                &serde_json::json!({"error": format!("export_session_wire: {e}")}).to_string(),
-            );
-            return;
+    let mut piped_result: Option<(usize, f64, u64, serde_json::Value)> = None;
+    if let PushTarget::RlxRdma {
+        ref host_port,
+        ref model,
+    } = target
+        && pipeline_taps_enabled()
+    {
+        let mut taps_guard = state
+            .taps_wire_buf
+            .lock()
+            .expect("taps_wire_buf mutex poisoned");
+        match eng.export_taps_preseed_wire_into(fmt, &mut taps_guard) {
+            Ok(Some(taps_len)) => {
+                let exp1_ms = t_exp.elapsed().as_secs_f64() * 1e3;
+                let mut wire_guard = state
+                    .export_wire_buf
+                    .lock()
+                    .expect("export_wire_buf mutex poisoned");
+                match state.push_rlxrdma2_persistent_pipelined(
+                    host_port,
+                    model,
+                    &taps_guard[..taps_len],
+                    &eng,
+                    fmt,
+                    &mut wire_guard,
+                ) {
+                    Ok((receipt, main_len, exp2_ms, csum)) => {
+                        if !receipt.ok {
+                            write_http_json(
+                                &mut writer,
+                                502,
+                                "Bad Gateway",
+                                &serde_json::json!({
+                                    "error": "remote rlxrdma import failed",
+                                    "remote": receipt.to_json(),
+                                })
+                                .to_string(),
+                            );
+                            return;
+                        }
+                        piped_result = Some((
+                            taps_len + main_len,
+                            exp1_ms + exp2_ms,
+                            csum,
+                            receipt.to_json(),
+                        ));
+                    }
+                    Err(e) => {
+                        write_http_json(
+                            &mut writer,
+                            502,
+                            "Bad Gateway",
+                            &serde_json::json!({
+                                "error": format!("rlxrdma push failed (fail-closed, no TCP fallback): {e:#}")
+                            })
+                            .to_string(),
+                        );
+                        return;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                write_http_json(
+                    &mut writer,
+                    409,
+                    "Conflict",
+                    &serde_json::json!({"error": format!("export_session_wire: {e}")})
+                        .to_string(),
+                );
+                return;
+            }
         }
-    };
-    let wire = &wire_guard[..wire_bytes];
-    let export_ms = t_exp.elapsed().as_secs_f64() * 1e3;
+    }
 
-    let t_push = Instant::now();
-    let (transport_name, csum, import_json, stream_meta) = match target {
-        PushTarget::RlxSnap { host_port, model } => {
-            match state.push_rlxsnap_once(&host_port, &model, wire) {
-                Ok((ack, csum)) => {
-                    if ack.status != 0 {
-                        write_http_json(
-                            &mut writer,
-                            502,
-                            "Bad Gateway",
-                            &serde_json::json!({
-                                "error": "remote rlxsnap import failed",
-                                "remote": ack.body,
-                            })
-                            .to_string(),
-                        );
-                        return;
-                    }
-                    let parsed: serde_json::Value = serde_json::from_str(&ack.body)
-                        .unwrap_or(serde_json::json!({"raw": ack.body}));
-                    ("rlxsnap1", csum, parsed, None)
-                }
+    let (wire_bytes, export_ms, transport_name, csum, import_json, stream_meta, push_ms, total_ms) =
+        if let Some((wb, exp_ms, csum, imp_json)) = piped_result {
+            let tot_ms = t_total.elapsed().as_secs_f64() * 1e3;
+            let p_ms = (tot_ms - exp_ms).max(0.01);
+            (wb, exp_ms, "rdma", csum, imp_json, None, p_ms, tot_ms)
+        } else {
+            let t_exp_single = Instant::now();
+            let mut wire_guard = state
+                .export_wire_buf
+                .lock()
+                .expect("export_wire_buf mutex poisoned");
+            let wire_bytes = match eng.export_session_wire_into(fmt, &mut wire_guard) {
+                Ok(n) => n,
                 Err(e) => {
+                    drop(wire_guard);
                     write_http_json(
                         &mut writer,
-                        502,
-                        "Bad Gateway",
-                        &serde_json::json!({"error": format!("rlxsnap push failed: {e:#}")})
+                        409,
+                        "Conflict",
+                        &serde_json::json!({"error": format!("export_session_wire: {e}")})
                             .to_string(),
                     );
                     return;
                 }
-            }
-        }
-        PushTarget::RlxRdma { host_port, model } => {
-            let csum = if rdma_wire_csum_enabled() {
-                fnv1a_64(wire)
-            } else {
-                0u64
             };
-            match state.push_rlxrdma2_persistent(&host_port, &model, wire) {
-                Ok(receipt) => {
-                    if !receipt.ok {
-                        write_http_json(
-                            &mut writer,
-                            502,
-                            "Bad Gateway",
-                            &serde_json::json!({
-                                "error": "remote rlxrdma import failed",
-                                "remote": receipt.to_json(),
-                            })
-                            .to_string(),
-                        );
-                        return;
+            let wire = &wire_guard[..wire_bytes];
+            let export_ms = t_exp_single.elapsed().as_secs_f64() * 1e3;
+
+            let t_push = Instant::now();
+            let (transport_name, csum, import_json, stream_meta) = match target {
+                PushTarget::RlxSnap { host_port, model } => {
+                    match state.push_rlxsnap_once(&host_port, &model, wire) {
+                        Ok((ack, csum)) => {
+                            if ack.status != 0 {
+                                write_http_json(
+                                    &mut writer,
+                                    502,
+                                    "Bad Gateway",
+                                    &serde_json::json!({
+                                        "error": "remote rlxsnap import failed",
+                                        "remote": ack.body,
+                                    })
+                                    .to_string(),
+                                );
+                                return;
+                            }
+                            let parsed: serde_json::Value = serde_json::from_str(&ack.body)
+                                .unwrap_or(serde_json::json!({"raw": ack.body}));
+                            ("rlxsnap1", csum, parsed, None)
+                        }
+                        Err(e) => {
+                            write_http_json(
+                                &mut writer,
+                                502,
+                                "Bad Gateway",
+                                &serde_json::json!({"error": format!("rlxsnap push failed: {e:#}")})
+                                    .to_string(),
+                            );
+                            return;
+                        }
                     }
-                    ("rdma", csum, receipt.to_json(), None)
                 }
-                Err(e) => {
-                    write_http_json(
-                        &mut writer,
-                        502,
-                        "Bad Gateway",
-                        &serde_json::json!({
-                            "error": format!("rlxrdma push failed (fail-closed, no TCP fallback): {e:#}")
-                        })
-                        .to_string(),
-                    );
-                    return;
-                }
-            }
-        }
-        PushTarget::RlxSnap2 { host_port, model } => {
-            match state.push_rlxsnap2_once(&host_port, &model, wire, session_id_opt, chunk_bytes) {
-                Ok((ack, sid, total_chunks, csum)) => {
-                    if ack.status != 0 {
-                        write_http_json(
-                            &mut writer,
-                            502,
-                            "Bad Gateway",
-                            &serde_json::json!({
-                                "error": "remote rlxsnap2 stream import failed",
-                                "remote": ack.body,
-                            })
-                            .to_string(),
-                        );
-                        return;
+                PushTarget::RlxRdma { host_port, model } => {
+                    let csum = if rdma_wire_csum_enabled() {
+                        fnv1a_64(wire)
+                    } else {
+                        0u64
+                    };
+                    match state.push_rlxrdma2_persistent(&host_port, &model, wire) {
+                        Ok(receipt) => {
+                            if !receipt.ok {
+                                write_http_json(
+                                    &mut writer,
+                                    502,
+                                    "Bad Gateway",
+                                    &serde_json::json!({
+                                        "error": "remote rlxrdma import failed",
+                                        "remote": receipt.to_json(),
+                                    })
+                                    .to_string(),
+                                );
+                                return;
+                            }
+                            ("rdma", csum, receipt.to_json(), None)
+                        }
+                        Err(e) => {
+                            write_http_json(
+                                &mut writer,
+                                502,
+                                "Bad Gateway",
+                                &serde_json::json!({
+                                    "error": format!("rlxrdma push failed (fail-closed, no TCP fallback): {e:#}")
+                                })
+                                .to_string(),
+                            );
+                            return;
+                        }
                     }
-                    let parsed: serde_json::Value = serde_json::from_str(&ack.body)
-                        .unwrap_or(serde_json::json!({"raw": ack.body}));
-                    ("rlxsnap2", csum, parsed, Some((sid, total_chunks, chunk_bytes)))
                 }
-                Err(e) => {
-                    write_http_json(
-                        &mut writer,
-                        502,
-                        "Bad Gateway",
-                        &serde_json::json!({"error": format!("rlxsnap2 stream push failed: {e:#}")})
-                            .to_string(),
-                    );
-                    return;
+                PushTarget::RlxSnap2 { host_port, model } => {
+                    match state.push_rlxsnap2_once(&host_port, &model, wire, session_id_opt, chunk_bytes) {
+                        Ok((ack, sid, total_chunks, csum)) => {
+                            if ack.status != 0 {
+                                write_http_json(
+                                    &mut writer,
+                                    502,
+                                    "Bad Gateway",
+                                    &serde_json::json!({
+                                        "error": "remote rlxsnap2 stream import failed",
+                                        "remote": ack.body,
+                                    })
+                                    .to_string(),
+                                );
+                                return;
+                            }
+                            let parsed: serde_json::Value = serde_json::from_str(&ack.body)
+                                .unwrap_or(serde_json::json!({"raw": ack.body}));
+                            ("rlxsnap2", csum, parsed, Some((sid, total_chunks, chunk_bytes)))
+                        }
+                        Err(e) => {
+                            write_http_json(
+                                &mut writer,
+                                502,
+                                "Bad Gateway",
+                                &serde_json::json!({"error": format!("rlxsnap2 stream push failed: {e:#}")})
+                                    .to_string(),
+                            );
+                            return;
+                        }
+                    }
                 }
-            }
-        }
-        PushTarget::Http {
-            host_port,
-            path_and_query,
-        } => {
-            let csum = fnv1a_64(wire);
-            match push_http_once(&host_port, &path_and_query, wire) {
-                Ok((code, body)) if (200..300).contains(&code) => {
-                    let parsed: serde_json::Value = serde_json::from_str(&body)
-                        .unwrap_or(serde_json::json!({"raw": body}));
-                    ("http", csum, parsed, None)
+                PushTarget::Http {
+                    host_port,
+                    path_and_query,
+                } => {
+                    let csum = fnv1a_64(wire);
+                    match push_http_once(&host_port, &path_and_query, wire) {
+                        Ok((code, body)) if (200..300).contains(&code) => {
+                            let parsed: serde_json::Value = serde_json::from_str(&body)
+                                .unwrap_or(serde_json::json!({"raw": body}));
+                            ("http", csum, parsed, None)
+                        }
+                        Ok((code, body)) => {
+                            write_http_json(
+                                &mut writer,
+                                502,
+                                "Bad Gateway",
+                                &serde_json::json!({
+                                    "error": format!("remote http import status {code}"),
+                                    "remote": body,
+                                })
+                                .to_string(),
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            write_http_json(
+                                &mut writer,
+                                502,
+                                "Bad Gateway",
+                                &serde_json::json!({"error": format!("http push failed: {e:#}")})
+                                    .to_string(),
+                            );
+                            return;
+                        }
+                    }
                 }
-                Ok((code, body)) => {
-                    write_http_json(
-                        &mut writer,
-                        502,
-                        "Bad Gateway",
-                        &serde_json::json!({
-                            "error": format!("remote http import status {code}"),
-                            "remote": body,
-                        })
-                        .to_string(),
-                    );
-                    return;
-                }
-                Err(e) => {
-                    write_http_json(
-                        &mut writer,
-                        502,
-                        "Bad Gateway",
-                        &serde_json::json!({"error": format!("http push failed: {e:#}")})
-                            .to_string(),
-                    );
-                    return;
-                }
-            }
-        }
-    };
-    drop(wire_guard);
-    let push_ms = t_push.elapsed().as_secs_f64() * 1e3;
-    let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
+            };
+            drop(wire_guard);
+            let push_ms = t_push.elapsed().as_secs_f64() * 1e3;
+            let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
+            (
+                wire_bytes,
+                export_ms,
+                transport_name,
+                csum,
+                import_json,
+                stream_meta,
+                push_ms,
+                total_ms,
+            )
+        };
     let wire_gbps = if push_ms > 0.0 {
         (wire_bytes as f64 * 8.0) / (push_ms * 1e6)
     } else {

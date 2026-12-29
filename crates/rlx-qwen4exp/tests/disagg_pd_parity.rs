@@ -539,3 +539,105 @@ fn restore_session_wire_matches_ar_oracle_cpu_and_metal() {
         assert_eq!(got_full, want_multi, "full mismatch ({dev:?})");
     }
 }
+
+struct SlicePayloadSource<'a> {
+    payload: &'a [u8],
+}
+
+impl rlx_runtime::lm::WirePayloadSource for SlicePayloadSource<'_> {
+    fn recv_payload(&mut self) -> std::result::Result<(&[u8], f64), String> {
+        Ok((self.payload, 0.42))
+    }
+}
+
+#[test]
+fn pipelined_taps_preseed_and_zero_copy_export_match_ar_oracle_cpu_and_metal() {
+    let cfg = tiny_cfg();
+    let prompt_t1: Vec<u32> = vec![5, 19, 3, 42, 11, 27, 8, 64, 15, 2, 13, 7];
+    let suffix_t2: Vec<u32> = vec![9, 31, 4, 22];
+    let mut full_t2 = prompt_t1.clone();
+    full_t2.extend_from_slice(&suffix_t2);
+
+    let mut o_opts = RunnerOptions::new(Device::Cpu);
+    o_opts.scan = Some(ScanState::Portable);
+    o_opts.cap = 64;
+    let want_single = build_ar_runner(&cfg, o_opts.clone())
+        .generate_greedy(&prompt_t1, 8, |_| true)
+        .expect("oracle single");
+    let want_multi = build_ar_runner(&cfg, o_opts)
+        .generate_greedy(&full_t2, 8, |_| true)
+        .expect("oracle multi");
+
+    let mut pre_opts = RunnerOptions::new(Device::Cpu)
+        .prefill_chunk(4)
+        .tap_layers(vec![1, 2])
+        .tap_window(8);
+    pre_opts.scan = Some(ScanState::Portable);
+    pre_opts.cap = 64;
+    let mut pre_taps = build_ar_runner(&cfg, pre_opts);
+    let _ = pre_taps.prefill_logits(&prompt_t1).expect("pre_taps");
+
+    for fmt in [SnapshotWireFormat::Q8, SnapshotWireFormat::F32] {
+        let legacy_full = pre_taps
+            .export_session()
+            .expect("export legacy")
+            .to_wire_bytes_with_format(fmt);
+        let mut zc_full = Vec::new();
+        let zc_n = pre_taps
+            .export_session_wire_into(fmt, &mut zc_full)
+            .expect("zero-copy export");
+        assert_eq!(
+            &zc_full[..zc_n],
+            legacy_full.as_slice(),
+            "zero-copy wire export differed for {fmt:?}"
+        );
+    }
+
+    let mut taps_wire = Vec::new();
+    let taps_len = pre_taps
+        .export_taps_preseed_wire_into(SnapshotWireFormat::Q8, &mut taps_wire)
+        .expect("taps preseed export");
+    let mut main_wire = Vec::new();
+    let main_len = pre_taps
+        .export_session_wire_without_taps_into(SnapshotWireFormat::Q8, &mut main_wire)
+        .expect("main without taps export");
+    assert!(
+        taps_len < main_len,
+        "expected taps preseed ({taps_len} B) smaller than main frame ({main_len} B)"
+    );
+
+    let mut devices = vec![Device::Cpu];
+    if rlx_runtime::device_ext::is_available(Device::Gpu) {
+        devices.push(Device::Gpu);
+    }
+    for dev in devices {
+        let mut runner = build_dflash_runner_on(&cfg, Some(16), 64, dev);
+        let mut src = SlicePayloadSource {
+            payload: &main_wire[..main_len],
+        };
+        let (toks_len, past_len, got_main_len, _after_xfer_ms) = runner
+            .restore_session_wire_pipelined(&taps_wire[..taps_len], &mut src)
+            .unwrap_or_else(|e| panic!("restore_session_wire_pipelined ({dev:?}): {e:#}"));
+        assert_eq!(toks_len, prompt_t1.len());
+        assert_eq!(past_len, prompt_t1.len());
+        assert_eq!(got_main_len, main_len);
+        assert_eq!(runner.drafter_n_past(), 8);
+
+        let anchor = runner.pending_anchor().expect("pending_anchor");
+        let (got_single, _) = runner
+            .generate_greedy_from_anchor(None, anchor, 8, |_| true)
+            .expect("zero-prefill pipelined single");
+        assert_eq!(got_single, want_single, "pipelined single ({dev:?})");
+
+        let mut src2 = SlicePayloadSource {
+            payload: &main_wire[..main_len],
+        };
+        runner
+            .restore_session_wire_pipelined(&taps_wire[..taps_len], &mut src2)
+            .expect("re-restore pipelined before continue");
+        let (got_multi, _) = runner
+            .generate_greedy_continue(&suffix_t2, 8, |_| true)
+            .expect("pipelined multi continue");
+        assert_eq!(got_multi, want_multi, "pipelined multi ({dev:?})");
+    }
+}

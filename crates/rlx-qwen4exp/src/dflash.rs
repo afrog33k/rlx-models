@@ -36,7 +36,8 @@ use rlx_dflash::runner::{
 pub use rlx_dflash::runner::DflashDrafter;
 use rlx_dflash::speculate::{SpecStats, accepted_prefix};
 use rlx_runtime::lm::{
-    SessionExtraState, SessionSnapshot, WireTensorSlice, decode_wire_floats_into_slice,
+    SessionExtraState, SessionSnapshot, SessionWireView, WirePayloadSource, WireTensorSlice,
+    decode_wire_floats_into_slice,
 };
 use rlx_runtime::model::json_schema::{JsonSchema, SchemaPrefix};
 use rlx_runtime::spec_decode::SparseDist;
@@ -3021,6 +3022,10 @@ impl Qwen4DflashRunner {
 
     /// Restore both target and DFlash2 drafter state from a [`SessionSnapshot`].
     pub fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
+        self.restore_session_inner(snap, false)
+    }
+
+    fn restore_session_inner(&mut self, snap: &SessionSnapshot, skip_drafter: bool) -> bool {
         let prof = rlx_ir::env::flag("RLX_DFLASH_PROF");
         let t0 = Instant::now();
         let Some(ref extra) = snap.extra else {
@@ -3055,7 +3060,9 @@ impl Qwen4DflashRunner {
             tensor_map.insert(k.as_str(), v.as_slice());
         }
 
-        let drafter_plan = if let Some(d_slots) = scalar("dflash.kv_slots").map(|v| v as usize) {
+        let drafter_plan = if skip_drafter {
+            DrafterRestoreWork::TargetCold
+        } else if let Some(d_slots) = scalar("dflash.kv_slots").map(|v| v as usize) {
             let Some(verbatim) = extra
                 .u32_vecs
                 .iter()
@@ -3304,15 +3311,19 @@ impl Qwen4DflashRunner {
                     }
                     Some(tb.elapsed().as_secs_f64() * 1e3)
                 });
-                let dr = run_drafter_restore(
-                    drafter,
-                    drafter_plan,
-                    &snap.tokens,
-                    cap,
-                    dflash_window,
-                    tap_width,
-                    prof,
-                );
+                let dr = if skip_drafter {
+                    Some(("target_taps_preseeded", 0.0))
+                } else {
+                    run_drafter_restore(
+                        drafter,
+                        drafter_plan,
+                        &snap.tokens,
+                        cap,
+                        dflash_window,
+                        tap_width,
+                        prof,
+                    )
+                };
                 let tr = th.join().unwrap_or(None);
                 (dr, tr)
             });
@@ -3479,15 +3490,19 @@ impl Qwen4DflashRunner {
             session_gdn_conv.clone()
         };
 
-        let Some((drafter_mode_label, drafter_seed_ms)) = run_drafter_restore(
-            &mut self.drafter,
-            drafter_plan,
-            &snap.tokens,
-            self.target.cap,
-            self.target.dflash_window,
-            self.target.tap_width,
-            prof,
-        ) else {
+        let Some((drafter_mode_label, drafter_seed_ms)) = (if skip_drafter {
+            Some(("target_taps_preseeded", 0.0))
+        } else {
+            run_drafter_restore(
+                &mut self.drafter,
+                drafter_plan,
+                &snap.tokens,
+                self.target.cap,
+                self.target.dflash_window,
+                self.target.tap_width,
+                prof,
+            )
+        }) else {
             return false;
         };
 
@@ -3558,29 +3573,15 @@ impl Qwen4DflashRunner {
         true
     }
 
-    /// Directly decode and bind `RLXQ4SN1` wire bytes into Metal unified memory
-    /// in parallel across P-cores while concurrently seeding the drafter on GPU.
-    /// Falls back cleanly to [`SessionSnapshot::from_wire_bytes_into`] +
-    /// [`Self::restore_session`] when targeting a non-unified-memory backend.
-    pub fn restore_session_wire(&mut self, wire: &[u8]) -> Result<(usize, usize)> {
-        let prof = rlx_ir::env::flag("RLX_DFLASH_PROF");
-        let t0 = Instant::now();
-        let view = SessionSnapshot::parse_wire_view(wire)?;
+    /// Decode and bind the target-side `RLXQ4SN1` tensors into Metal unified memory in
+    /// parallel across P-cores. Returns `Ok(None)` when a host fallback is required.
+    fn restore_target_wire_metal(
+        target: &mut Qwen4DflashTarget,
+        view: &SessionWireView<'_>,
+    ) -> Result<Option<(f64, bool)>> {
         let n = view.tokens.len();
         let past_len = view.past_len;
-
-        if self.target.verify_layout.gpu_lowered_qsa_kv
-            || self.target.device == rlx_runtime::Device::Cpu
-            || !view.has_extra
-        {
-            let snap = SessionSnapshot::from_wire_bytes(wire)?;
-            if !self.restore_session(&snap) {
-                bail!("runner declined restored RLXQ4SN1 session snapshot");
-            }
-            return Ok((snap.tokens.len(), snap.kv.past_len));
-        }
-
-        if n == 0 || n > self.target.cap || past_len != n {
+        if n == 0 || n > target.cap || past_len != n {
             bail!("runner declined restored RLXQ4SN1 session snapshot");
         }
         let scalar = |key: &str| -> Option<u64> {
@@ -3600,7 +3601,7 @@ impl Qwen4DflashRunner {
         else {
             bail!("runner declined restored RLXQ4SN1 session snapshot");
         };
-        if history.len() > self.target.session.ngram_context() {
+        if history.len() > target.session.ngram_context() {
             bail!("runner declined restored RLXQ4SN1 session snapshot");
         }
 
@@ -3611,17 +3612,17 @@ impl Qwen4DflashRunner {
         }
 
         let gdn_unflushed = scalar("gdn_unflushed").unwrap_or(0) as usize;
-        let conv_dim = self.target.cfg.gdn_conv_dim();
-        let hist_slots = self.target.cfg.ssm_conv_kernel - 1;
+        let conv_dim = target.cfg.gdn_conv_dim();
+        let hist_slots = target.cfg.ssm_conv_kernel - 1;
         let linear_conv_len = hist_slots * conv_dim;
         let ring_conv_len = GDN_CONV_RING_SLOTS * conv_dim;
         let src_conv_write = scalar("gdn_conv_write")
             .map(|v| v as usize)
             .unwrap_or(hist_slots);
-        let n_attn = self.target.names.attn.len();
-        let n_gdn = self.target.names.gdn.len();
-        let n_ple = self.target.names.ple.len();
-        let kv_w = self.target.cfg.num_key_value_heads * self.target.cfg.head_dim;
+        let n_attn = target.names.attn.len();
+        let n_gdn = target.names.gdn.len();
+        let n_ple = target.names.ple.len();
+        let kv_w = target.cfg.num_key_value_heads * target.cfg.head_dim;
         let need_kv = n * kv_w;
 
         if view.layers_k.len() != n_attn || view.layers_v.len() != n_attn {
@@ -3646,7 +3647,7 @@ impl Qwen4DflashRunner {
             let Some(&s) = tensor_map.get(sk.as_str()) else {
                 bail!("runner declined restored RLXQ4SN1 session snapshot");
             };
-            if s.count != self.target.session.gdn_scan(gi).len() {
+            if s.count != target.session.gdn_scan(gi).len() {
                 bail!("runner declined restored RLXQ4SN1 session snapshot");
             }
             let is_ring = if c.count == ring_conv_len {
@@ -3664,7 +3665,7 @@ impl Qwen4DflashRunner {
             src_is_ring = Some(is_ring);
             gdn_conv_wire.push(c);
             gdn_scan_wire.push(s);
-            if self.target.verify_layout.lazy_gdn_ring {
+            if target.verify_layout.lazy_gdn_ring {
                 let rk = format!("gdn.{gi}.ring");
                 if let Some(&r) = tensor_map.get(rk.as_str()) {
                     gdn_ring_wire.push(Some(r));
@@ -3676,16 +3677,11 @@ impl Qwen4DflashRunner {
             }
         }
         let src_is_ring = src_is_ring.unwrap_or(false);
-        if src_is_ring && !self.target.verify_layout.lazy_gdn_ring {
+        if src_is_ring && !target.verify_layout.lazy_gdn_ring {
             if gdn_unflushed > 0 {
                 bail!("runner declined restored RLXQ4SN1 session snapshot");
             }
-            // Needs ring-conv unwrapping: reuse standard Snapshot path cleanly.
-            let snap = SessionSnapshot::from_wire_bytes(wire)?;
-            if !self.restore_session(&snap) {
-                bail!("runner declined restored RLXQ4SN1 session snapshot");
-            }
-            return Ok((snap.tokens.len(), snap.kv.past_len));
+            return Ok(None);
         }
 
         let mut ple_wire: Vec<WireTensorSlice<'_>> = Vec::with_capacity(n_ple);
@@ -3694,10 +3690,164 @@ impl Qwen4DflashRunner {
             let Some(&p) = tensor_map.get(pk.as_str()) else {
                 bail!("runner declined restored RLXQ4SN1 session snapshot");
             };
-            if p.count != self.target.session.ple_conv(pi).len() {
+            if p.count != target.session.ple_conv(pi).len() {
                 bail!("runner declined restored RLXQ4SN1 session snapshot");
             }
             ple_wire.push(p);
+        }
+
+        let mrope_pos = scalar("mrope_pos").unwrap_or(n as u64) as usize;
+        let last_argmax_token = scalar("last_argmax_token").map(|v| v as u32);
+        let gdn_state_base = scalar("gdn_state_base").unwrap_or(0) as usize;
+
+        let names = &target.names;
+        let total_handles = n_attn * 2 + n_gdn * 3 + n_ple;
+        let mut handle_specs: Vec<(&str, usize)> = Vec::with_capacity(total_handles);
+        let mut wire_sources: Vec<WireTensorSlice<'_>> = Vec::with_capacity(total_handles);
+        let mut mark_resident_only: Vec<&str> = Vec::with_capacity(n_gdn);
+
+        for ai in 0..n_attn {
+            let kw = view.layers_k[ai];
+            let vw = view.layers_v[ai];
+            handle_specs.push((names.attn[ai][0].as_str(), kw.count));
+            wire_sources.push(kw);
+            handle_specs.push((names.attn[ai][1].as_str(), vw.count));
+            wire_sources.push(vw);
+        }
+        for gi in 0..n_gdn {
+            let cw = gdn_conv_wire[gi];
+            let sw = gdn_scan_wire[gi];
+            handle_specs.push((names.gdn[gi][0].as_str(), cw.count));
+            wire_sources.push(cw);
+            handle_specs.push((names.gdn[gi][1].as_str(), sw.count));
+            wire_sources.push(sw);
+            if target.verify_layout.lazy_gdn_ring {
+                match gdn_ring_wire[gi] {
+                    Some(rw) => {
+                        handle_specs.push((names.gdn_ring[gi].as_str(), rw.count));
+                        wire_sources.push(rw);
+                    }
+                    None => mark_resident_only.push(names.gdn_ring[gi].as_str()),
+                }
+            }
+        }
+        for pi in 0..n_ple {
+            let pw = ple_wire[pi];
+            handle_specs.push((names.ple[pi].as_str(), pw.count));
+            wire_sources.push(pw);
+        }
+
+        let tb = Instant::now();
+        let bound = target.verify.write_gpu_handles_f32_in_place(
+            &handle_specs,
+            &mark_resident_only,
+            &mut |dst_slices| {
+                let total_elems: usize = wire_sources.iter().map(|w| w.count).sum();
+                let n_workers = std::thread::available_parallelism()
+                    .map_or(4, |nw| nw.get())
+                    .min(8);
+                if total_elems < 65_536 || wire_sources.len() <= 1 || n_workers <= 1 {
+                    for (w, dst) in wire_sources.iter().zip(dst_slices.iter_mut()) {
+                        decode_wire_floats_into_slice(w.src, dst, w.fmt);
+                    }
+                } else {
+                    let mut jobs: Vec<(WireTensorSlice<'_>, &mut [f32])> = wire_sources
+                        .iter()
+                        .copied()
+                        .zip(dst_slices.iter_mut().map(|sl| &mut **sl))
+                        .filter(|(w, _)| w.count > 0)
+                        .collect();
+                    jobs.sort_unstable_by(|a, b| b.0.count.cmp(&a.0.count));
+                    let mut buckets: Vec<(usize, Vec<(WireTensorSlice<'_>, &mut [f32])>)> =
+                        (0..n_workers).map(|_| (0usize, Vec::new())).collect();
+                    for job in jobs {
+                        let best = buckets
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, (w, _))| *w)
+                            .map_or(0, |(i, _)| i);
+                        buckets[best].0 += job.0.count;
+                        buckets[best].1.push(job);
+                    }
+                    std::thread::scope(|inner| {
+                        for (_, wjobs) in buckets {
+                            if wjobs.is_empty() {
+                                continue;
+                            }
+                            inner.spawn(move || {
+                                for (w, dst) in wjobs {
+                                    decode_wire_floats_into_slice(w.src, dst, w.fmt);
+                                }
+                            });
+                        }
+                    });
+                }
+            },
+        );
+        if !bound {
+            return Ok(None);
+        }
+        if (!target.session.layout.verify_resident || target.session.chunk() != target.block_size)
+            && target
+                .session
+                .set_chunk(target.verify_layout.clone(), target.block_size)
+                .is_err()
+        {
+            return Ok(None);
+        }
+        if !target.session.restore_metadata_only(n, history) {
+            return Ok(None);
+        }
+        let bind_ms = tb.elapsed().as_secs_f64() * 1e3;
+        target.apply_restored_bookkeeping(
+            n,
+            mrope_pos,
+            last_argmax_token,
+            &view.tokens,
+            src_is_ring,
+            hist_slots,
+            src_conv_write,
+            gdn_state_base,
+            gdn_unflushed,
+            true,
+        );
+        target.kv_handles_bound = true;
+        target.handles_bound = true;
+        Ok(Some((bind_ms, src_is_ring)))
+    }
+
+    /// Directly decode and bind `RLXQ4SN1` wire bytes into Metal unified memory
+    /// in parallel across P-cores while concurrently seeding the drafter on GPU.
+    /// Falls back cleanly to [`SessionSnapshot::from_wire_bytes`] +
+    /// [`Self::restore_session`] when targeting a non-unified-memory backend.
+    pub fn restore_session_wire(&mut self, wire: &[u8]) -> Result<(usize, usize)> {
+        let prof = rlx_ir::env::flag("RLX_DFLASH_PROF");
+        let t0 = Instant::now();
+        let view = SessionSnapshot::parse_wire_view(wire)?;
+        let n = view.tokens.len();
+        let past_len = view.past_len;
+
+        if self.target.verify_layout.gpu_lowered_qsa_kv
+            || self.target.device == rlx_runtime::Device::Cpu
+            || !view.has_extra
+        {
+            let snap = SessionSnapshot::from_wire_bytes(wire)?;
+            if !self.restore_session(&snap) {
+                bail!("runner declined restored RLXQ4SN1 session snapshot");
+            }
+            return Ok((snap.tokens.len(), snap.kv.past_len));
+        }
+
+        let scalar = |key: &str| -> Option<u64> {
+            view.scalars
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| *v)
+        };
+        let mut tensor_map: HashMap<&str, WireTensorSlice<'_>> =
+            HashMap::with_capacity(view.extra_tensors.len());
+        for &(k, w) in &view.extra_tensors {
+            tensor_map.insert(k, w);
         }
 
         let drafter_plan = if let Some(d_slots) = scalar("dflash.kv_slots").map(|v| v as usize) {
@@ -3781,122 +3931,14 @@ impl Qwen4DflashRunner {
             DrafterRestoreWork::TargetCold
         };
 
-        let mrope_pos = scalar("mrope_pos").unwrap_or(n as u64) as usize;
-        let last_argmax_token = scalar("last_argmax_token").map(|v| v as u32);
-        let gdn_state_base = scalar("gdn_state_base").unwrap_or(0) as usize;
-
         let target = &mut self.target;
         let drafter = &mut self.drafter;
-        let names = &target.names;
-        let total_handles = n_attn * 2 + n_gdn * 3 + n_ple;
-        let mut handle_specs: Vec<(&str, usize)> = Vec::with_capacity(total_handles);
-        let mut wire_sources: Vec<WireTensorSlice<'_>> = Vec::with_capacity(total_handles);
-        let mut mark_resident_only: Vec<&str> = Vec::with_capacity(n_gdn);
-
-        for ai in 0..n_attn {
-            let kw = view.layers_k[ai];
-            let vw = view.layers_v[ai];
-            handle_specs.push((names.attn[ai][0].as_str(), kw.count));
-            wire_sources.push(kw);
-            handle_specs.push((names.attn[ai][1].as_str(), vw.count));
-            wire_sources.push(vw);
-        }
-        for gi in 0..n_gdn {
-            let cw = gdn_conv_wire[gi];
-            let sw = gdn_scan_wire[gi];
-            handle_specs.push((names.gdn[gi][0].as_str(), cw.count));
-            wire_sources.push(cw);
-            handle_specs.push((names.gdn[gi][1].as_str(), sw.count));
-            wire_sources.push(sw);
-            if target.verify_layout.lazy_gdn_ring {
-                match gdn_ring_wire[gi] {
-                    Some(rw) => {
-                        handle_specs.push((names.gdn_ring[gi].as_str(), rw.count));
-                        wire_sources.push(rw);
-                    }
-                    None => mark_resident_only.push(names.gdn_ring[gi].as_str()),
-                }
-            }
-        }
-        for pi in 0..n_ple {
-            let pw = ple_wire[pi];
-            handle_specs.push((names.ple[pi].as_str(), pw.count));
-            wire_sources.push(pw);
-        }
-
-        let target_verify = &mut target.verify;
-        let target_session = &mut target.session;
-        let verify_layout = &target.verify_layout;
-        let block_size = target.block_size;
         let cap = target.cap;
         let dflash_window = target.dflash_window;
         let tap_width = target.tap_width;
 
         let (drafter_res, target_res) = std::thread::scope(|s| {
-            let th = s.spawn(|| -> Option<f64> {
-                let tb = Instant::now();
-                let bound = target_verify.write_gpu_handles_f32_in_place(
-                    &handle_specs,
-                    &mark_resident_only,
-                    &mut |dst_slices| {
-                        let total_elems: usize = wire_sources.iter().map(|w| w.count).sum();
-                        let n_workers = std::thread::available_parallelism()
-                            .map_or(4, |nw| nw.get())
-                            .min(8);
-                        if total_elems < 65_536 || wire_sources.len() <= 1 || n_workers <= 1 {
-                            for (w, dst) in wire_sources.iter().zip(dst_slices.iter_mut()) {
-                                decode_wire_floats_into_slice(w.src, dst, w.fmt);
-                            }
-                        } else {
-                            let mut jobs: Vec<(WireTensorSlice<'_>, &mut [f32])> = wire_sources
-                                .iter()
-                                .copied()
-                                .zip(dst_slices.iter_mut().map(|sl| &mut **sl))
-                                .filter(|(w, _)| w.count > 0)
-                                .collect();
-                            jobs.sort_unstable_by(|a, b| b.0.count.cmp(&a.0.count));
-                            let mut buckets: Vec<(usize, Vec<(WireTensorSlice<'_>, &mut [f32])>)> =
-                                (0..n_workers).map(|_| (0usize, Vec::new())).collect();
-                            for job in jobs {
-                                let best = buckets
-                                    .iter()
-                                    .enumerate()
-                                    .min_by_key(|(_, (w, _))| *w)
-                                    .map_or(0, |(i, _)| i);
-                                buckets[best].0 += job.0.count;
-                                buckets[best].1.push(job);
-                            }
-                            std::thread::scope(|inner| {
-                                for (_, wjobs) in buckets {
-                                    if wjobs.is_empty() {
-                                        continue;
-                                    }
-                                    inner.spawn(move || {
-                                        for (w, dst) in wjobs {
-                                            decode_wire_floats_into_slice(w.src, dst, w.fmt);
-                                        }
-                                    });
-                                }
-                            });
-                        }
-                    },
-                );
-                if !bound {
-                    return None;
-                }
-                if (!target_session.layout.verify_resident
-                    || target_session.chunk() != block_size)
-                    && target_session
-                        .set_chunk(verify_layout.clone(), block_size)
-                        .is_err()
-                {
-                    return None;
-                }
-                if !target_session.restore_metadata_only(n, history) {
-                    return None;
-                }
-                Some(tb.elapsed().as_secs_f64() * 1e3)
-            });
+            let th = s.spawn(|| Self::restore_target_wire_metal(target, &view));
             let dr = run_drafter_restore(
                 drafter,
                 drafter_plan,
@@ -3906,36 +3948,24 @@ impl Qwen4DflashRunner {
                 tap_width,
                 prof,
             );
-            let tr = th.join().unwrap_or(None);
-            (dr, tr)
-        });
+            let tr = th
+                .join()
+                .map_err(|_| anyhow::anyhow!("target wire restore panicked"))?;
+            Ok::<_, anyhow::Error>((dr, tr))
+        })?;
 
         let Some((drafter_mode_label, drafter_seed_ms)) = drafter_res else {
             bail!("runner declined restored RLXQ4SN1 session snapshot");
         };
-        let Some(bind_ms) = target_res else {
-            // Non-Metal fallback when backend declines in-place unified-memory writes.
+        let Some((bind_ms, src_is_ring)) = target_res? else {
+            // Host/ring-unwrap fallback after drafter has already been seeded above.
             let snap = SessionSnapshot::from_wire_bytes(wire)?;
-            if !self.restore_session(&snap) {
+            if !self.restore_session_inner(&snap, true) {
                 bail!("runner declined restored RLXQ4SN1 session snapshot");
             }
             return Ok((snap.tokens.len(), snap.kv.past_len));
         };
 
-        target.apply_restored_bookkeeping(
-            n,
-            mrope_pos,
-            last_argmax_token,
-            &view.tokens,
-            src_is_ring,
-            hist_slots,
-            src_conv_write,
-            gdn_state_base,
-            gdn_unflushed,
-            true,
-        );
-        target.kv_handles_bound = true;
-        target.handles_bound = true;
         if prof {
             eprintln!(
                 "[rlx-dflash-snap-prof] op=restore_wire mode={drafter_mode_label} src_ring={src_is_ring} dst_ring={} drafter_n_past={} total_ms={:.2} drafter_seed_ms={:.2} target_decode_bind_ms={:.2}",
@@ -3947,6 +3977,119 @@ impl Qwen4DflashRunner {
             );
         }
         Ok((n, past_len))
+    }
+
+    /// Pipelined two-stage session restore: seed the drafter on GPU from `taps_wire`
+    /// concurrently while `recv_main` transfers the main target KV/GDN/PLE frame.
+    /// Returns `(tokens_len, past_len, main_wire_bytes, import_after_xfer_ms)`.
+    pub fn restore_session_wire_pipelined(
+        &mut self,
+        taps_wire: &[u8],
+        recv_main: &mut dyn WirePayloadSource,
+    ) -> Result<(usize, usize, usize, f64)> {
+        let prof = rlx_ir::env::flag("RLX_DFLASH_PROF");
+        let t0 = Instant::now();
+        let taps_view = SessionSnapshot::parse_wire_view(taps_wire)?;
+        let Some(&(_, taps_w)) = taps_view
+            .extra_tensors
+            .iter()
+            .find(|(k, _)| *k == "dflash.taps")
+        else {
+            bail!("taps_preseed wire missing dflash.taps tensor");
+        };
+        if taps_w.count == 0
+            || self.target.tap_width == 0
+            || !taps_w.count.is_multiple_of(self.target.tap_width)
+        {
+            bail!("taps_preseed dflash.taps shape mismatch");
+        }
+        if let Some((_, w)) = taps_view
+            .scalars
+            .iter()
+            .find(|(k, _)| *k == "dflash.taps.width")
+            && (*w as usize) != self.target.tap_width
+        {
+            bail!("taps_preseed tap_width mismatch");
+        }
+        let mut taps = Vec::with_capacity(taps_w.count);
+        // SAFETY: `f32` has no drop glue; `decode_wire_floats_into_slice` writes all elements.
+        unsafe {
+            taps.set_len(taps_w.count);
+        }
+        decode_wire_floats_into_slice(taps_w.src, &mut taps, taps_w.fmt);
+
+        let cap = self.target.cap;
+        let dflash_window = self.target.dflash_window;
+        let tap_width = self.target.tap_width;
+
+        let (main_wire, main_xfer_ms, t_after, drafter_res, metal_res) =
+            std::thread::scope(|s| -> Result<_> {
+                let drafter = &mut self.drafter;
+                let target = &mut self.target;
+                let taps_tokens = &taps_view.tokens;
+                let dh = s.spawn(move || {
+                    seed_drafter_taps(
+                        drafter,
+                        &taps,
+                        taps_tokens,
+                        cap,
+                        dflash_window,
+                        tap_width,
+                        prof,
+                    )
+                });
+                let (main_wire, main_xfer_ms) = recv_main
+                    .recv_payload()
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let t_after = Instant::now();
+                let metal_res = if !target.verify_layout.gpu_lowered_qsa_kv
+                    && target.device != rlx_runtime::Device::Cpu
+                {
+                    let view = SessionSnapshot::parse_wire_view(main_wire)?;
+                    if view.has_extra {
+                        Self::restore_target_wire_metal(target, &view)?.map(
+                            |(bind_ms, src_is_ring)| {
+                                (view.tokens.len(), view.past_len, bind_ms, src_is_ring)
+                            },
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let dr = dh
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("drafter preseed thread panicked"))?;
+                Ok((main_wire, main_xfer_ms, t_after, dr, metal_res))
+            })?;
+
+        let Some((drafter_mode_label, drafter_seed_ms)) = drafter_res else {
+            bail!("drafter declined pre-seeded RLXQ4SN1 taps");
+        };
+        let main_bytes = main_wire.len();
+        let (n, past_len, bind_ms, src_is_ring) = match metal_res {
+            Some(v) => v,
+            None => {
+                let snap = SessionSnapshot::from_wire_bytes(main_wire)?;
+                let n = snap.tokens.len();
+                let past_len = snap.kv.past_len;
+                if !self.restore_session_inner(&snap, true) {
+                    bail!("runner declined restored RLXQ4SN1 session snapshot");
+                }
+                (n, past_len, 0.0, false)
+            }
+        };
+        let after_xfer_ms = t_after.elapsed().as_secs_f64() * 1e3;
+        if prof {
+            eprintln!(
+                "[rlx-dflash-snap-prof] op=restore_wire_pipelined mode={drafter_mode_label} src_ring={src_is_ring} dst_ring={} drafter_n_past={} after_xfer_ms={after_xfer_ms:.2} total_ms={:.2} main_xfer_ms={main_xfer_ms:.2} drafter_seed_ms={drafter_seed_ms:.2} target_decode_bind_ms={bind_ms:.2}",
+                self.target.verify_layout.lazy_gdn_ring,
+                self.drafter.n_past(),
+                t0.elapsed().as_secs_f64() * 1e3,
+            );
+        }
+        Ok((n, past_len, main_bytes, after_xfer_ms))
     }
 
     pub fn generate_greedy(

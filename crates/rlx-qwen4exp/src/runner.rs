@@ -74,7 +74,9 @@ use std::path::Path;
 use rlx_core::flow_util::compile_built;
 use rlx_core::weight_loader::WeightLoader;
 use rlx_flow::WeightSource;
-use rlx_runtime::lm::{SessionExtraState, SessionSnapshot};
+use rlx_runtime::lm::{
+    SessionExtraState, SessionSnapshot, SessionWireExportParts, SnapshotWireFormat,
+};
 use rlx_runtime::{CompiledGraph, Device, LmRunner};
 
 use crate::attention::KvQuantMode;
@@ -1425,6 +1427,162 @@ impl Qwen4ExpRunner {
         self.scan == ScanState::Portable && !self.layout.resident_kv && !self.layout.resident_conv
     }
 
+    fn export_wire_inner(
+        &self,
+        include_taps: bool,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        if self.scan != ScanState::Portable
+            || self.layout.resident_kv
+            || self.layout.resident_conv
+            || self.consumed == 0
+            || self.tokens.len() != self.consumed
+        {
+            return None;
+        }
+        let n = self.consumed;
+        let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let span = n * kv_w;
+        let n_attn = self.names.attn.len();
+        let mut layers_k: Vec<&[f32]> = Vec::with_capacity(n_attn);
+        let mut layers_v: Vec<&[f32]> = Vec::with_capacity(n_attn);
+        for ai in 0..n_attn {
+            let (k_src, v_src) = self.session.attn_cache(ai);
+            if k_src.len() < span || v_src.len() < span {
+                return None;
+            }
+            layers_k.push(&k_src[..span]);
+            layers_v.push(&v_src[..span]);
+        }
+        let layers_kv_base = vec![0usize; n_attn];
+
+        let n_gdn = self.names.gdn.len();
+        let n_ple = self.names.ple.len();
+        let mut tensor_names: Vec<String> =
+            Vec::with_capacity(n_gdn * 2 + n_ple + usize::from(self.last_hc.is_some()) + 1);
+        let mut tensor_slices: Vec<&[f32]> = Vec::with_capacity(tensor_names.capacity());
+        for gi in 0..n_gdn {
+            let conv = self.session.gdn_conv(gi);
+            let scan = self.session.gdn_scan(gi);
+            if scan.is_empty() {
+                return None;
+            }
+            tensor_names.push(format!("gdn.{gi}.conv"));
+            tensor_slices.push(conv);
+            tensor_names.push(format!("gdn.{gi}.scan"));
+            tensor_slices.push(scan);
+        }
+        for pi in 0..n_ple {
+            let ple = self.session.ple_conv(pi);
+            tensor_names.push(format!("ple.{pi}.conv"));
+            tensor_slices.push(ple);
+        }
+        if let Some(ref hc) = self.last_hc {
+            tensor_names.push("last_hc".to_string());
+            tensor_slices.push(hc.as_slice());
+        }
+
+        let mut scalars: Vec<(&str, u64)> = Vec::with_capacity(6);
+        scalars.push(("consumed", n as u64));
+        scalars.push(("mrope_pos", self.mrope_pos as u64));
+        if let Some(tok) = self.last_argmax_token {
+            scalars.push(("last_argmax_token", tok as u64));
+        }
+        if include_taps && self.tap_width > 0 && !self.captured_taps.is_empty() {
+            let rows = self.captured_taps.len() / self.tap_width;
+            if rows > 0 && rows * self.tap_width == self.captured_taps.len() {
+                tensor_names.push("dflash.taps".to_string());
+                tensor_slices.push(self.captured_taps.as_slice());
+                scalars.push(("dflash.taps.rows", rows as u64));
+                scalars.push(("dflash.taps.width", self.tap_width as u64));
+                scalars.push(("dflash.taps.start_pos", self.captured_taps_start_pos as u64));
+            }
+        }
+        let extra_tensors: Vec<(&str, &[f32])> = tensor_names
+            .iter()
+            .zip(tensor_slices.iter().copied())
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        let u32_vecs = [("ple.history", self.session.ngram_history())];
+        let last_logits = rlx_ir::env::flag("RLX_SESSION_EXPORT_LOGITS")
+            .then(|| self.last_logits.as_deref())
+            .flatten();
+
+        let parts = SessionWireExportParts {
+            past_len: n,
+            layers_k: &layers_k,
+            layers_v: &layers_v,
+            layers_kv_base: &layers_kv_base,
+            tokens: &self.tokens,
+            extra_tensors: &extra_tensors,
+            u32_vecs: &u32_vecs,
+            scalars: &scalars,
+            last_logits,
+            has_extra: true,
+        };
+        Some(SessionSnapshot::write_wire_parts_into(&parts, fmt, out))
+    }
+
+    /// Zero-copy serialize this runner's full session directly into `out`.
+    pub fn export_session_wire_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        self.export_wire_inner(true, fmt, out)
+    }
+
+    /// Zero-copy serialize only captured `dflash.taps` and token history for pipelined push.
+    pub fn export_taps_preseed_wire_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        if self.scan != ScanState::Portable
+            || self.layout.resident_kv
+            || self.layout.resident_conv
+            || self.consumed == 0
+            || self.tokens.len() != self.consumed
+            || self.tap_width == 0
+            || self.captured_taps.is_empty()
+        {
+            return None;
+        }
+        let rows = self.captured_taps.len() / self.tap_width;
+        if rows == 0 || rows * self.tap_width != self.captured_taps.len() {
+            return None;
+        }
+        let extra_tensors = [("dflash.taps", self.captured_taps.as_slice())];
+        let scalars = [
+            ("dflash.taps.rows", rows as u64),
+            ("dflash.taps.width", self.tap_width as u64),
+            ("dflash.taps.start_pos", self.captured_taps_start_pos as u64),
+        ];
+        let parts = SessionWireExportParts {
+            past_len: self.consumed,
+            layers_k: &[],
+            layers_v: &[],
+            layers_kv_base: &[],
+            tokens: &self.tokens,
+            extra_tensors: &extra_tensors,
+            u32_vecs: &[],
+            scalars: &scalars,
+            last_logits: None,
+            has_extra: true,
+        };
+        Some(SessionSnapshot::write_wire_parts_into(&parts, fmt, out))
+    }
+
+    /// Zero-copy serialize session without `dflash.taps` after [`Self::export_taps_preseed_wire_into`].
+    pub fn export_session_wire_without_taps_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        self.export_wire_inner(false, fmt, out)
+    }
+
     /// Export this runner's full session state into a [`SessionSnapshot`].
     pub fn export_session(&self) -> Option<SessionSnapshot> {
         let mut empty = Vec::new();
@@ -2743,6 +2901,26 @@ impl LmRunner for Qwen4ExpRunner {
 
     fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
         Qwen4ExpRunner::export_session_into(self, recycle)
+    }
+
+    fn export_session_wire_into(&self, fmt: SnapshotWireFormat, out: &mut Vec<u8>) -> Option<usize> {
+        Qwen4ExpRunner::export_session_wire_into(self, fmt, out)
+    }
+
+    fn export_taps_preseed_wire_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        Qwen4ExpRunner::export_taps_preseed_wire_into(self, fmt, out)
+    }
+
+    fn export_session_wire_without_taps_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        Qwen4ExpRunner::export_session_wire_without_taps_into(self, fmt, out)
     }
 
     fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {

@@ -2568,7 +2568,7 @@ fn measure_64b_pingpong_server(ep: &RdmaEndpoint, slot_bytes: usize, rounds: usi
     for _ in 0..rounds {
         let slot: usize;
         loop {
-            let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 4, wc_rx.as_mut_ptr()) };
+            let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 1, wc_rx.as_mut_ptr()) };
             if n < 0 {
                 bail!("ibv_poll_cq(pingpong srv RX) failed rc={n}");
             }
@@ -2650,7 +2650,7 @@ fn measure_64b_pingpong_client(ep: &RdmaEndpoint, warmup: usize, timed: usize) -
         }
         let ack_slot: usize;
         loop {
-            let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 4, wc_rx.as_mut_ptr()) };
+            let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 1, wc_rx.as_mut_ptr()) };
             if n < 0 {
                 bail!("ibv_poll_cq(pingpong cli RX) failed rc={n}");
             }
@@ -2887,7 +2887,7 @@ fn rdma_post_reply_ack_send(ep: &RdmaEndpoint, bytes: &[u8]) -> Result<()> {
 fn rdma_poll_ack_slot_reply(ep: &mut RdmaEndpoint, min_len: usize, op_name: &str) -> Result<Vec<u8>> {
     let mut wc_rx = [IbvWc::default(); 4];
     let (slot, blen) = loop {
-        let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 4, wc_rx.as_mut_ptr()) };
+        let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 1, wc_rx.as_mut_ptr()) };
         if n < 0 {
             bail!("{op_name} client ibv_poll_cq(reply) failed rc={n}");
         }
@@ -2935,7 +2935,7 @@ fn rdma_poll_uc_recv_ctrl(
     let mut eof_probe = [0u8; 1];
     let mut spins = 0u32;
     let (slot, blen) = loop {
-        let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 4, wc_rx.as_mut_ptr()) };
+        let n = unsafe { ep.lib.poll_cq(ep.recv_cq, 1, wc_rx.as_mut_ptr()) };
         if n < 0 {
             bail!("{op_name} server ibv_poll_cq(ctrl) failed rc={n}");
         }
@@ -3179,12 +3179,12 @@ impl PersistentRdmaClient {
         self.eps.len()
     }
 
-    pub fn send_push(
+    pub fn send_push_only(
         &mut self,
         model: &str,
         meta_json: &str,
         payload: &[u8],
-    ) -> Result<RdmaPushReceipt> {
+    ) -> Result<(bool, f64)> {
         let reused = self.op_count > 0;
         self.op_count += 1;
 
@@ -3218,7 +3218,14 @@ impl PersistentRdmaClient {
             self.slot_bytes,
         )?;
         let transfer_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok((reused, transfer_ms))
+    }
 
+    pub fn recv_push_receipt(
+        &mut self,
+        reused: bool,
+        transfer_ms: f64,
+    ) -> Result<RdmaPushReceipt> {
         let rval = if !self.uc_write {
             let raw = rdma_poll_ack_slot_reply(&mut self.eps[0], 4, "RLXRDMA2")?;
             decode_len_json_frame(&raw)?
@@ -3233,6 +3240,16 @@ impl PersistentRdmaClient {
         receipt.persistent_qp = true;
         receipt.qp_reused = reused;
         Ok(receipt)
+    }
+
+    pub fn send_push(
+        &mut self,
+        model: &str,
+        meta_json: &str,
+        payload: &[u8],
+    ) -> Result<RdmaPushReceipt> {
+        let (reused, transfer_ms) = self.send_push_only(model, meta_json, payload)?;
+        self.recv_push_receipt(reused, transfer_ms)
     }
 
     pub fn send_draf_rpc(
