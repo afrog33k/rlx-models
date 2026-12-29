@@ -43,8 +43,18 @@ pub const RLXACK_MAGIC: &[u8; 8] = b"RLXACK01";
 
 pub const RLXSNAP2_KIND_CHUNK: u8 = 0x01;
 pub const RLXSNAP2_KIND_END_OF_SESSION: u8 = 0x02;
+/// `RLXSNAP2` header flag: sender skipped FNV-1a checksum (TCP/TB4 hardware CRC protects wire).
+pub const RLXSNAP2_FLAG_NO_CSUM: u8 = 1 << 0;
 pub const DEFAULT_TCP_SOCKBUF_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_STREAM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Returns `true` when `RLXSNAP2` should omit software FNV-1a checksums by default.
+/// Set `RLX_SNAP_CSUM=1|true|on` to force full FNV-1a checksumming.
+#[inline]
+pub fn snap_skip_csum_default() -> bool {
+    !std::env::var("RLX_SNAP_CSUM")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
 
 const MAX_MODEL_ID_BYTES: usize = 256;
 const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024 * 1024;
@@ -147,6 +157,37 @@ fn tune_unix_sockbufs(stream: &TcpStream, sockbuf_bytes: usize) {
             if rc == 0 {
                 break;
             }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const IPPROTO_TCP_VAL: c_int = 6;
+        const TCP_QUICKACK_VAL: c_int = 12;
+        const SO_BUSY_POLL_VAL: c_int = 46;
+        let one: c_int = 1;
+        let _ = unsafe {
+            setsockopt(
+                fd,
+                IPPROTO_TCP_VAL,
+                TCP_QUICKACK_VAL,
+                (&one as *const c_int).cast::<c_void>(),
+                std::mem::size_of::<c_int>() as u32,
+            )
+        };
+        if let Some(us) = std::env::var("RLX_TCP_BUSY_POLL_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<c_int>().ok())
+            .filter(|&us| us > 0)
+        {
+            let _ = unsafe {
+                setsockopt(
+                    fd,
+                    SOL_SOCKET_VAL,
+                    SO_BUSY_POLL_VAL,
+                    (&us as *const c_int).cast::<c_void>(),
+                    std::mem::size_of::<c_int>() as u32,
+                )
+            };
         }
     }
 }
@@ -450,13 +491,14 @@ fn encode_rlxsnap2_header(
     hdr
 }
 
-pub fn write_chunk_frame<W: Write>(
+pub fn write_chunk_frame_with_flags<W: Write>(
     w: &mut W,
     model_id: &str,
     session_id: u64,
     chunk_idx: u32,
     total_chunks: u32,
     payload: &[u8],
+    no_csum: bool,
 ) -> io::Result<u64> {
     let mbytes = model_id.as_bytes();
     if mbytes.is_empty() || mbytes.len() > MAX_MODEL_ID_BYTES {
@@ -480,10 +522,11 @@ pub fn write_chunk_frame<W: Write>(
             ),
         ));
     }
-    let csum = fnv1a_64(payload);
+    let flags = if no_csum { RLXSNAP2_FLAG_NO_CSUM } else { 0 };
+    let csum = if no_csum { 0 } else { fnv1a_64(payload) };
     let hdr = encode_rlxsnap2_header(
         RLXSNAP2_KIND_CHUNK,
-        0,
+        flags,
         mbytes,
         session_id,
         chunk_idx,
@@ -497,20 +540,64 @@ pub fn write_chunk_frame<W: Write>(
         combined.extend_from_slice(payload);
         w.write_all(&combined)?;
     } else {
-        w.write_all(&hdr)?;
-        w.write_all(payload)?;
+        let mut h_off = 0usize;
+        let mut p_off = 0usize;
+        while h_off < hdr.len() || p_off < payload.len() {
+            let n = if h_off < hdr.len() {
+                let bufs = [
+                    io::IoSlice::new(&hdr[h_off..]),
+                    io::IoSlice::new(&payload[p_off..]),
+                ];
+                w.write_vectored(&bufs)?
+            } else {
+                w.write(&payload[p_off..])?
+            };
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "write zero sending RLXSNAP2 chunk",
+                ));
+            }
+            let h_rem = hdr.len() - h_off;
+            if n < h_rem {
+                h_off += n;
+            } else {
+                h_off = hdr.len();
+                p_off += n - h_rem;
+            }
+        }
     }
     w.flush()?;
     Ok(csum)
 }
 
-pub fn write_end_of_session_frame<W: Write>(
+pub fn write_chunk_frame<W: Write>(
+    w: &mut W,
+    model_id: &str,
+    session_id: u64,
+    chunk_idx: u32,
+    total_chunks: u32,
+    payload: &[u8],
+) -> io::Result<u64> {
+    write_chunk_frame_with_flags(
+        w,
+        model_id,
+        session_id,
+        chunk_idx,
+        total_chunks,
+        payload,
+        false,
+    )
+}
+
+pub fn write_end_of_session_frame_with_flags<W: Write>(
     w: &mut W,
     model_id: &str,
     session_id: u64,
     total_chunks: u32,
     total_bytes: u64,
     session_checksum: u64,
+    no_csum: bool,
 ) -> io::Result<()> {
     let mbytes = model_id.as_bytes();
     if mbytes.is_empty() || mbytes.len() > MAX_MODEL_ID_BYTES {
@@ -531,9 +618,10 @@ pub fn write_end_of_session_frame<W: Write>(
             format!("RLXSNAP2 total_bytes {total_bytes} exceeds cap {MAX_SNAPSHOT_BYTES}"),
         ));
     }
+    let flags = if no_csum { RLXSNAP2_FLAG_NO_CSUM } else { 0 };
     let hdr = encode_rlxsnap2_header(
         RLXSNAP2_KIND_END_OF_SESSION,
-        0,
+        flags,
         mbytes,
         session_id,
         total_chunks,
@@ -543,6 +631,25 @@ pub fn write_end_of_session_frame<W: Write>(
     );
     w.write_all(&hdr)?;
     w.flush()
+}
+
+pub fn write_end_of_session_frame<W: Write>(
+    w: &mut W,
+    model_id: &str,
+    session_id: u64,
+    total_chunks: u32,
+    total_bytes: u64,
+    session_checksum: u64,
+) -> io::Result<()> {
+    write_end_of_session_frame_with_flags(
+        w,
+        model_id,
+        session_id,
+        total_chunks,
+        total_bytes,
+        session_checksum,
+        false,
+    )
 }
 
 pub fn read_chunk_frame_after_magic<R: Read>(r: &mut R) -> io::Result<DirectChunkFrame> {
@@ -559,6 +666,13 @@ pub fn read_chunk_frame_after_magic<R: Read>(r: &mut R) -> io::Result<DirectChun
         }
     };
     let flags = fixed[1];
+    if flags & !RLXSNAP2_FLAG_NO_CSUM != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported RLXSNAP2 header flags 0x{flags:02x}"),
+        ));
+    }
+    let no_csum = (flags & RLXSNAP2_FLAG_NO_CSUM) != 0;
     let mlen = u16::from_le_bytes([fixed[2], fixed[3]]) as usize;
     if mlen == 0 || mlen > MAX_MODEL_ID_BYTES {
         return Err(io::Error::new(
@@ -602,14 +716,16 @@ pub fn read_chunk_frame_after_magic<R: Read>(r: &mut R) -> io::Result<DirectChun
             }
             let mut buf = vec![0u8; plen];
             r.read_exact(&mut buf)?;
-            let got = fnv1a_64(&buf);
-            if got != checksum {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "RLXSNAP2 chunk {chunk_idx} checksum mismatch: want 0x{checksum:016x}, got 0x{got:016x}"
-                    ),
-                ));
+            if !no_csum {
+                let got = fnv1a_64(&buf);
+                if got != checksum {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "RLXSNAP2 chunk {chunk_idx} checksum mismatch: want 0x{checksum:016x}, got 0x{got:016x}"
+                        ),
+                    ));
+                }
             }
             buf
         }
@@ -662,6 +778,7 @@ pub struct ChunkedSnapshotSender<W: Write> {
     next_chunk_idx: u32,
     total_bytes: u64,
     running_checksum: u64,
+    no_csum: bool,
 }
 
 impl<W: Write> ChunkedSnapshotSender<W> {
@@ -694,7 +811,16 @@ impl<W: Write> ChunkedSnapshotSender<W> {
             next_chunk_idx: 0,
             total_bytes: 0,
             running_checksum: FNV1A_64_OFFSET_BASIS,
+            no_csum: false,
         })
+    }
+
+    pub fn with_no_csum(mut self, no_csum: bool) -> Self {
+        self.no_csum = no_csum;
+        if no_csum {
+            self.running_checksum = 0;
+        }
+        self
     }
 
     pub fn send_chunk(&mut self, payload: &[u8]) -> io::Result<u64> {
@@ -725,15 +851,18 @@ impl<W: Write> ChunkedSnapshotSender<W> {
                 format!("RLXSNAP2 total session size {next_total} exceeds cap {MAX_SNAPSHOT_BYTES}"),
             ));
         }
-        let csum = write_chunk_frame(
+        let csum = write_chunk_frame_with_flags(
             &mut self.writer,
             &self.model_id,
             self.session_id,
             self.next_chunk_idx,
             self.total_chunks_hint,
             payload,
+            self.no_csum,
         )?;
-        self.running_checksum = fnv1a_64_update(self.running_checksum, payload);
+        if !self.no_csum {
+            self.running_checksum = fnv1a_64_update(self.running_checksum, payload);
+        }
         self.total_bytes = next_total;
         self.next_chunk_idx += 1;
         Ok(csum)
@@ -762,13 +891,14 @@ impl<W: Write> ChunkedSnapshotSender<W> {
                 ),
             ));
         }
-        write_end_of_session_frame(
+        write_end_of_session_frame_with_flags(
             &mut self.writer,
             &self.model_id,
             self.session_id,
             self.next_chunk_idx,
             self.total_bytes,
             self.running_checksum,
+            self.no_csum,
         )?;
         Ok((self.writer, self.next_chunk_idx, self.running_checksum))
     }
@@ -820,12 +950,13 @@ impl ChunkedSnapshotReceiver {
         frame: DirectChunkFrame,
     ) -> io::Result<Option<DirectStreamSession>> {
         let hdr = frame.header;
-        if hdr.flags != 0 {
+        if hdr.flags & !RLXSNAP2_FLAG_NO_CSUM != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported RLXSNAP2 header flags 0x{:02x}", hdr.flags),
             ));
         }
+        let no_csum = (hdr.flags & RLXSNAP2_FLAG_NO_CSUM) != 0;
         match hdr.kind {
             DirectChunkKind::Chunk => {
                 if !self.started {
@@ -903,15 +1034,17 @@ impl ChunkedSnapshotReceiver {
                         ),
                     ));
                 }
-                let got_csum = fnv1a_64(&frame.payload);
-                if got_csum != hdr.checksum {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "RLXSNAP2 chunk {} checksum mismatch: want 0x{:016x}, got 0x{got_csum:016x}",
-                            hdr.chunk_idx, hdr.checksum
-                        ),
-                    ));
+                if !no_csum {
+                    let got_csum = fnv1a_64(&frame.payload);
+                    if got_csum != hdr.checksum {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "RLXSNAP2 chunk {} checksum mismatch: want 0x{:016x}, got 0x{got_csum:016x}",
+                                hdr.chunk_idx, hdr.checksum
+                            ),
+                        ));
+                    }
                 }
                 let next_len = self
                     .assembled
@@ -931,7 +1064,11 @@ impl ChunkedSnapshotReceiver {
                         ),
                     ));
                 }
-                self.running_checksum = fnv1a_64_update(self.running_checksum, &frame.payload);
+                if !no_csum {
+                    self.running_checksum = fnv1a_64_update(self.running_checksum, &frame.payload);
+                } else {
+                    self.running_checksum = 0;
+                }
                 self.assembled.extend_from_slice(&frame.payload);
                 self.next_chunk_idx += 1;
                 Ok(None)
@@ -999,7 +1136,7 @@ impl ChunkedSnapshotReceiver {
                         ),
                     ));
                 }
-                if hdr.checksum != self.running_checksum {
+                if !no_csum && hdr.checksum != self.running_checksum {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
@@ -1017,6 +1154,182 @@ impl ChunkedSnapshotReceiver {
                 };
                 self.reset();
                 Ok(Some(session))
+            }
+        }
+    }
+
+    /// Zero-copy streaming receive directly into a caller-owned reusable `out` buffer
+    /// (avoids per-chunk `Vec<u8>` allocs and `extend_from_slice` copies).
+    /// Returns `(model_id, session_id, total_chunks, checksum, total_bytes)`.
+    pub fn receive_from_into<R: Read>(
+        r: &mut R,
+        first_magic_consumed: bool,
+        out: &mut Vec<u8>,
+    ) -> io::Result<(String, u64, u32, u64, usize)> {
+        let mut first = first_magic_consumed;
+        let mut started = false;
+        let mut model_id = String::new();
+        let mut session_id = 0u64;
+        let mut expected_total_chunks: Option<u32> = None;
+        let mut next_chunk_idx = 0u32;
+        let mut running_checksum = FNV1A_64_OFFSET_BASIS;
+        let mut pos = 0usize;
+        let mut mbuf = Vec::with_capacity(64);
+        loop {
+            if first {
+                first = false;
+            } else {
+                let mut magic = [0u8; 8];
+                r.read_exact(&mut magic)?;
+                if &magic != RLXSNAP2_MAGIC {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("bad RLXSNAP2 magic: {magic:?}"),
+                    ));
+                }
+            }
+            let mut fixed = [0u8; RLXSNAP2_FIXED_HDR_AFTER_MAGIC];
+            r.read_exact(&mut fixed)?;
+            let kind = match fixed[0] {
+                RLXSNAP2_KIND_CHUNK => DirectChunkKind::Chunk,
+                RLXSNAP2_KIND_END_OF_SESSION => DirectChunkKind::EndOfSession,
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unknown RLXSNAP2 frame kind 0x{other:02x}"),
+                    ));
+                }
+            };
+            let flags = fixed[1];
+            if flags & !RLXSNAP2_FLAG_NO_CSUM != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported RLXSNAP2 header flags 0x{flags:02x}"),
+                ));
+            }
+            let no_csum = (flags & RLXSNAP2_FLAG_NO_CSUM) != 0;
+            let mlen = u16::from_le_bytes([fixed[2], fixed[3]]) as usize;
+            if mlen == 0 || mlen > MAX_MODEL_ID_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid RLXSNAP2 model_id length {mlen}"),
+                ));
+            }
+            let sid = u64::from_le_bytes(fixed[4..12].try_into().unwrap());
+            let chunk_idx = u32::from_le_bytes(fixed[12..16].try_into().unwrap());
+            let total_chunks = u32::from_le_bytes(fixed[16..20].try_into().unwrap());
+            let payload_len = u64::from_le_bytes(fixed[20..28].try_into().unwrap());
+            let checksum = u64::from_le_bytes(fixed[28..36].try_into().unwrap());
+            if total_chunks > MAX_STREAM_CHUNKS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("RLXSNAP2 total_chunks {total_chunks} exceeds limit {MAX_STREAM_CHUNKS}"),
+                ));
+            }
+            mbuf.resize(mlen, 0);
+            r.read_exact(&mut mbuf)?;
+            let frame_model = std::str::from_utf8(&mbuf).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("model_id utf8: {e}"))
+            })?;
+            match kind {
+                DirectChunkKind::Chunk => {
+                    let plen = usize::try_from(payload_len).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "RLXSNAP2 chunk len overflow")
+                    })?;
+                    if plen > MAX_CHUNK_PAYLOAD_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("RLXSNAP2 chunk len {plen} exceeds cap"),
+                        ));
+                    }
+                    if !started {
+                        started = true;
+                        model_id.clear();
+                        model_id.push_str(frame_model);
+                        session_id = sid;
+                        if total_chunks > 0 {
+                            expected_total_chunks = Some(total_chunks);
+                        }
+                        if no_csum {
+                            running_checksum = 0;
+                        }
+                    } else if sid != session_id || frame_model != model_id {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "RLXSNAP2 session/model mismatch mid-stream",
+                        ));
+                    }
+                    if chunk_idx != next_chunk_idx {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("RLXSNAP2 out-of-order chunk {chunk_idx} != {next_chunk_idx}"),
+                        ));
+                    }
+                    let next_pos = pos.checked_add(plen).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "RLXSNAP2 size overflow")
+                    })?;
+                    if next_pos > MAX_SNAPSHOT_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "RLXSNAP2 assembled session exceeds limit",
+                        ));
+                    }
+                    if out.len() < next_pos {
+                        out.resize(next_pos, 0);
+                    }
+                    r.read_exact(&mut out[pos..next_pos])?;
+                    if !no_csum {
+                        let got = fnv1a_64(&out[pos..next_pos]);
+                        if got != checksum {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("RLXSNAP2 chunk {chunk_idx} checksum mismatch"),
+                            ));
+                        }
+                        running_checksum = fnv1a_64_update(running_checksum, &out[pos..next_pos]);
+                    }
+                    pos = next_pos;
+                    next_chunk_idx += 1;
+                }
+                DirectChunkKind::EndOfSession => {
+                    if !started {
+                        if total_chunks != 0 || payload_len != 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "RLXSNAP2 END_OF_SESSION before chunks",
+                            ));
+                        }
+                        model_id.push_str(frame_model);
+                        session_id = sid;
+                    } else if sid != session_id || frame_model != model_id {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "RLXSNAP2 END_OF_SESSION session/model mismatch",
+                        ));
+                    }
+                    if let Some(exp) = expected_total_chunks
+                        && exp != total_chunks
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "RLXSNAP2 END_OF_SESSION total_chunks mismatch",
+                        ));
+                    }
+                    if total_chunks != next_chunk_idx || payload_len != pos as u64 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "RLXSNAP2 END_OF_SESSION count/bytes mismatch",
+                        ));
+                    }
+                    if !no_csum && checksum != running_checksum {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "RLXSNAP2 END_OF_SESSION checksum mismatch",
+                        ));
+                    }
+                    let csum_out = if no_csum { 0 } else { running_checksum };
+                    return Ok((model_id, session_id, next_chunk_idx, csum_out, pos));
+                }
             }
         }
     }
@@ -1258,9 +1571,11 @@ impl PushServerState {
         if total_chunks > MAX_STREAM_CHUNKS {
             bail!("RLXSNAP2 total_chunks {total_chunks} exceeds cap {MAX_STREAM_CHUNKS}");
         }
+        let no_csum = snap_skip_csum_default();
         if let Some(cached) = self.pop_pooled_stream(host_port)
             && let Ok(mut sender) =
                 ChunkedSnapshotSender::new(cached, remote_model, session_id, total_chunks)
+                    .map(|s| s.with_no_csum(no_csum))
             && sender.send_sliced(wire, chunk_bytes).is_ok()
             && let Ok((mut stream, sent_chunks, csum)) = sender.finish()
             && let Ok(ack) = read_snap_ack(&mut stream)
@@ -1271,7 +1586,8 @@ impl PushServerState {
 
         let stream = Self::connect_tuned_stream(host_port, "rlxsnap2")?;
         let mut sender = ChunkedSnapshotSender::new(stream, remote_model, session_id, total_chunks)
-            .with_context(|| format!("init RLXSNAP2 sender to {host_port}"))?;
+            .with_context(|| format!("init RLXSNAP2 sender to {host_port}"))?
+            .with_no_csum(no_csum);
         sender
             .send_sliced(wire, chunk_bytes)
             .with_context(|| format!("streaming RLXSNAP2 chunks to {host_port}"))?;
@@ -1425,6 +1741,7 @@ pub fn serve_rlxsnap_connection<S: Read + Write>(
     stream: &mut S,
     mut initial_magic: Option<[u8; 8]>,
 ) -> io::Result<()> {
+    let mut snap2_recv_buf: Vec<u8> = Vec::new();
     loop {
         let magic = if let Some(m) = initial_magic.take() {
             m
@@ -1463,27 +1780,28 @@ pub fn serve_rlxsnap_connection<S: Read + Write>(
             write_snap_ack(stream, &ack)?;
         } else if &magic == RLXSNAP2_MAGIC {
             let t_rx = Instant::now();
-            let session = match ChunkedSnapshotReceiver::receive_from_after_first_magic(stream) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = write_snap_ack(
-                        stream,
-                        &DirectSnapAck {
-                            status: 1,
-                            body: serde_json::json!({"error": e.to_string()}).to_string(),
-                        },
-                    );
-                    return Err(e);
-                }
-            };
+            let (model_id, session_id, total_chunks, checksum, total_bytes) =
+                match ChunkedSnapshotReceiver::receive_from_into(stream, true, &mut snap2_recv_buf) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = write_snap_ack(
+                            stream,
+                            &DirectSnapAck {
+                                status: 1,
+                                body: serde_json::json!({"error": e.to_string()}).to_string(),
+                            },
+                        );
+                        return Err(e);
+                    }
+                };
             let recv_wire_ms = t_rx.elapsed().as_secs_f64() * 1e3;
             let ack = import_and_build_ack(
                 state,
-                &session.model_id,
-                &session.payload,
-                session.checksum,
+                &model_id,
+                &snap2_recv_buf[..total_bytes],
+                checksum,
                 recv_wire_ms,
-                Some((session.session_id, session.total_chunks)),
+                Some((session_id, total_chunks)),
             );
             write_snap_ack(stream, &ack)?;
         } else {
@@ -2690,5 +3008,55 @@ mod tests {
         assert!(parse_rdma_wire_csum_env(Some("true")));
         assert!(parse_rdma_wire_csum_env(Some("on")));
         assert!(parse_rdma_wire_csum_env(Some(" true ")));
+    }
+
+    #[test]
+    fn rlxsnap2_no_csum_and_reusable_recv_buf_roundtrip() {
+        let big: Vec<u8> = (0..320_007).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        let small: Vec<u8> = (0..98_309).map(|i| ((i * 13 + 3) & 0xFF) as u8).collect();
+        let mut wire = Vec::new();
+
+        let mut s = ChunkedSnapshotSender::new(&mut wire, "qwen4", 77, 2)
+            .unwrap()
+            .with_no_csum(true);
+        s.send_sliced(&big, 262_144).unwrap();
+        let (_, chunks, csum) = s.finish().unwrap();
+        assert_eq!(chunks, 2);
+        assert_eq!(csum, 0);
+
+        let mut recv_buf = Vec::new();
+        let (mid, sid, rchunks, rcsum, n) =
+            ChunkedSnapshotReceiver::receive_from_into(&mut wire.as_slice(), false, &mut recv_buf)
+                .unwrap();
+        assert_eq!(mid, "qwen4");
+        assert_eq!(sid, 77);
+        assert_eq!(rchunks, 2);
+        assert_eq!(rcsum, 0);
+        assert_eq!(n, big.len());
+        assert_eq!(&recv_buf[..n], big.as_slice());
+        let cap_after_big = recv_buf.capacity();
+
+        wire.clear();
+        let mut s2 = ChunkedSnapshotSender::new(&mut wire, "qwen4", 78, 1)
+            .unwrap()
+            .with_no_csum(false);
+        s2.send_chunk(&small).unwrap();
+        let (_, _, csum2) = s2.finish().unwrap();
+        let (_, sid2, rchunks2, rcsum2, n2) =
+            ChunkedSnapshotReceiver::receive_from_into(&mut wire.as_slice(), false, &mut recv_buf)
+                .unwrap();
+        assert_eq!(sid2, 78);
+        assert_eq!(rchunks2, 1);
+        assert_eq!(rcsum2, fnv1a_64(&small));
+        assert_eq!(rcsum2, csum2);
+        assert_eq!(n2, small.len());
+        assert_eq!(&recv_buf[..n2], small.as_slice());
+        assert_eq!(recv_buf.capacity(), cap_after_big);
+
+        wire[100] ^= 0xFF;
+        assert!(
+            ChunkedSnapshotReceiver::receive_from_into(&mut wire.as_slice(), false, &mut recv_buf)
+                .is_err()
+        );
     }
 }
