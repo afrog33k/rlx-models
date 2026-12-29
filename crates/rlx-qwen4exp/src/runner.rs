@@ -539,12 +539,14 @@ pub(crate) fn with_weight_source<T>(
 ) -> Result<T> {
     if packed {
         let mut inner = rlx_core::flow_bridge::PackedWeightLoaderSource(loader);
-        let mut src = SplitMergedSource::new(cfg, &mut inner);
+        let mut sharded = crate::tp::ShardedExpertWeightSource::new(&mut inner, crate::tp::current());
+        let mut src = SplitMergedSource::new(cfg, &mut sharded);
         f(&mut src)
     } else {
         let mut map = rlx_core::weight_map::WeightMap::from_weight_loader_dequant_all(loader)?;
         let mut inner = rlx_core::flow_util::WeightMapSource(&mut map);
-        let mut src = SplitMergedSource::new(cfg, &mut inner);
+        let mut sharded = crate::tp::ShardedExpertWeightSource::new(&mut inner, crate::tp::current());
+        let mut src = SplitMergedSource::new(cfg, &mut sharded);
         f(&mut src)
     }
 }
@@ -1094,7 +1096,8 @@ impl Qwen4ExpRunner {
                 );
             }
         }
-        let mut split = SplitMergedSource::new(&cfg, weights);
+        let mut sharded = crate::tp::ShardedExpertWeightSource::new(weights, crate::tp::current());
+        let mut split = SplitMergedSource::new(&cfg, &mut sharded);
         let built = build_qwen4exp_step_flow_with_gpu_ops(
             &cfg,
             &mut split,
@@ -1182,7 +1185,9 @@ impl Qwen4ExpRunner {
                 );
             }
         }
-        let mut split_dec = SplitMergedSource::new(&cfg, decode_weights);
+        let mut sharded_dec =
+            crate::tp::ShardedExpertWeightSource::new(decode_weights, crate::tp::current());
+        let mut split_dec = SplitMergedSource::new(&cfg, &mut sharded_dec);
         let fused_gpu_ops = crate::common::qwen4_fused_ops_for(opts.device);
         let rocm_fused_ops = crate::common::qwen4_rocm_fused_ops_for(opts.device);
         let decode = build_qwen4exp_step_flow_with_gpu_ops(
@@ -1208,7 +1213,9 @@ impl Qwen4ExpRunner {
             rocm_fused_ops,
             gpu_qsa_kv_ops,
         )?;
-        let mut split_pre = SplitMergedSource::new(&cfg, prefill_weights);
+        let mut sharded_pre =
+            crate::tp::ShardedExpertWeightSource::new(prefill_weights, crate::tp::current());
+        let mut split_pre = SplitMergedSource::new(&cfg, &mut sharded_pre);
         let (pmodel, plarge) = build_qwen4exp_step_flow_with_gpu_ops(
             &cfg,
             &mut split_pre,

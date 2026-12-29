@@ -161,6 +161,9 @@ pub mod runner;
 pub mod synth;
 pub mod tap_export;
 pub mod tokenizer;
+pub mod tp;
+
+pub use tp::{TpGroup, TpScope};
 #[cfg(feature = "vision")]
 pub mod vision;
 #[cfg(feature = "vision")]
