@@ -173,13 +173,19 @@ fn run_single_trace(
     prompt: &[u32],
     decode_steps: usize,
 ) -> (Vec<Vec<f32>>, Vec<u32>) {
-    let mut wm = target_weights(cfg);
+    let mut wm_dec = target_weights(cfg);
+    let mut wm_pre = target_weights(cfg);
     let mut opts = RunnerOptions::new(device).prefill_chunk(4);
     opts.scan = Some(ScanState::Portable);
     opts.cap = 64;
-    let mut runner = Qwen4ExpRunner::from_source(cfg.clone(), &mut WeightMapSource(&mut wm), opts)
-        .expect("build single-rank runner")
-        .with_ple_rows(Box::new(ple_table(cfg)));
+    let mut runner = Qwen4ExpRunner::from_sources(
+        cfg.clone(),
+        &mut WeightMapSource(&mut wm_dec),
+        &mut WeightMapSource(&mut wm_pre),
+        opts,
+    )
+    .expect("build single-rank runner")
+    .with_ple_rows(Box::new(ple_table(cfg)));
 
     let mut all_logits = Vec::with_capacity(1 + decode_steps);
     let mut tokens = Vec::with_capacity(1 + decode_steps);
@@ -210,13 +216,18 @@ fn run_tp2_asymmetric_trace(
     let outs = run_local_ranks(2, move |tp| -> Result<_> {
         tp.set_shares(&shares)?;
         let _scope = TpScope::enter(&tp);
-        let mut wm = target_weights(&cfg);
+        let mut wm_dec = target_weights(&cfg);
+        let mut wm_pre = target_weights(&cfg);
         let mut opts = RunnerOptions::new(device).prefill_chunk(4);
         opts.scan = Some(ScanState::Portable);
         opts.cap = 64;
-        let mut runner =
-            Qwen4ExpRunner::from_source(cfg.clone(), &mut WeightMapSource(&mut wm), opts)?
-                .with_ple_rows(Box::new(ple_table(&cfg)));
+        let mut runner = Qwen4ExpRunner::from_sources(
+            cfg.clone(),
+            &mut WeightMapSource(&mut wm_dec),
+            &mut WeightMapSource(&mut wm_pre),
+            opts,
+        )?
+        .with_ple_rows(Box::new(ple_table(&cfg)));
 
         let mut all_logits = Vec::with_capacity(1 + decode_steps);
         let mut tokens = Vec::with_capacity(1 + decode_steps);
