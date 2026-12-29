@@ -100,6 +100,10 @@ fn sharded_expert_weight_source_slices_dense_and_packed_asymmetrically() {
 
     let shexp = vec![3.5f32; 12];
 
+    let dense_ref = full_dense.clone();
+    let packed_ref = full_packed.clone();
+    let shexp_ref = shexp.clone();
+
     let outs = run_local_ranks(2, move |tp| -> Result<_> {
         tp.set_shares(&[0.6, 0.4])?;
         let (lo, hi) = expert_range(num_experts, &tp)?;
@@ -148,16 +152,16 @@ fn sharded_expert_weight_source_slices_dense_and_packed_asymmetrically() {
         assert_eq!(d_shape, vec![local_e, out_dim, in_dim], "rank {rank}");
         assert_eq!(
             d_vals,
-            full_dense[lo * slab_len..hi * slab_len],
+            dense_ref[lo * slab_len..hi * slab_len],
             "rank {rank} dense slice"
         );
         assert_eq!(sh_shape, vec![3, 4]);
-        assert_eq!(sh_vals, shexp);
+        assert_eq!(sh_vals, shexp_ref);
         assert_eq!(p_bank.num_experts, local_e);
         assert_eq!(p_bank.scheme, QuantScheme::GgufIQ4XS);
         assert_eq!(
             p_bank.w_q,
-            full_packed[lo * bytes_per_expert..hi * bytes_per_expert],
+            packed_ref[lo * bytes_per_expert..hi * bytes_per_expert],
             "rank {rank} packed slice"
         );
     }
