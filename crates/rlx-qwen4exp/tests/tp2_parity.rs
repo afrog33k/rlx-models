@@ -252,7 +252,7 @@ fn run_tp2_asymmetric_trace(
 
 #[test]
 fn tp2_asymmetric_shares_parity_cpu() {
-    let cfg = synth::tiny_config(64);
+    let cfg = synth::tiny_config(128);
     assert_eq!(TpGroup::single().world(), 1);
     let prompt = [3u32, 17, 9, 25, 11];
     let decode_steps = 3;
@@ -286,7 +286,7 @@ fn tp2_asymmetric_shares_parity_metal() {
         return;
     }
 
-    let cfg = synth::tiny_config(64);
+    let cfg = synth::tiny_config(128);
     let prompt = [3u32, 17, 9, 25, 11];
     let decode_steps = 3;
 
