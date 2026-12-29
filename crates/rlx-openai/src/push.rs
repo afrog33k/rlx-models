@@ -1045,6 +1045,7 @@ pub struct PushServerState {
     default_model: String,
     peer_pool: Mutex<HashMap<String, Vec<TcpStream>>>,
     rdma_pool: Mutex<HashMap<String, crate::rdma::PersistentRdmaClient>>,
+    export_wire_buf: Mutex<Vec<u8>>,
     next_session_id: AtomicU64,
     rdma_cfg: crate::rdma::RdmaConfig,
 }
@@ -1064,6 +1065,7 @@ impl PushServerState {
             default_model,
             peer_pool: Mutex::new(HashMap::new()),
             rdma_pool: Mutex::new(HashMap::new()),
+            export_wire_buf: Mutex::new(Vec::new()),
             next_session_id: AtomicU64::new(1),
             rdma_cfg,
         }
@@ -1513,6 +1515,14 @@ pub fn serve_rlxrdma_stream(
     crate::rdma::write_push_receipt(stream, &receipt)
 }
 
+fn parse_rdma_wire_csum_env(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+}
+
+fn rdma_wire_csum_enabled() -> bool {
+    parse_rdma_wire_csum_env(std::env::var("RLX_RDMA_WIRE_CSUM").ok().as_deref())
+}
+
 /// Receive a stream of `RLXRDMA2` persistent-QP session snapshots on an open Verbs connection.
 pub fn serve_rlxrdma2_stream(
     state: &PushServerState,
@@ -1524,23 +1534,25 @@ pub fn serve_rlxrdma2_stream(
         Some(*crate::rdma::RLXRDMA2_MAGIC),
         &state.rdma_cfg,
     )?;
+    let rails = sess.rails();
     let mut req_idx = 0u64;
     while let Some((model, _meta_json, total_bytes)) = sess.recv_push_header(stream)? {
         let reused = req_idx > 0;
         req_idx += 1;
         let (payload, transfer_ms) = sess.recv_rdma_payload(total_bytes)?;
+        let payload_len = payload.len();
         let sid = state.next_session_id.fetch_add(1, Ordering::Relaxed);
         let t_imp = Instant::now();
         let receipt = match state.resolve_engine(Some(&model)) {
-            Ok((_, eng)) => match eng.import_session_wire(&payload) {
+            Ok((_, eng)) => match eng.import_session_wire(payload) {
                 Ok(_info) => crate::rdma::RdmaPushReceipt {
                     ok: true,
                     session_id: format!("rdma2-{sid}"),
                     error: String::new(),
                     transport: "rdma".to_owned(),
                     fallback_count: 0,
-                    rails: sess.rails(),
-                    bytes: payload.len(),
+                    rails,
+                    bytes: payload_len,
                     transfer_ms: (transfer_ms * 100.0).round() / 100.0,
                     import_ms: (t_imp.elapsed().as_secs_f64() * 1e3 * 100.0).round() / 100.0,
                     persistent_qp: true,
@@ -1552,8 +1564,8 @@ pub fn serve_rlxrdma2_stream(
                     error: format!("import_session_wire failed: {e}"),
                     transport: "rdma".to_owned(),
                     fallback_count: 0,
-                    rails: sess.rails(),
-                    bytes: payload.len(),
+                    rails,
+                    bytes: payload_len,
                     transfer_ms: (transfer_ms * 100.0).round() / 100.0,
                     import_ms: (t_imp.elapsed().as_secs_f64() * 1e3 * 100.0).round() / 100.0,
                     persistent_qp: true,
@@ -1566,8 +1578,8 @@ pub fn serve_rlxrdma2_stream(
                 error: format!("{e}"),
                 transport: "rdma".to_owned(),
                 fallback_count: 0,
-                rails: sess.rails(),
-                bytes: payload.len(),
+                rails,
+                bytes: payload_len,
                 transfer_ms: (transfer_ms * 100.0).round() / 100.0,
                 import_ms: 0.0,
                 persistent_qp: true,
@@ -1820,9 +1832,14 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
 
     let t_total = Instant::now();
     let t_exp = Instant::now();
-    let wire = match eng.export_session_wire_with_format(fmt) {
-        Ok(w) => w,
+    let mut wire_guard = state
+        .export_wire_buf
+        .lock()
+        .expect("export_wire_buf mutex poisoned");
+    let wire_bytes = match eng.export_session_wire_into(fmt, &mut wire_guard) {
+        Ok(n) => n,
         Err(e) => {
+            drop(wire_guard);
             write_http_json(
                 &mut writer,
                 409,
@@ -1832,13 +1849,13 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
             return;
         }
     };
+    let wire = &wire_guard[..wire_bytes];
     let export_ms = t_exp.elapsed().as_secs_f64() * 1e3;
-    let wire_bytes = wire.len();
 
     let t_push = Instant::now();
     let (transport_name, csum, import_json, stream_meta) = match target {
         PushTarget::RlxSnap { host_port, model } => {
-            match state.push_rlxsnap_once(&host_port, &model, &wire) {
+            match state.push_rlxsnap_once(&host_port, &model, wire) {
                 Ok((ack, csum)) => {
                     if ack.status != 0 {
                         write_http_json(
@@ -1870,8 +1887,12 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
             }
         }
         PushTarget::RlxRdma { host_port, model } => {
-            let csum = fnv1a_64(&wire);
-            match state.push_rlxrdma2_persistent(&host_port, &model, &wire) {
+            let csum = if rdma_wire_csum_enabled() {
+                fnv1a_64(wire)
+            } else {
+                0u64
+            };
+            match state.push_rlxrdma2_persistent(&host_port, &model, wire) {
                 Ok(receipt) => {
                     if !receipt.ok {
                         write_http_json(
@@ -1903,7 +1924,7 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
             }
         }
         PushTarget::RlxSnap2 { host_port, model } => {
-            match state.push_rlxsnap2_once(&host_port, &model, &wire, session_id_opt, chunk_bytes) {
+            match state.push_rlxsnap2_once(&host_port, &model, wire, session_id_opt, chunk_bytes) {
                 Ok((ack, sid, total_chunks, csum)) => {
                     if ack.status != 0 {
                         write_http_json(
@@ -1938,8 +1959,8 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
             host_port,
             path_and_query,
         } => {
-            let csum = fnv1a_64(&wire);
-            match push_http_once(&host_port, &path_and_query, &wire) {
+            let csum = fnv1a_64(wire);
+            match push_http_once(&host_port, &path_and_query, wire) {
                 Ok((code, body)) if (200..300).contains(&code) => {
                     let parsed: serde_json::Value = serde_json::from_str(&body)
                         .unwrap_or(serde_json::json!({"raw": body}));
@@ -1971,6 +1992,7 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
             }
         }
     };
+    drop(wire_guard);
     let push_ms = t_push.elapsed().as_secs_f64() * 1e3;
     let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
     let wire_gbps = if push_ms > 0.0 {
@@ -2401,5 +2423,18 @@ mod tests {
             params.get("target").map(String::as_str),
             Some("rlxsnap://10.77.1.1:8320/qwen4")
         );
+    }
+
+    #[test]
+    fn rdma_wire_csum_toggle_defaults_off() {
+        assert!(!parse_rdma_wire_csum_env(None));
+        assert!(!parse_rdma_wire_csum_env(Some("")));
+        assert!(!parse_rdma_wire_csum_env(Some("0")));
+        assert!(!parse_rdma_wire_csum_env(Some("false")));
+        assert!(!parse_rdma_wire_csum_env(Some("no")));
+        assert!(parse_rdma_wire_csum_env(Some("1")));
+        assert!(parse_rdma_wire_csum_env(Some("true")));
+        assert!(parse_rdma_wire_csum_env(Some("on")));
+        assert!(parse_rdma_wire_csum_env(Some(" true ")));
     }
 }

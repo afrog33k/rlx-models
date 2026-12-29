@@ -618,6 +618,18 @@ pub mod qwen4exp {
         }
     }
 
+    fn merge_recycle_pool(dst: &mut Vec<Vec<f32>>, src: Vec<Vec<f32>>) {
+        const MAX_RECYCLE_BUFS: usize = 128;
+        for v in src {
+            if dst.len() >= MAX_RECYCLE_BUFS {
+                break;
+            }
+            if v.capacity() > 0 {
+                dst.push(v);
+            }
+        }
+    }
+
     fn return_snapshot_buffers(snap: SessionSnapshot, pool: &mut Vec<Vec<f32>>) {
         const MAX_RECYCLE_BUFS: usize = 128;
         let mut keep = |v: Vec<f32>| {
@@ -635,6 +647,9 @@ pub mod qwen4exp {
             for (_, v) in extra.tensors {
                 keep(v);
             }
+            if let Some(logits) = extra.last_logits {
+                keep(logits);
+            }
         }
     }
 
@@ -646,6 +661,7 @@ pub mod qwen4exp {
         prefix_kv: Mutex<VisionPrefixCache>,
         text_prefix_kv: Mutex<VisionPrefixCache>,
         export_recycle: Mutex<Vec<Vec<f32>>>,
+        import_recycle: Mutex<Vec<Vec<f32>>>,
         model_id: String,
         eos_ids: Vec<u32>,
         tokenizer: TokenizerHandle,
@@ -674,6 +690,7 @@ pub mod qwen4exp {
                 prefix_kv: Mutex::new(VisionPrefixCache::new(VISION_KV_CACHE_CAP)),
                 text_prefix_kv: Mutex::new(VisionPrefixCache::new(VISION_KV_CACHE_CAP)),
                 export_recycle: Mutex::new(Vec::new()),
+                import_recycle: Mutex::new(Vec::new()),
                 model_id,
                 eos_ids,
                 tokenizer,
@@ -693,6 +710,27 @@ pub mod qwen4exp {
         pub fn with_vision(mut self, encoder: VisionEncoder) -> Self {
             self.vision = Some(Mutex::new(Qwen4VisionPipeline::new(encoder)));
             self
+        }
+
+        #[allow(dead_code)]
+        pub fn export_session_wire_into(
+            &self,
+            fmt: SnapshotWireFormat,
+            out: &mut Vec<u8>,
+        ) -> Result<usize> {
+            let runner = self.runner.lock().expect("dflash runner mutex poisoned");
+            let mut pool = self
+                .export_recycle
+                .lock()
+                .expect("dflash export_recycle mutex poisoned");
+            if let Some(snap) = runner.export_session_into(&mut pool) {
+                let n = snap.to_wire_bytes_with_format_into(fmt, out);
+                return_snapshot_buffers(snap, &mut pool);
+                return Ok(n);
+            }
+            anyhow::bail!(
+                "session export: no active or parked session snapshot available to export"
+            )
         }
 
         fn drive_dflash_stream(
@@ -1205,12 +1243,40 @@ pub mod qwen4exp {
             )
         }
 
+        fn export_session_wire_into(
+            &self,
+            fmt: SnapshotWireFormat,
+            out: &mut Vec<u8>,
+        ) -> Result<usize> {
+            Self::export_session_wire_into(self, fmt, out)
+        }
+
         fn import_session_wire(&self, wire: &[u8]) -> Result<SessionImportInfo> {
-            let snap = SessionSnapshot::from_wire_bytes(wire)?;
+            let mut pool = std::mem::take(
+                &mut *self
+                    .import_recycle
+                    .lock()
+                    .expect("dflash import_recycle mutex poisoned"),
+            );
+            let snap_res = SessionSnapshot::from_wire_bytes_into(wire, &mut pool);
+            if !pool.is_empty() {
+                let mut guard = self
+                    .import_recycle
+                    .lock()
+                    .expect("dflash import_recycle mutex poisoned");
+                merge_recycle_pool(&mut guard, pool);
+            }
+            let snap = snap_res?;
             let tokens_len = snap.tokens.len();
             let past_len = snap.kv.past_len;
             let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
             if !runner.restore_session(&snap) {
+                drop(runner);
+                let mut guard = self
+                    .import_recycle
+                    .lock()
+                    .expect("dflash import_recycle mutex poisoned");
+                return_snapshot_buffers(snap, &mut guard);
                 anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
             }
             drop(runner);
@@ -1223,6 +1289,12 @@ pub mod qwen4exp {
                     .lock()
                     .expect("dflash text_prefix_kv mutex poisoned")
                     .insert(snap.tokens.clone(), Vec::new(), snap);
+            } else {
+                let mut guard = self
+                    .import_recycle
+                    .lock()
+                    .expect("dflash import_recycle mutex poisoned");
+                return_snapshot_buffers(snap, &mut guard);
             }
             Ok(SessionImportInfo {
                 model: self.model_id.clone(),
@@ -1249,6 +1321,7 @@ pub mod qwen4exp {
         vision: Mutex<Qwen4VisionPipeline>,
         prefix_kv: Mutex<VisionPrefixCache>,
         export_recycle: Mutex<Vec<Vec<f32>>>,
+        import_recycle: Mutex<Vec<Vec<f32>>>,
         model_id: String,
         eos_ids: Vec<u32>,
         tokenizer: TokenizerHandle,
@@ -1270,12 +1343,32 @@ pub mod qwen4exp {
                 vision: Mutex::new(Qwen4VisionPipeline::new(vision)),
                 prefix_kv: Mutex::new(VisionPrefixCache::new(VISION_KV_CACHE_CAP)),
                 export_recycle: Mutex::new(Vec::new()),
+                import_recycle: Mutex::new(Vec::new()),
                 model_id,
                 eos_ids,
                 tokenizer,
                 chat_template,
                 imported_session: std::sync::atomic::AtomicBool::new(false),
             }
+        }
+
+        #[allow(dead_code)]
+        pub fn export_session_wire_into(
+            &self,
+            fmt: SnapshotWireFormat,
+            out: &mut Vec<u8>,
+        ) -> Result<usize> {
+            let runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
+            let mut pool = self
+                .export_recycle
+                .lock()
+                .expect("qwen4exp export_recycle mutex poisoned");
+            if let Some(snap) = runner.export_session_into(&mut pool) {
+                let n = snap.to_wire_bytes_with_format_into(fmt, out);
+                return_snapshot_buffers(snap, &mut pool);
+                return Ok(n);
+            }
+            anyhow::bail!("session export returned None")
         }
 
         #[cfg(test)]
@@ -1701,16 +1794,52 @@ pub mod qwen4exp {
             anyhow::bail!("session export returned None")
         }
 
+        fn export_session_wire_into(
+            &self,
+            fmt: SnapshotWireFormat,
+            out: &mut Vec<u8>,
+        ) -> Result<usize> {
+            Self::export_session_wire_into(self, fmt, out)
+        }
+
         fn import_session_wire(&self, wire: &[u8]) -> Result<SessionImportInfo> {
-            let snap = SessionSnapshot::from_wire_bytes(wire)?;
+            let mut pool = std::mem::take(
+                &mut *self
+                    .import_recycle
+                    .lock()
+                    .expect("qwen4exp import_recycle mutex poisoned"),
+            );
+            let snap_res = SessionSnapshot::from_wire_bytes_into(wire, &mut pool);
+            if !pool.is_empty() {
+                let mut guard = self
+                    .import_recycle
+                    .lock()
+                    .expect("qwen4exp import_recycle mutex poisoned");
+                merge_recycle_pool(&mut guard, pool);
+            }
+            let snap = snap_res?;
             let tokens_len = snap.tokens.len();
             let past_len = snap.kv.past_len;
             let mut runner = self.runner.lock().expect("qwen4exp runner mutex poisoned");
             if !runner.restore_session(&snap) {
+                drop(runner);
+                let mut guard = self
+                    .import_recycle
+                    .lock()
+                    .expect("qwen4exp import_recycle mutex poisoned");
+                return_snapshot_buffers(snap, &mut guard);
                 anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
             }
+            drop(runner);
             self.imported_session
                 .store(true, std::sync::atomic::Ordering::Release);
+            {
+                let mut guard = self
+                    .import_recycle
+                    .lock()
+                    .expect("qwen4exp import_recycle mutex poisoned");
+                return_snapshot_buffers(snap, &mut guard);
+            }
             Ok(SessionImportInfo {
                 model: self.model_id.clone(),
                 tokens: tokens_len,

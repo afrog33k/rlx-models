@@ -3585,6 +3585,7 @@ pub struct PersistentRdmaServerSession {
     _lib: Arc<VerbsLib>,
     eps: Vec<RdmaEndpoint>,
     pub slot_bytes: usize,
+    recv_buf: Vec<u8>,
 }
 
 impl PersistentRdmaServerSession {
@@ -3607,6 +3608,7 @@ impl PersistentRdmaServerSession {
             _lib: lib,
             eps,
             slot_bytes,
+            recv_buf: Vec::new(),
         })
     }
 
@@ -3657,12 +3659,19 @@ impl PersistentRdmaServerSession {
         }
     }
 
-    pub fn recv_rdma_payload(&mut self, total_bytes: usize) -> Result<(Vec<u8>, f64)> {
-        let mut payload = vec![0u8; total_bytes];
+    pub fn recv_rdma_payload(&mut self, total_bytes: usize) -> Result<(&[u8], f64)> {
+        if total_bytes > self.recv_buf.len() {
+            self.recv_buf.resize(total_bytes, 0);
+        }
         let t0 = Instant::now();
-        transfer_server_stripes_into(&mut self.eps, &mut payload, self.req.uc_write, self.slot_bytes)?;
+        transfer_server_stripes_into(
+            &mut self.eps,
+            &mut self.recv_buf[..total_bytes],
+            self.req.uc_write,
+            self.slot_bytes,
+        )?;
         let transfer_ms = t0.elapsed().as_secs_f64() * 1e3;
-        Ok((payload, transfer_ms))
+        Ok((&self.recv_buf[..total_bytes], transfer_ms))
     }
 }
 
@@ -3698,11 +3707,11 @@ where
         if ctrl_len > 0 {
             stream.read_exact(&mut ctrl).context("reading RLXDRAF1 ctrl payload")?;
         }
-        let rdma_payload = if hdr.rdma_bytes > 0 {
+        let rdma_payload: &[u8] = if hdr.rdma_bytes > 0 {
             let (buf, _) = sess.recv_rdma_payload(hdr.rdma_bytes as usize)?;
             buf
         } else {
-            Vec::new()
+            &[]
         };
         match on_rpc(
             hdr.op,
@@ -3711,7 +3720,7 @@ where
             hdr.arg1,
             hdr.arg2,
             &ctrl,
-            &rdma_payload,
+            rdma_payload,
         ) {
             Ok((n_past, tokens, inj_us, draft_us)) => {
                 let rep = DrafRpcReply {
@@ -3802,7 +3811,7 @@ where
 
         let ctrl_in_payload = (hdr.flags & DRAF_FLAG_CTRL_IN_PAYLOAD) != 0;
         let ctrl_len = hdr.ctrl_len as usize;
-        let (ctrl, rdma_payload) = if hdr.rdma_bytes > 0 {
+        let (ctrl, rdma_payload): (Vec<u8>, &[u8]) = if hdr.rdma_bytes > 0 {
             let (buf, _) = sess.recv_rdma_payload(hdr.rdma_bytes as usize)?;
             if ctrl_in_payload {
                 if ctrl_len > buf.len() {
@@ -3811,12 +3820,12 @@ where
                         buf.len()
                     );
                 }
-                (buf[..ctrl_len].to_vec(), buf[ctrl_len..].to_vec())
+                (buf[..ctrl_len].to_vec(), &buf[ctrl_len..])
             } else {
                 (inline_ctrl, buf)
             }
         } else {
-            (inline_ctrl, Vec::new())
+            (inline_ctrl, &[])
         };
 
         let mut reply_bytes = match on_rpc(
@@ -3826,7 +3835,7 @@ where
             hdr.arg1,
             hdr.arg2,
             &ctrl,
-            &rdma_payload,
+            rdma_payload,
         ) {
             Ok((n_past, tokens, inj_us, draft_us)) => {
                 let rep = DrafRpcReply {

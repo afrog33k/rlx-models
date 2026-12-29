@@ -762,6 +762,17 @@ pub trait Engine: Send + Sync {
         }
         anyhow::bail!("compressed session export ({fmt:?}) is unsupported by this engine")
     }
+    /// Export the active or parked session snapshot into a caller-owned reusable buffer `out`,
+    /// returning the serialized byte length in `&out[..n]`.
+    fn export_session_wire_into(&self, fmt: SnapshotWireFormat, out: &mut Vec<u8>) -> Result<usize> {
+        let wire = self.export_session_wire_with_format(fmt)?;
+        let n = wire.len();
+        if out.len() < n {
+            out.resize(n, 0);
+        }
+        out[..n].copy_from_slice(&wire);
+        Ok(n)
+    }
     /// Import a raw `RLXQ4SN1` binary session snapshot into this engine's runner.
     fn import_session_wire(&self, _wire: &[u8]) -> Result<SessionImportInfo> {
         anyhow::bail!("session import is unsupported by this engine")
@@ -1488,19 +1499,42 @@ impl Engine for SingleEngine {
         anyhow::bail!("no active or parked session snapshot available to export")
     }
 
+    fn export_session_wire_into(&self, fmt: SnapshotWireFormat, out: &mut Vec<u8>) -> Result<usize> {
+        let runner = self.runner.lock().expect("runner mutex poisoned");
+        if let Some(snap) = self.export_using_pool(runner.as_ref()) {
+            let n = snap.to_wire_bytes_with_format_into(fmt, out);
+            self.pool.recycle_snapshot(snap);
+            return Ok(n);
+        }
+        drop(runner);
+        let park = self.park.lock().expect("park mutex poisoned");
+        if let Some(ref snap) = park.untiered_park {
+            return Ok(snap.to_wire_bytes_with_format_into(fmt, out));
+        }
+        anyhow::bail!("no active or parked session snapshot available to export")
+    }
+
     fn import_session_wire(&self, wire: &[u8]) -> Result<SessionImportInfo> {
-        let snap = SessionSnapshot::from_wire_bytes(wire)?;
+        let (mut bufs, initial_len) = self.pool.take_all();
+        let snap_res = SessionSnapshot::from_wire_bytes_into(wire, &mut bufs);
+        self.pool.return_after_export(bufs, initial_len);
+        let snap = snap_res?;
         let tokens_len = snap.tokens.len();
         let past_len = snap.kv.past_len;
         let mut runner = self.runner.lock().expect("runner mutex poisoned");
         if !runner.restore_session(&snap) {
+            drop(runner);
+            self.pool.recycle_snapshot(snap);
             anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
         }
         drop(runner);
-        {
+        let prev = {
             let mut park = self.park.lock().expect("park mutex poisoned");
             park.live_tokens = snap.tokens.clone();
-            park.untiered_park = Some(snap);
+            park.untiered_park.replace(snap)
+        };
+        if let Some(old) = prev {
+            self.pool.recycle_snapshot(old);
         }
         Ok(SessionImportInfo {
             model: self.model_id.clone(),
