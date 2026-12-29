@@ -33,6 +33,7 @@ pub struct EngineSpec {
     pub ple_ram: bool,
     pub host_embed: bool,
     pub single_sequence: bool,
+    pub prefill_only: bool,
     pub prefill_chunk: Option<usize>,
     pub dflash: Option<PathBuf>,
     pub dflash_remote: Option<String>,
@@ -68,6 +69,7 @@ impl EngineSpec {
             ple_ram: false,
             host_embed: false,
             single_sequence: false,
+            prefill_only: false,
             prefill_chunk: None,
             dflash: None,
             dflash_remote: None,
@@ -282,6 +284,9 @@ fn reject_qwen4_only_flags(spec: &EngineSpec) -> Result<()> {
     }
     if spec.single_sequence {
         bail!("--single-sequence is only supported for --engine qwen4exp");
+    }
+    if spec.prefill_only {
+        bail!("--prefill-only is only supported for --engine qwen4exp");
     }
     if spec.dflash.is_some() {
         bail!("--dflash is only supported for --engine qwen4exp");
@@ -805,7 +810,10 @@ fn load_qwen4exp(spec: &EngineSpec, rdma_cfg: &crate::rdma::RdmaConfig) -> Resul
             }
             opts = opts.host_embed(true);
         }
-        if spec.single_sequence {
+        if spec.prefill_only {
+            opts = opts.prefill_only(true);
+            opts.scan = Some(rlx_qwen4exp::runner::scan_state_for(device));
+        } else if spec.single_sequence {
             opts = opts.single_sequence();
         } else {
             opts.scan = Some(rlx_qwen4exp::ScanState::Portable);
@@ -853,6 +861,9 @@ fn load_qwen4exp(spec: &EngineSpec, rdma_cfg: &crate::rdma::RdmaConfig) -> Resul
             }
         }
         let remote_or_local_dflash = if let Some(ref remote_url) = spec.dflash_remote {
+            if spec.prefill_only {
+                bail!("--dflash-remote does not support --prefill-only");
+            }
             if spec.single_sequence {
                 bail!("--dflash-remote does not support --single-sequence");
             }
@@ -903,6 +914,9 @@ fn load_qwen4exp(spec: &EngineSpec, rdma_cfg: &crate::rdma::RdmaConfig) -> Resul
                 .context("opening Qwen4DflashRunner with remote RDMA drafter")?,
             )
         } else if let Some(ref dflash_dir) = spec.dflash {
+            if spec.prefill_only {
+                bail!("--dflash does not support --prefill-only");
+            }
             if spec.single_sequence {
                 bail!("--dflash does not support --single-sequence");
             }
@@ -988,7 +1002,7 @@ fn load_qwen4exp(spec: &EngineSpec, rdma_cfg: &crate::rdma::RdmaConfig) -> Resul
             }
         }
         eprintln!(
-            "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}, single_sequence={}, tap_layers={:?}, tap_window={}) as {}",
+            "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}, single_sequence={}, prefill_only={}, tap_layers={:?}, tap_window={}) as {}",
             spec.weights.display(),
             opts.cap,
             opts.prefill_chunk,
@@ -996,6 +1010,7 @@ fn load_qwen4exp(spec: &EngineSpec, rdma_cfg: &crate::rdma::RdmaConfig) -> Resul
             opts.ple_ram_resident,
             opts.host_embed,
             spec.single_sequence,
+            spec.prefill_only,
             opts.tap_layers,
             opts.tap_window,
             spec.model_id

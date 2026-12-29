@@ -36,7 +36,7 @@ Usage:
       [--device cpu|cuda|rocm|metal|mlx|…] [--eos IDS] \\
       [--continuous-batching] [--fused] [--max-batch N] [--batch-tokens N] [--kv-bits N] \\
       [--prompt-cache-mb N] [--prefill-chunk N] \\
-      [--ple-table PATH] [--ple-ram] [--host-embed] [--single-sequence] \\
+      [--ple-table PATH] [--ple-ram] [--host-embed] [--single-sequence] [--prefill-only] \\
       [--mmproj PATH] [--dflash DIR] [--tap-export-dir DIR] [--cap N] [--qsa-long-ctx] \\
     [--engine KIND …]
 
@@ -52,6 +52,8 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --host-embed        Keep token_embd.weight in host RAM (qwen4exp).
   --single-sequence   Keep GatedDeltaNet scan state in-place on CPU/Metal/wgpu;
                       forbids reset() after the first request (qwen4exp).
+  --prefill-only      Compile ONLY the prefill graph with in-place scan state
+                      (skips decode graph & weight duplication; qwen4exp).
   --dflash DIR        Enable DFlash2 speculative decoding using drafter dir/GGUF (qwen4exp).
   --dflash-remote rlxrdma://HOST:PORT
                       Delegate DFlash2 drafting over persistent RLXDRAF1 RDMA (qwen4exp;
@@ -311,6 +313,12 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                     anyhow::anyhow!("--single-sequence must follow --engine KIND")
                 })?;
                 spec.single_sequence = true;
+            }
+            "--prefill-only" => {
+                let spec = cur.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("--prefill-only must follow --engine KIND")
+                })?;
+                spec.prefill_only = true;
             }
             "--dflash" => {
                 i += 1;
@@ -822,5 +830,27 @@ mod tests {
         assert_eq!(wcli.engines.len(), 1);
         assert_eq!(wcli.engines[0].cap, Some(1536));
         assert!(wcli.engines[0].host_embed);
+    }
+
+    #[test]
+    fn parse_args_wires_prefill_only() {
+        let args: Vec<String> = [
+            "--engine",
+            "qwen4exp",
+            "--weights",
+            "/tmp/qwen4.gguf",
+            "--prefill-only",
+            "--prefill-chunk",
+            "512",
+            "--host-embed",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let cli = parse_args(&args).expect("parse_args --prefill-only should succeed");
+        assert_eq!(cli.engines.len(), 1);
+        assert!(cli.engines[0].prefill_only);
+        assert!(cli.engines[0].host_embed);
+        assert_eq!(cli.engines[0].prefill_chunk, Some(512));
     }
 }

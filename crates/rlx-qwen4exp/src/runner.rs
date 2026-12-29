@@ -207,6 +207,9 @@ pub struct RunnerOptions {
     /// tokens, runs on the `chunk = 1` decode graph instead of padding into the large
     /// prefill chunk (e.g. `512`).
     pub short_prefill_max: usize,
+    /// Build ONLY the prefill graph (skipping the `chunk = 1` decode graph and
+    /// `SharedPackedLoader` weight duplication) for prefill-only P/D workers.
+    pub prefill_only: bool,
 }
 
 impl RunnerOptions {
@@ -230,6 +233,7 @@ impl RunnerOptions {
             tap_layers: Vec::new(),
             tap_window: 64,
             short_prefill_max: 0,
+            prefill_only: false,
         }
     }
 
@@ -338,6 +342,12 @@ impl RunnerOptions {
         self.argmax_decode = yes;
         self
     }
+
+    /// Compile ONLY the prefill graph without building a `chunk = 1` decode graph.
+    pub fn prefill_only(mut self, yes: bool) -> Self {
+        self.prefill_only = yes;
+        self
+    }
 }
 
 struct Graph {
@@ -369,8 +379,9 @@ pub struct Qwen4ExpRunner {
     cap: usize,
     names: DecodeNames,
     session: DecodeSession,
-    decode: Graph,
+    decode: Option<Graph>,
     prefill: Option<Graph>,
+    prefill_only: bool,
     ple: Option<Box<dyn PleRowSource + Send>>,
     /// `ple_layer_index` for each PLE module, in layer order.
     ple_modules: Vec<usize>,
@@ -643,6 +654,9 @@ impl Qwen4ExpRunner {
                  (cannot snapshot/rollback ScanState::InPlace)"
             );
         }
+        if opts.prefill_only && opts.mtp.is_some() {
+            bail!("qwen4exp: --prefill-only cannot be combined with speculative MTP");
+        }
 
         let trunk_output = if opts.mtp.is_some() {
             OutputKind::HcResidual
@@ -658,6 +672,67 @@ impl Qwen4ExpRunner {
             && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
         let gpu_lowered_qsa_kv =
             gpu_qsa_kv_ops && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);
+        if opts.prefill_only {
+            for &l in &opts.tap_layers {
+                if l > cfg.num_hidden_layers {
+                    bail!(
+                        "qwen4exp: tap capture layer {l} exceeds num_hidden_layers {}",
+                        cfg.num_hidden_layers
+                    );
+                }
+            }
+            let chunk = opts.prefill_chunk.max(1);
+            let scope = next_param_scope(path);
+            let pre_single_opts = DecodeStepOpts {
+                host_embed: opts.host_embed,
+                resident_kv: gpu_lowered_qsa_kv,
+                resident_conv: false,
+                verify_resident: false,
+                lazy_gdn_ring: false,
+                argmax_logits: false,
+                last_row_logits: chunk > 1,
+                tap_layers: opts.tap_layers.clone(),
+                qsa_long_ctx: opts.qsa_long_ctx,
+                kv_quant: opts.kv_quant,
+            };
+            let (embed_host, built) = {
+                let mut raw_loader = rlx_core::weight_loader::load_from_path(path_str(path)?)
+                    .with_context(|| format!("qwen4exp: opening {path:?}"))?;
+                let embed_host = if opts.host_embed {
+                    let (emb, shape) = raw_loader
+                        .take(EMBED_KEY)
+                        .with_context(|| format!("qwen4exp: loading host {EMBED_KEY}"))?;
+                    if shape != [cfg.vocab_size, cfg.hidden_size] {
+                        bail!(
+                            "qwen4exp: {EMBED_KEY} has shape {shape:?}, expected [{}, {}]",
+                            cfg.vocab_size,
+                            cfg.hidden_size
+                        );
+                    }
+                    Some(emb)
+                } else {
+                    None
+                };
+                let built = Self::build(
+                    &cfg,
+                    raw_loader.as_mut(),
+                    opts.packed,
+                    cap,
+                    chunk,
+                    trunk_output,
+                    scan,
+                    pre_single_opts,
+                    crate::common::qwen4_fused_ops_for(opts.device),
+                    rocm_fused_ops,
+                    gpu_qsa_kv_ops,
+                )?;
+                (embed_host, built)
+            };
+            let mut me = Self::assemble_with_graph(cfg, &opts, cap, built, chunk, &scope, true)?;
+            me.embed_host = embed_host;
+            Self::attach_ple_rows(&mut me, path, &opts)?;
+            return Ok(me);
+        }
         let resident_kv = if gpu_lowered_qsa_kv {
             true
         } else {
@@ -926,6 +1001,11 @@ impl Qwen4ExpRunner {
             });
         }
 
+        Self::attach_ple_rows(&mut me, path, &opts)?;
+        Ok(me)
+    }
+
+    fn attach_ple_rows(me: &mut Self, path: &Path, opts: &RunnerOptions) -> Result<()> {
         // The table is 11.5–28 GB and only n_heads rows are wanted per step,
         // so it is never a graph parameter — attach a lazy or RAM-resident
         // reader over it instead.
@@ -955,7 +1035,7 @@ impl Qwen4ExpRunner {
                 }
             }
         }
-        Ok(me)
+        Ok(())
     }
 
     /// Build from a caller-held [`WeightSource`] — one graph, so
@@ -972,7 +1052,7 @@ impl Qwen4ExpRunner {
                  (needs additional verify, head, and MTP graphs)"
             );
         }
-        if opts.prefill_chunk > 1 {
+        if !opts.prefill_only && opts.prefill_chunk > 1 {
             bail!(
                 "qwen4exp: prefill_chunk = {} needs a second graph, and building \
                  one consumes a second copy of the weights; use `open`, which \
@@ -980,6 +1060,11 @@ impl Qwen4ExpRunner {
                 opts.prefill_chunk
             );
         }
+        let chunk = if opts.prefill_only {
+            opts.prefill_chunk.max(1)
+        } else {
+            1
+        };
         let cap = Self::resolve_cap(&cfg, &opts)?;
         let scan = resolve_scan(&opts);
         let gpu_qsa_kv_ops = crate::common::qwen4_gpu_qsa_kv_for(opts.device);
@@ -987,6 +1072,8 @@ impl Qwen4ExpRunner {
             gpu_qsa_kv_ops && (opts.qsa_long_ctx || opts.kv_quant == KvQuantMode::Int8);
         let resident_kv = if gpu_lowered_qsa_kv {
             true
+        } else if opts.prefill_only {
+            false
         } else {
             scan == ScanState::InPlace
                 && !opts.qsa_long_ctx
@@ -1012,7 +1099,7 @@ impl Qwen4ExpRunner {
             &cfg,
             &mut split,
             cap,
-            1,
+            chunk,
             OutputKind::Logits,
             scan,
             DecodeStepOpts {
@@ -1022,7 +1109,7 @@ impl Qwen4ExpRunner {
                 verify_resident: false,
                 lazy_gdn_ring: false,
                 argmax_logits: false,
-                last_row_logits: false,
+                last_row_logits: opts.prefill_only && chunk > 1,
                 tap_layers: opts.tap_layers.clone(),
                 qsa_long_ctx: opts.qsa_long_ctx,
                 kv_quant: opts.kv_quant,
@@ -1032,7 +1119,15 @@ impl Qwen4ExpRunner {
             gpu_qsa_kv_ops,
         )?;
         let scope = next_param_scope(Path::new("source"));
-        let mut runner = Self::assemble(cfg, &opts, cap, built, 1, &scope)?;
+        let mut runner = Self::assemble_with_graph(
+            cfg,
+            &opts,
+            cap,
+            built,
+            chunk,
+            &scope,
+            opts.prefill_only,
+        )?;
         runner.embed_host = embed_host;
         Ok(runner)
     }
@@ -1259,14 +1354,30 @@ impl Qwen4ExpRunner {
             if scan_w > 0 && !self.names.gdn.is_empty() {
                 let zeros = vec![0.0f32; scan_w];
                 for [_, scan_name] in &self.names.gdn {
-                    self.decode.compiled.set_param(scan_name, &zeros);
+                    if let Some(ref mut dec) = self.decode {
+                        dec.compiled.set_param(scan_name, &zeros);
+                    }
+                    if self.prefill_only
+                        && let Some(ref mut pre) = self.prefill
+                    {
+                        pre.compiled.set_param(scan_name, &zeros);
+                    }
                 }
             }
         }
         if let Some(rows) = self.ple.as_mut() {
             rows.reset_prefetch();
         }
-        self.session = DecodeSession::new(&self.cfg, self.layout.clone(), self.cap);
+        let reset_chunk = if self.prefill_only {
+            self.prefill.as_ref().map(|g| g.chunk).unwrap_or(1)
+        } else {
+            1
+        };
+        self.session = if reset_chunk == 1 {
+            DecodeSession::new(&self.cfg, self.layout.clone(), self.cap)
+        } else {
+            DecodeSession::with_chunk(&self.cfg, self.layout.clone(), self.cap, reset_chunk)
+        };
         self.consumed = 0;
         self.mrope_pos = 0;
         self.tokens.clear();
@@ -1318,10 +1429,21 @@ impl Qwen4ExpRunner {
     ///
     /// Returns `None` when no tokens have been consumed or when the runner uses
     /// non-portable on-device scan / resident handles.
+    fn read_in_place_gdn_scans(&self) -> Option<Vec<Vec<f32>>> {
+        let g = self.prefill.as_ref().or(self.decode.as_ref())?;
+        let mut scans = Vec::with_capacity(self.names.gdn.len());
+        for [_, scan_name] in &self.names.gdn {
+            let scan = g.compiled.read_gpu_handle(scan_name)?;
+            if scan.is_empty() {
+                return None;
+            }
+            scans.push(scan);
+        }
+        Some(scans)
+    }
+
     pub fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
-        if self.scan != ScanState::Portable
-            || self.layout.resident_kv
-            || self.layout.resident_conv
+        if !self.supports_session_snapshot()
             || self.consumed == 0
             || self.tokens.len() != self.consumed
         {
@@ -1344,22 +1466,30 @@ impl Qwen4ExpRunner {
 
         let n_gdn = self.names.gdn.len();
         let n_ple = self.names.ple.len();
+        let in_place_scans = if self.scan == ScanState::InPlace {
+            Some(self.read_in_place_gdn_scans()?)
+        } else {
+            None
+        };
         let mut tensors =
             Vec::with_capacity(n_gdn * 2 + n_ple + usize::from(self.last_hc.is_some()));
         for gi in 0..n_gdn {
             let conv = self.session.gdn_conv(gi);
-            let scan = self.session.gdn_scan(gi);
-            if scan.is_empty() {
-                return None;
-            }
+            let scan: Vec<f32> = match in_place_scans.as_ref() {
+                Some(scans) => crate::decode::take_f32_buf(recycle, &scans[gi]),
+                None => {
+                    let s = self.session.gdn_scan(gi);
+                    if s.is_empty() {
+                        return None;
+                    }
+                    crate::decode::take_f32_buf(recycle, s)
+                }
+            };
             tensors.push((
                 format!("gdn.{gi}.conv"),
                 crate::decode::take_f32_buf(recycle, conv),
             ));
-            tensors.push((
-                format!("gdn.{gi}.scan"),
-                crate::decode::take_f32_buf(recycle, scan),
-            ));
+            tensors.push((format!("gdn.{gi}.scan"), scan));
         }
         for pi in 0..n_ple {
             let ple = self.session.ple_conv(pi);
@@ -1424,7 +1554,10 @@ impl Qwen4ExpRunner {
 
     /// Whether [`Self::export_session`] / [`Self::restore_session`] can snapshot state.
     pub fn supports_session_snapshot(&self) -> bool {
-        self.scan == ScanState::Portable && !self.layout.resident_kv && !self.layout.resident_conv
+        (self.scan == ScanState::Portable
+            || (self.prefill_only && self.scan == ScanState::InPlace))
+            && !self.layout.resident_kv
+            && !self.layout.resident_conv
     }
 
     fn export_wire_inner(
@@ -1433,9 +1566,7 @@ impl Qwen4ExpRunner {
         fmt: SnapshotWireFormat,
         out: &mut Vec<u8>,
     ) -> Option<usize> {
-        if self.scan != ScanState::Portable
-            || self.layout.resident_kv
-            || self.layout.resident_conv
+        if !self.supports_session_snapshot()
             || self.consumed == 0
             || self.tokens.len() != self.consumed
         {
@@ -1459,15 +1590,26 @@ impl Qwen4ExpRunner {
 
         let n_gdn = self.names.gdn.len();
         let n_ple = self.names.ple.len();
+        let in_place_scans = if self.scan == ScanState::InPlace {
+            Some(self.read_in_place_gdn_scans()?)
+        } else {
+            None
+        };
         let mut tensor_names: Vec<String> =
             Vec::with_capacity(n_gdn * 2 + n_ple + usize::from(self.last_hc.is_some()) + 1);
         let mut tensor_slices: Vec<&[f32]> = Vec::with_capacity(tensor_names.capacity());
         for gi in 0..n_gdn {
             let conv = self.session.gdn_conv(gi);
-            let scan = self.session.gdn_scan(gi);
-            if scan.is_empty() {
-                return None;
-            }
+            let scan = match in_place_scans.as_ref() {
+                Some(scans) => scans[gi].as_slice(),
+                None => {
+                    let s = self.session.gdn_scan(gi);
+                    if s.is_empty() {
+                        return None;
+                    }
+                    s
+                }
+            };
             tensor_names.push(format!("gdn.{gi}.conv"));
             tensor_slices.push(conv);
             tensor_names.push(format!("gdn.{gi}.scan"));
@@ -1539,9 +1681,7 @@ impl Qwen4ExpRunner {
         fmt: SnapshotWireFormat,
         out: &mut Vec<u8>,
     ) -> Option<usize> {
-        if self.scan != ScanState::Portable
-            || self.layout.resident_kv
-            || self.layout.resident_conv
+        if !self.supports_session_snapshot()
             || self.consumed == 0
             || self.tokens.len() != self.consumed
             || self.tap_width == 0
@@ -1781,9 +1921,7 @@ impl Qwen4ExpRunner {
         prompt: &[u32],
         live_len: usize,
     ) -> Result<Option<Vec<f32>>> {
-        if self.scan != ScanState::Portable
-            || self.layout.resident_kv
-            || self.layout.resident_conv
+        if !self.supports_session_snapshot()
             || live_len == 0
             || live_len >= prompt.len()
             || self.consumed != live_len
@@ -1856,7 +1994,10 @@ impl Qwen4ExpRunner {
         }
         let mut chunk = self.prefill.as_ref().map(|g| g.chunk).unwrap_or(1);
         let short_max = self.effective_short_prefill_max();
-        if chunk > 1 && self.scan == ScanState::InPlace && self.consumed > 0 {
+        if self.prefill_only {
+            // Single-graph prefill-only runner stays on `self.prefill` for every
+            // turn; `ScanState::InPlace` keeps scan state in place across chunks.
+        } else if chunk > 1 && self.scan == ScanState::InPlace && self.consumed > 0 {
             // Resident in-place GDN/KV state only carries the chunk-1 decode path
             // once tokens have already been consumed into the sequence.
             chunk = 1;
@@ -1870,7 +2011,8 @@ impl Qwen4ExpRunner {
         // For long text prompts whose final remainder is tiny (<= short_max),
         // run full chunks on the prefill graph and finish the tail on chunk-1
         // decode so we do not pay an extra full 512-token chunk for a few tokens.
-        let tail_split = if chunk > 1
+        let tail_split = if !self.prefill_only
+            && chunk > 1
             && self.mtp.is_none()
             && multimodal.is_none()
             && ids.len() > chunk
@@ -1891,7 +2033,7 @@ impl Qwen4ExpRunner {
             None => (ids, None),
         };
 
-        if chunk > 1 {
+        if !self.prefill_only && chunk > 1 {
             let layout = self
                 .prefill_layout
                 .clone()
@@ -1899,12 +2041,14 @@ impl Qwen4ExpRunner {
             self.session.set_chunk(layout, chunk)?;
         }
         let mut out = self.prefill_chunks_inner(prefill_ids, chunk, multimodal);
-        if chunk > 1 {
+        if !self.prefill_only && chunk > 1 {
             if out.is_ok() && self.scan == ScanState::InPlace {
+                let dec = self
+                    .decode
+                    .as_mut()
+                    .expect("non-prefill-only runner always has decode graph");
                 for (i, [_, scan_name]) in self.names.gdn.iter().enumerate() {
-                    self.decode
-                        .compiled
-                        .set_param(scan_name, self.session.gdn_scan(i));
+                    dec.compiled.set_param(scan_name, self.session.gdn_scan(i));
                 }
             }
             if out.is_ok() && self.layout.gpu_lowered_qsa_kv {
@@ -1926,12 +2070,9 @@ impl Qwen4ExpRunner {
                 }
                 if !hnames.is_empty()
                     && let Some(pre) = self.prefill.as_ref()
+                    && let Some(dec) = self.decode.as_mut()
                 {
-                    if !self
-                        .decode
-                        .compiled
-                        .copy_gpu_handles_from(&pre.compiled, &hnames)
-                    {
+                    if !dec.compiled.copy_gpu_handles_from(&pre.compiled, &hnames) {
                         bail!("qwen4exp: D2D sync prefill -> decode QSA/KV handles failed");
                     }
                     self.kv_handles_dirty = false;
@@ -1986,12 +2127,12 @@ impl Qwen4ExpRunner {
         chunk: usize,
         multimodal: Option<MultimodalPrefill<'_>>,
     ) -> Result<Vec<f32>> {
-        let which = if chunk > 1 {
+        let which = if self.prefill_only || chunk > 1 {
             StepGraph::Prefill
         } else {
             StepGraph::Decode
         };
-        let last_row = chunk > 1
+        let last_row = which == StepGraph::Prefill
             && self
                 .prefill_layout
                 .as_ref()
@@ -2399,6 +2540,18 @@ impl Qwen4ExpRunner {
         chunk: usize,
         scope: &str,
     ) -> Result<Self> {
+        Self::assemble_with_graph(cfg, opts, cap, built, chunk, scope, false)
+    }
+
+    fn assemble_with_graph(
+        cfg: Qwen4ExpConfig,
+        opts: &RunnerOptions,
+        cap: usize,
+        built: (rlx_flow::BuiltModel, crate::decode::DecodeLayout),
+        chunk: usize,
+        scope: &str,
+        prefill_only: bool,
+    ) -> Result<Self> {
         let (model, layout) = built;
         let compiled =
             rlx_runtime::with_param_sharing_scope(scope, || compile_built(model, opts.device))?;
@@ -2414,14 +2567,21 @@ impl Qwen4ExpRunner {
             .collect();
         let tap_width = layout.tap_width;
         let tap_window = opts.tap_window.max(1);
+        let graph = Graph { compiled, chunk };
+        let (decode, prefill, prefill_layout) = if prefill_only {
+            (None, Some(graph), Some(layout.clone()))
+        } else {
+            (Some(graph), None, None)
+        };
         Ok(Qwen4ExpRunner {
             cfg,
             device: opts.device,
             cap,
             names,
             session,
-            decode: Graph { compiled, chunk },
-            prefill: None,
+            decode,
+            prefill,
+            prefill_only,
             ple: None,
             ple_modules,
             ple_bytes_transferred: 0,
@@ -2431,7 +2591,7 @@ impl Qwen4ExpRunner {
             tokens: Vec::new(),
             scan,
             layout,
-            prefill_layout: None,
+            prefill_layout,
             kv_handles_dirty: true,
             conv_handles_dirty: true,
             prefill_kv_dirty: true,
@@ -2465,7 +2625,12 @@ impl Qwen4ExpRunner {
         mrope_advance: usize,
     ) -> Result<Vec<f32>> {
         let chunk = match which {
-            StepGraph::Decode => self.decode.chunk,
+            StepGraph::Decode => {
+                self.decode
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("qwen4exp: decode is disabled on a --prefill-only runner"))?
+                    .chunk
+            }
             StepGraph::Prefill => {
                 self.prefill
                     .as_ref()
@@ -2613,6 +2778,10 @@ impl Qwen4ExpRunner {
             self.prefill_kv_dirty = false;
         }
         if which == StepGraph::Decode && use_resident_kv && self.kv_handles_dirty {
+            let dec = self
+                .decode
+                .as_mut()
+                .expect("decode graph checked above");
             if self.layout.gpu_lowered_qsa_kv {
                 for ai in 0..self.names.attn.len() {
                     let kv_names: Vec<&str> = if self.layout.kv_quant == KvQuantMode::Int8 {
@@ -2629,7 +2798,7 @@ impl Qwen4ExpRunner {
                         ]
                     };
                     for hn in kv_names {
-                        if !self.decode.compiled.prepare_resident_gpu_handle(hn) {
+                        if !dec.compiled.prepare_resident_gpu_handle(hn) {
                             bail!("qwen4exp: prepare_resident_gpu_handle({hn}) failed");
                         }
                     }
@@ -2638,7 +2807,7 @@ impl Qwen4ExpRunner {
                             self.names.idx_pooled[ai].as_str(),
                             self.names.idx_tail[ai].as_str(),
                         ] {
-                            if !self.decode.compiled.prepare_resident_gpu_handle(hn) {
+                            if !dec.compiled.prepare_resident_gpu_handle(hn) {
                                 bail!("qwen4exp: prepare_resident_gpu_handle({hn}) failed");
                             }
                         }
@@ -2650,10 +2819,10 @@ impl Qwen4ExpRunner {
                     let kn = &self.names.attn[ai][0];
                     let vn = &self.names.attn[ai][1];
                     let (k_out, v_out) = self.layout.kv_out_indices[ai];
-                    if !self.decode.compiled.bind_gpu_handle(kn, k_buf)
-                        || !self.decode.compiled.bind_gpu_handle(vn, v_buf)
-                        || !self.decode.compiled.register_kv_row_feed(kn, k_out)
-                        || !self.decode.compiled.register_kv_row_feed(vn, v_out)
+                    if !dec.compiled.bind_gpu_handle(kn, k_buf)
+                        || !dec.compiled.bind_gpu_handle(vn, v_buf)
+                        || !dec.compiled.register_kv_row_feed(kn, k_out)
+                        || !dec.compiled.register_kv_row_feed(vn, v_out)
                     {
                         bail!("qwen4exp: resident GPU KV binding failed on layer {ai}");
                     }
@@ -2662,14 +2831,14 @@ impl Qwen4ExpRunner {
             self.kv_handles_dirty = false;
         }
         if which == StepGraph::Decode && use_resident_conv && self.conv_handles_dirty {
+            let dec = self
+                .decode
+                .as_mut()
+                .expect("decode graph checked above");
             for gi in 0..self.names.gdn.len() {
                 let cn = &self.names.gdn[gi][0];
-                if !self
-                    .decode
-                    .compiled
-                    .bind_gpu_handle(cn, self.session.gdn_conv(gi))
-                    || !self
-                        .decode
+                if !dec.compiled.bind_gpu_handle(cn, self.session.gdn_conv(gi))
+                    || !dec
                         .compiled
                         .set_gpu_handle_feed(cn, self.layout.gdn_conv_out_indices[gi])
                 {
@@ -2678,12 +2847,8 @@ impl Qwen4ExpRunner {
             }
             for pi in 0..self.names.ple.len() {
                 let pn = &self.names.ple[pi];
-                if !self
-                    .decode
-                    .compiled
-                    .bind_gpu_handle(pn, self.session.ple_conv(pi))
-                    || !self
-                        .decode
+                if !dec.compiled.bind_gpu_handle(pn, self.session.ple_conv(pi))
+                    || !dec
                         .compiled
                         .set_gpu_handle_feed(pn, self.layout.ple_conv_out_indices[pi])
                 {
@@ -2706,7 +2871,7 @@ impl Qwen4ExpRunner {
             StepGraph::Verify => {}
         }
         let graph = match which {
-            StepGraph::Decode => &mut self.decode,
+            StepGraph::Decode => self.decode.as_mut().expect("decode graph checked above"),
             StepGraph::Prefill => self.prefill.as_mut().expect("chunked step without a graph"),
             StepGraph::Verify => &mut self.mtp.as_mut().expect("verify step without MTP").verify,
         };
