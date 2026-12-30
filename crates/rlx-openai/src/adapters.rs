@@ -667,6 +667,7 @@ pub mod qwen4exp {
             use rlx_runtime::paged_kv::BatchKind;
 
             let mut out = Vec::with_capacity(batch.len());
+            let mut prefills: Vec<(u64, &[u32])> = Vec::new();
             for e in batch.iter().filter(|e| e.kind == BatchKind::Prefill) {
                 if e.cached_len != 0 {
                     anyhow::bail!(
@@ -674,8 +675,10 @@ pub mod qwen4exp {
                         e.seq_id
                     );
                 }
-                let logits = self.inner.prefill_slot(e.seq_id, &e.input_tokens)?;
-                out.push((e.seq_id, logits));
+                prefills.push((e.seq_id, &e.input_tokens));
+            }
+            if !prefills.is_empty() {
+                out.extend(self.inner.prefill_slots_batched(&prefills)?);
             }
             let items: Vec<(u64, u32)> = batch
                 .iter()

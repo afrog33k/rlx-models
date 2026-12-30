@@ -358,3 +358,118 @@ fn test_batched_decode_gdn128_icb_parity_metal() {
         }
     }
 }
+
+fn run_batched_prefill_parity(
+    c: Qwen4ExpConfig,
+    device: Device,
+    host_embed: bool,
+    cap: usize,
+    tol: f32,
+) {
+    let max_batch = 8;
+    let bp_batch = 4;
+    let bp_chunk = 32;
+
+    let mut w_pre = weights(&c);
+    let mut w_bp = weights(&c);
+    let mut w_dec = weights(&c);
+    let mut opts = RunnerOptions::new(device).host_embed(host_embed);
+    opts.cap = cap;
+    let mut batched = Qwen4BatchedRunner::from_sources_with_batched_prefill(
+        c.clone(),
+        &mut WeightMapSource(&mut w_pre),
+        &mut WeightMapSource(&mut w_bp),
+        &mut WeightMapSource(&mut w_dec),
+        opts,
+        max_batch,
+        bp_batch,
+        bp_chunk,
+    )
+    .expect("build Qwen4BatchedRunner with batched prefill")
+    .with_ple_rows(Box::new(table(&c)));
+
+    let make_ref = || {
+        let mut wr = weights(&c);
+        let mut ropts = RunnerOptions::new(Device::Cpu);
+        ropts.cap = cap;
+        Qwen4ExpRunner::from_source(c.clone(), &mut WeightMapSource(&mut wr), ropts)
+            .expect("build CPU reference")
+            .with_ple_rows(Box::new(table(&c)))
+    };
+
+    // 6 staggered prompts -> exercises full batch of 4 AND partial batch of 2 (2 idle slots).
+    let lens = [7usize, 15, 3, 28, 12, 21];
+    let prompts: Vec<(u64, Vec<u32>)> = lens
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| {
+            let toks: Vec<u32> = (0..len).map(|j| ((i * 7 + j * 3 + 1) % 30) as u32).collect();
+            (i as u64 + 1, toks)
+        })
+        .collect();
+    let reqs: Vec<(u64, &[u32])> = prompts
+        .iter()
+        .map(|(id, toks)| (*id, toks.as_slice()))
+        .collect();
+
+    let got_prefill: HashMap<u64, Vec<f32>> = batched
+        .prefill_slots_batched(&reqs)
+        .expect("batched prefill")
+        .into_iter()
+        .collect();
+    assert_eq!(got_prefill.len(), prompts.len());
+
+    let mut refs: HashMap<u64, Qwen4ExpRunner> = HashMap::new();
+    let mut next_tok: HashMap<u64, u32> = HashMap::new();
+    for (id, p) in &prompts {
+        let mut r = make_ref();
+        let ref_logits = r.prefill_logits(p).expect("ref prefill");
+        assert_logits_close(
+            &format!("batched_prefill {device:?} host_embed={host_embed} seq={id}"),
+            &got_prefill[id],
+            &ref_logits,
+            tol,
+        );
+        next_tok.insert(*id, argmax(&ref_logits));
+        refs.insert(*id, r);
+    }
+
+    for step in 0..4usize {
+        let items: Vec<(u64, u32)> = prompts.iter().map(|(id, _)| (*id, next_tok[id])).collect();
+        let got_rows: HashMap<u64, Vec<f32>> = batched
+            .decode_step_slots(&items)
+            .expect("decode after batched prefill")
+            .into_iter()
+            .collect();
+        for &(id, tok) in &items {
+            let ref_logits = refs.get_mut(&id).unwrap().decode_logits(tok).unwrap();
+            assert_logits_close(
+                &format!("batched_prefill_dec {device:?} host_embed={host_embed} step={step} seq={id}"),
+                &got_rows[&id],
+                &ref_logits,
+                tol,
+            );
+            next_tok.insert(id, argmax(&ref_logits));
+        }
+    }
+}
+
+#[test]
+fn test_batched_prefill_parity_cpu() {
+    run_batched_prefill_parity(cfg(), Device::Cpu, false, 64, 1e-4);
+    run_batched_prefill_parity(cfg(), Device::Cpu, true, 64, 1e-4);
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn test_batched_prefill_gdn128_hd256_parity_metal() {
+    let mut c = cfg();
+    c.ssm_state_size = 128;
+    c.ssm_inner_size = 128 * c.ssm_time_step_rank;
+    c.head_dim = 256;
+    c.rope_dim_count = 64;
+    c.rope_dim_sections = vec![16, 16, 0, 0];
+    c.indexer_head_dim = 256;
+    c.indexer_budget = 2048;
+    run_batched_prefill_parity(c, Device::Metal, false, 96, 1e-3);
+}
