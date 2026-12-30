@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, bail};
 use half::{bf16, f16};
 use rlx_ir::infer::GraphExt;
+use rlx_ir::op::MaskKind;
 use rlx_ir::{DType, Graph, NodeId, Shape};
 use safetensors::{Dtype as StDtype, SafeTensors};
 
@@ -255,11 +256,17 @@ fn emit_relay_layer(
     let k_rep = repeat_kv_heads(g, k_2d_rot, seq_len, cfg.num_attention_heads, cfg.num_key_value_heads, dh);
     let v_rep = repeat_kv_heads(g, v_raw, seq_len, cfg.num_attention_heads, cfg.num_key_value_heads, dh);
 
-    let causal_ones = g.full(&[seq_len, seq_len], 1.0, DType::F32);
-    let causal_mask = g.trilu_(causal_ones, false, 0);
     let k_3d = g.reshape_(k_rep, vec![1, seq_len as i64, q_dim as i64]);
     let v_3d = g.reshape_(v_rep, vec![1, seq_len as i64, q_dim as i64]);
-    let attn_out_3d = g.attention_(q_3d, k_3d, v_3d, causal_mask, cfg.num_attention_heads, dh);
+    let attn_out_3d = g.attention_kind(
+        q_3d,
+        k_3d,
+        v_3d,
+        cfg.num_attention_heads,
+        dh,
+        MaskKind::Causal,
+        Shape::new(&[1, seq_len, q_dim], DType::F32),
+    );
     let attn_out_2d = g.reshape_(attn_out_3d, vec![seq_len as i64, q_dim as i64]);
     let attn_proj = g.mm(attn_out_2d, o_t);
     let post_attn = g.add(hidden, attn_proj);

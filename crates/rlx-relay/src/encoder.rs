@@ -5,6 +5,7 @@ use std::mem::{Discriminant, discriminant};
 
 use anyhow::{Result, bail};
 use rlx_ir::infer::GraphExt;
+use rlx_ir::op::MaskKind;
 use rlx_ir::{DType, Graph, Shape};
 use rlx_runtime::{CompiledGraph, Device, Session};
 
@@ -91,10 +92,17 @@ impl TrainedBankEncoder {
             Shape::new(&[kv_dim, h], DType::F32),
         );
 
-        // Bidirectional self-mixing across chunk tokens (`mask` = all 1s, no causal triangle).
-        let ones_mask = g.full(&[total_rows, total_rows], 1.0, DType::F32);
+        // Bidirectional self-mixing across chunk tokens (`MaskKind::None`, no causal triangle).
         let h_3d = g.reshape_(hidden, vec![1, total_rows as i64, h as i64]);
-        let bi_mixed = g.attention_(h_3d, h_3d, h_3d, ones_mask, 1, h);
+        let bi_mixed = g.attention_kind(
+            h_3d,
+            h_3d,
+            h_3d,
+            1,
+            h,
+            MaskKind::None,
+            Shape::new(&[1, total_rows, h], DType::F32),
+        );
         let bi_2d = g.reshape_(bi_mixed, vec![total_rows as i64, h as i64]);
         let encoded_tokens = g.add(hidden, bi_2d);
 
