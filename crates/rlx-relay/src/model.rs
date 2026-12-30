@@ -238,7 +238,8 @@ pub fn build_relay_layer_graph(
     let up_t = g.transpose_(up_w, vec![1, 0]);
     let down_t = g.transpose_(down_w, vec![1, 0]);
 
-    let gate = g.silu(g.mm(mlp_in, gate_t));
+    let gate_mm = g.mm(mlp_in, gate_t);
+    let gate = g.silu(gate_mm);
     let up = g.mm(mlp_in, up_t);
     let mlp_hidden = g.mul(gate, up);
     let mlp_out = g.mm(mlp_hidden, down_t);
