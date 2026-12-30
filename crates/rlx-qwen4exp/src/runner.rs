@@ -1495,15 +1495,29 @@ impl Qwen4ExpRunner {
         let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let span = n * kv_w;
         let n_attn = self.names.attn.len();
+        let gpu_qsa_export = self.layout.gpu_lowered_qsa_kv && self.layout.kv_quant == KvQuantMode::F32;
         let mut layers_k = Vec::with_capacity(n_attn);
         let mut layers_v = Vec::with_capacity(n_attn);
         for ai in 0..n_attn {
-            let (k_src, v_src) = self.session.attn_cache(ai);
-            if k_src.len() < span || v_src.len() < span {
-                return None;
+            if gpu_qsa_export {
+                let pre = self.prefill.as_ref()?;
+                let mut k = pre.compiled.read_gpu_handle(&self.names.attn[ai][0])?;
+                let mut v = pre.compiled.read_gpu_handle(&self.names.attn[ai][1])?;
+                if k.len() < span || v.len() < span {
+                    return None;
+                }
+                k.truncate(span);
+                v.truncate(span);
+                layers_k.push(k);
+                layers_v.push(v);
+            } else {
+                let (k_src, v_src) = self.session.attn_cache(ai);
+                if k_src.len() < span || v_src.len() < span {
+                    return None;
+                }
+                layers_k.push(crate::decode::take_f32_buf(recycle, &k_src[..span]));
+                layers_v.push(crate::decode::take_f32_buf(recycle, &v_src[..span]));
             }
-            layers_k.push(crate::decode::take_f32_buf(recycle, &k_src[..span]));
-            layers_v.push(crate::decode::take_f32_buf(recycle, &v_src[..span]));
         }
 
         let n_gdn = self.names.gdn.len();
@@ -1513,8 +1527,40 @@ impl Qwen4ExpRunner {
         } else {
             None
         };
-        let mut tensors =
-            Vec::with_capacity(n_gdn * 2 + n_ple + usize::from(self.last_hc.is_some()));
+        let qsa_extra = usize::from(gpu_qsa_export && self.layout.qsa_long_ctx) * n_attn * 2;
+        let mut tensors = Vec::with_capacity(
+            n_gdn * 2 + n_ple + qsa_extra + usize::from(self.last_hc.is_some()),
+        );
+        if gpu_qsa_export && self.layout.qsa_long_ctx {
+            let pre = self.prefill.as_ref()?;
+            let r = self.cfg.indexer_compress_ratio.max(1);
+            let p_past = n / r;
+            let hd_idx = self.cfg.indexer_head_dim;
+            let pooled_span = p_past * hd_idx;
+            let tail_span = r.saturating_sub(1) * hd_idx;
+            for ai in 0..n_attn {
+                if pooled_span > 0 {
+                    let mut pooled = pre
+                        .compiled
+                        .read_gpu_handle(&self.names.idx_pooled[ai])?;
+                    if pooled.len() < pooled_span {
+                        return None;
+                    }
+                    pooled.truncate(pooled_span);
+                    tensors.push((format!("attn.{ai}.idx_pooled"), pooled));
+                }
+                if tail_span > 0 {
+                    let mut tail = pre
+                        .compiled
+                        .read_gpu_handle(&self.names.idx_tail[ai])?;
+                    if tail.len() < tail_span {
+                        return None;
+                    }
+                    tail.truncate(tail_span);
+                    tensors.push((format!("attn.{ai}.idx_tail"), tail));
+                }
+            }
+        }
         for gi in 0..n_gdn {
             let conv = self.session.gdn_conv(gi);
             let scan: Vec<f32> = match in_place_scans.as_ref() {
@@ -1596,10 +1642,20 @@ impl Qwen4ExpRunner {
 
     /// Whether [`Self::export_session`] / [`Self::restore_session`] can snapshot state.
     pub fn supports_session_snapshot(&self) -> bool {
-        (self.scan == ScanState::Portable
+        let base_ok = (self.scan == ScanState::Portable
             || (self.prefill_only && self.scan == ScanState::InPlace))
-            && !self.layout.resident_kv
-            && !self.layout.resident_conv
+            && !self.layout.resident_conv;
+        if !base_ok {
+            return false;
+        }
+        if self.layout.resident_kv {
+            self.prefill_only
+                && self.layout.gpu_lowered_qsa_kv
+                && self.layout.kv_quant == KvQuantMode::F32
+                && self.prefill.is_some()
+        } else {
+            true
+        }
     }
 
     fn export_wire_inner(
@@ -1618,15 +1674,148 @@ impl Qwen4ExpRunner {
         let kv_w = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let span = n * kv_w;
         let n_attn = self.names.attn.len();
+        let gpu_qsa_export = self.layout.gpu_lowered_qsa_kv && self.layout.kv_quant == KvQuantMode::F32;
+        let mut kv_borrowed: Vec<&[f32]> = Vec::new();
+        let mut kv_owned: Vec<Vec<f32>> = Vec::new();
+        let mut kv_is_borrowed = true;
+        let mut qsa_names: Vec<String> = Vec::new();
+        let mut qsa_borrowed: Vec<&[f32]> = Vec::new();
+        let mut qsa_owned: Vec<Vec<f32>> = Vec::new();
+        let mut qsa_is_borrowed = true;
+
+        if gpu_qsa_export {
+            let pre = self.prefill.as_ref()?;
+            // Try zero-copy borrow across all attention layers first (unified memory).
+            kv_borrowed.reserve(n_attn * 2);
+            for ai in 0..n_attn {
+                if let (Some(k_sl), Some(v_sl)) = (
+                    pre.compiled.read_gpu_handle_f32_slice(&self.names.attn[ai][0]),
+                    pre.compiled.read_gpu_handle_f32_slice(&self.names.attn[ai][1]),
+                ) {
+                    if k_sl.len() < span || v_sl.len() < span {
+                        return None;
+                    }
+                    kv_borrowed.push(&k_sl[..span]);
+                    kv_borrowed.push(&v_sl[..span]);
+                } else {
+                    kv_is_borrowed = false;
+                    kv_borrowed.clear();
+                    break;
+                }
+            }
+            if !kv_is_borrowed {
+                kv_owned.reserve(n_attn * 2);
+                for ai in 0..n_attn {
+                    let mut k = pre.compiled.read_gpu_handle(&self.names.attn[ai][0])?;
+                    let mut v = pre.compiled.read_gpu_handle(&self.names.attn[ai][1])?;
+                    if k.len() < span || v.len() < span {
+                        return None;
+                    }
+                    k.truncate(span);
+                    v.truncate(span);
+                    kv_owned.push(k);
+                    kv_owned.push(v);
+                }
+            }
+            if self.layout.qsa_long_ctx {
+                let r = self.cfg.indexer_compress_ratio.max(1);
+                let p_past = n / r;
+                let hd_idx = self.cfg.indexer_head_dim;
+                let pooled_span = p_past * hd_idx;
+                let tail_span = r.saturating_sub(1) * hd_idx;
+                qsa_names.reserve(n_attn * 2);
+                qsa_borrowed.reserve(n_attn * 2);
+                for ai in 0..n_attn {
+                    if pooled_span > 0 {
+                        if let Some(sl) = pre
+                            .compiled
+                            .read_gpu_handle_f32_slice(&self.names.idx_pooled[ai])
+                        {
+                            if sl.len() < pooled_span {
+                                return None;
+                            }
+                            qsa_borrowed.push(&sl[..pooled_span]);
+                        } else {
+                            qsa_is_borrowed = false;
+                            qsa_borrowed.clear();
+                            break;
+                        }
+                    }
+                    if tail_span > 0 {
+                        if let Some(sl) = pre
+                            .compiled
+                            .read_gpu_handle_f32_slice(&self.names.idx_tail[ai])
+                        {
+                            if sl.len() < tail_span {
+                                return None;
+                            }
+                            qsa_borrowed.push(&sl[..tail_span]);
+                        } else {
+                            qsa_is_borrowed = false;
+                            qsa_borrowed.clear();
+                            break;
+                        }
+                    }
+                }
+                if !qsa_is_borrowed {
+                    qsa_owned.reserve(n_attn * 2);
+                    for ai in 0..n_attn {
+                        if pooled_span > 0 {
+                            let mut pooled = pre
+                                .compiled
+                                .read_gpu_handle(&self.names.idx_pooled[ai])?;
+                            if pooled.len() < pooled_span {
+                                return None;
+                            }
+                            pooled.truncate(pooled_span);
+                            qsa_owned.push(pooled);
+                        }
+                        if tail_span > 0 {
+                            let mut tail = pre
+                                .compiled
+                                .read_gpu_handle(&self.names.idx_tail[ai])?;
+                            if tail.len() < tail_span {
+                                return None;
+                            }
+                            tail.truncate(tail_span);
+                            qsa_owned.push(tail);
+                        }
+                    }
+                }
+                for ai in 0..n_attn {
+                    if pooled_span > 0 {
+                        qsa_names.push(format!("attn.{ai}.idx_pooled"));
+                    }
+                    if tail_span > 0 {
+                        qsa_names.push(format!("attn.{ai}.idx_tail"));
+                    }
+                }
+            }
+        }
+
         let mut layers_k: Vec<&[f32]> = Vec::with_capacity(n_attn);
         let mut layers_v: Vec<&[f32]> = Vec::with_capacity(n_attn);
-        for ai in 0..n_attn {
-            let (k_src, v_src) = self.session.attn_cache(ai);
-            if k_src.len() < span || v_src.len() < span {
-                return None;
+        if gpu_qsa_export {
+            if kv_is_borrowed {
+                for ai in 0..n_attn {
+                    layers_k.push(kv_borrowed[ai * 2]);
+                    layers_v.push(kv_borrowed[ai * 2 + 1]);
+                }
+            } else {
+                for ai in 0..n_attn {
+                    layers_k.push(kv_owned[ai * 2].as_slice());
+                    layers_v.push(kv_owned[ai * 2 + 1].as_slice());
+                }
             }
-            layers_k.push(&k_src[..span]);
-            layers_v.push(&v_src[..span]);
+        } else {
+            for ai in 0..n_attn {
+                let (k_src, v_src) = self.session.attn_cache(ai);
+                if k_src.len() < span || v_src.len() < span {
+                    return None;
+                }
+                layers_k.push(&k_src[..span]);
+                layers_v.push(&v_src[..span]);
+            }
         }
         let layers_kv_base = vec![0usize; n_attn];
 
@@ -1641,9 +1830,23 @@ impl Qwen4ExpRunner {
                 in_place_owned = Some(self.read_in_place_gdn_scans()?);
             }
         }
-        let mut tensor_names: Vec<String> =
-            Vec::with_capacity(n_gdn * 2 + n_ple + usize::from(self.last_hc.is_some()) + 1);
+        let mut tensor_names: Vec<String> = Vec::with_capacity(
+            n_gdn * 2 + n_ple + qsa_names.len() + usize::from(self.last_hc.is_some()) + 1,
+        );
         let mut tensor_slices: Vec<&[f32]> = Vec::with_capacity(tensor_names.capacity());
+        if !qsa_names.is_empty() {
+            if qsa_is_borrowed {
+                for (nm, sl) in qsa_names.into_iter().zip(qsa_borrowed.into_iter()) {
+                    tensor_names.push(nm);
+                    tensor_slices.push(sl);
+                }
+            } else {
+                for (nm, vec) in qsa_names.into_iter().zip(qsa_owned.iter()) {
+                    tensor_names.push(nm);
+                    tensor_slices.push(vec.as_slice());
+                }
+            }
+        }
         for gi in 0..n_gdn {
             let conv = self.session.gdn_conv(gi);
             let scan = if let Some(scans) = in_place_borrowed.as_ref() {

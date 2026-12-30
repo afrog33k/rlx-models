@@ -641,3 +641,190 @@ fn pipelined_taps_preseed_and_zero_copy_export_match_ar_oracle_cpu_and_metal() {
         assert_eq!(got_multi, want_multi, "pipelined multi ({dev:?})");
     }
 }
+
+fn build_dflash_runner_opts(
+    cfg: &Qwen4ExpConfig,
+    sliding_window: Option<usize>,
+    opts: RunnerOptions,
+) -> Qwen4DflashRunner {
+    let mut wm = target_weights(cfg);
+    let dcfg = tiny_dflash_cfg(cfg, sliding_window);
+    let mut dloader = SynthDflashLoader::for_target(cfg, &dcfg);
+    Qwen4DflashRunner::from_sources(
+        cfg.clone(),
+        &mut WeightMapSource(&mut wm),
+        dcfg,
+        &mut dloader,
+        Some(Box::new(ple_table(cfg))),
+        opts,
+        1,
+    )
+    .expect("build synthetic Qwen4DflashRunner with opts")
+}
+
+/// Wave 59A: GPU-resident direct wire restore into an `Int8` KV DFlash2 target
+/// matches a monolithic `Int8` KV DFlash2 runner on Metal for both `F32` and `Q8` wire.
+#[test]
+fn disagg_pd_pipelined_kv8_target_parity() {
+    if !rlx_runtime::device_ext::is_available(Device::Gpu) {
+        eprintln!("skipping disagg_pd_pipelined_kv8_target_parity: no GPU available");
+        return;
+    }
+    let cfg = tiny_cfg();
+    let cap = 64usize;
+    let prompt_t1: Vec<u32> = vec![5, 19, 3, 42, 11, 27, 8, 64, 15, 2, 13, 7];
+    let suffix_t2: Vec<u32> = vec![9, 31, 4, 22];
+    let mut full_t2 = prompt_t1.clone();
+    full_t2.extend_from_slice(&suffix_t2);
+
+    let mut mono_opts = RunnerOptions::new(Device::Gpu)
+        .kv_quant(rlx_qwen4exp::attention::KvQuantMode::Int8);
+    mono_opts.cap = cap;
+    let mut mono = build_dflash_runner_opts(&cfg, Some(16), mono_opts.clone());
+    let (want_single, _) = mono
+        .generate_greedy(&prompt_t1, 8, |_| true)
+        .expect("monolithic kv8 single");
+    mono.reset().expect("reset mono");
+    let (want_multi, _) = mono
+        .generate_greedy(&full_t2, 8, |_| true)
+        .expect("monolithic kv8 multi");
+
+    let mut pre_opts = RunnerOptions::new(Device::Cpu)
+        .prefill_chunk(4)
+        .tap_layers(vec![1, 2])
+        .tap_window(8);
+    pre_opts.scan = Some(ScanState::Portable);
+    pre_opts.cap = cap;
+    let mut pre_taps = build_ar_runner(&cfg, pre_opts);
+    let _ = pre_taps.prefill_logits(&prompt_t1).expect("pre_taps");
+
+    for fmt in [SnapshotWireFormat::F32, SnapshotWireFormat::Q8] {
+        let mut taps_wire = Vec::new();
+        let taps_len = pre_taps
+            .export_taps_preseed_wire_into(fmt, &mut taps_wire)
+            .expect("taps preseed export");
+        let mut main_wire = Vec::new();
+        let main_len = pre_taps
+            .export_session_wire_without_taps_into(fmt, &mut main_wire)
+            .expect("main without taps export");
+
+        let mut runner = build_dflash_runner_opts(&cfg, Some(16), mono_opts.clone());
+        let mut src = SlicePayloadSource {
+            payload: &main_wire[..main_len],
+        };
+        let (toks_len, past_len, got_main_len, _) = runner
+            .restore_session_wire_pipelined(&taps_wire[..taps_len], &mut src)
+            .unwrap_or_else(|e| panic!("restore kv8 pipelined ({fmt:?}): {e:#}"));
+        assert_eq!((toks_len, past_len, got_main_len), (prompt_t1.len(), prompt_t1.len(), main_len));
+        let anchor = runner.pending_anchor().expect("pending_anchor");
+        let (got_single, _) = runner
+            .generate_greedy_from_anchor(None, anchor, 8, |_| true)
+            .expect("kv8 zero-prefill single");
+        assert_eq!(got_single, want_single, "kv8 pipelined single ({fmt:?})");
+
+        let mut src2 = SlicePayloadSource {
+            payload: &main_wire[..main_len],
+        };
+        runner
+            .restore_session_wire_pipelined(&taps_wire[..taps_len], &mut src2)
+            .expect("re-restore kv8 before continue");
+        let (got_multi, _) = runner
+            .generate_greedy_continue(&suffix_t2, 8, |_| true)
+            .expect("kv8 pipelined multi continue");
+        assert_eq!(got_multi, want_multi, "kv8 pipelined multi ({fmt:?})");
+    }
+}
+
+/// Wave 59B: GPU-resident `qsa_long_ctx` (`cap > indexer_budget`) prefill-only
+/// export + pipelined direct wire restore into DFlash2 (`F32` and `Int8` KV)
+/// matches monolithic DFlash2 on Metal.
+#[test]
+fn disagg_pd_pipelined_qsa_long_ctx_parity() {
+    if !rlx_runtime::device_ext::is_available(Device::Gpu) {
+        eprintln!("skipping disagg_pd_pipelined_qsa_long_ctx_parity: no GPU available");
+        return;
+    }
+    let cfg = synth::tiny_config(8);
+    let cap = 48usize;
+    let prompt_t1: Vec<u32> = (0..15).map(|i| ((i * 7 + 3) % 30) as u32).collect();
+    let suffix_t2: Vec<u32> = vec![9, 31, 4, 22];
+    let mut full_t2 = prompt_t1.clone();
+    full_t2.extend_from_slice(&suffix_t2);
+
+    // Target-only prefill_only graph with GPU-lowered QSA long-context KV.
+    let mut wm_pre = target_weights(&cfg);
+    let mut pre_opts = RunnerOptions::new(Device::Gpu)
+        .qsa_long_ctx(true)
+        .prefill_chunk(4)
+        .tap_layers(vec![1, 2])
+        .tap_window(8);
+    pre_opts.cap = cap;
+    pre_opts.prefill_only = true;
+    pre_opts.scan = Some(ScanState::Portable);
+    let mut pre_taps = Qwen4ExpRunner::from_source(
+        cfg.clone(),
+        &mut WeightMapSource(&mut wm_pre),
+        pre_opts,
+    )
+    .expect("build prefill_only qsa_long_ctx runner")
+    .with_ple_rows(Box::new(ple_table(&cfg)));
+    assert!(pre_taps.supports_session_snapshot());
+    let _ = pre_taps.prefill_logits(&prompt_t1).expect("pre_taps qsa");
+
+    for kv_quant in [
+        rlx_qwen4exp::attention::KvQuantMode::F32,
+        rlx_qwen4exp::attention::KvQuantMode::Int8,
+    ] {
+        let mut mono_opts = RunnerOptions::new(Device::Gpu)
+            .qsa_long_ctx(true)
+            .kv_quant(kv_quant);
+        mono_opts.cap = cap;
+        let mut mono = build_dflash_runner_opts(&cfg, Some(16), mono_opts.clone());
+        let (want_single, _) = mono
+            .generate_greedy(&prompt_t1, 8, |_| true)
+            .expect("mono qsa single");
+        mono.reset().expect("reset mono qsa");
+        let (want_multi, _) = mono
+            .generate_greedy(&full_t2, 8, |_| true)
+            .expect("mono qsa multi");
+
+        for fmt in [SnapshotWireFormat::F32, SnapshotWireFormat::Q8] {
+            let mut taps_wire = Vec::new();
+            let taps_len = pre_taps
+                .export_taps_preseed_wire_into(fmt, &mut taps_wire)
+                .expect("qsa taps preseed export");
+            let mut main_wire = Vec::new();
+            let main_len = pre_taps
+                .export_session_wire_without_taps_into(fmt, &mut main_wire)
+                .expect("qsa main without taps export");
+
+            let mut runner = build_dflash_runner_opts(&cfg, Some(16), mono_opts.clone());
+            let mut src = SlicePayloadSource {
+                payload: &main_wire[..main_len],
+            };
+            let (toks_len, past_len, got_main_len, _) = runner
+                .restore_session_wire_pipelined(&taps_wire[..taps_len], &mut src)
+                .unwrap_or_else(|e| panic!("restore qsa ({kv_quant:?}, {fmt:?}): {e:#}"));
+            assert_eq!(
+                (toks_len, past_len, got_main_len),
+                (prompt_t1.len(), prompt_t1.len(), main_len)
+            );
+            let anchor = runner.pending_anchor().expect("pending_anchor qsa");
+            let (got_single, _) = runner
+                .generate_greedy_from_anchor(None, anchor, 8, |_| true)
+                .expect("qsa zero-prefill single");
+            assert_eq!(got_single, want_single, "qsa single ({kv_quant:?}, {fmt:?})");
+
+            let mut src2 = SlicePayloadSource {
+                payload: &main_wire[..main_len],
+            };
+            runner
+                .restore_session_wire_pipelined(&taps_wire[..taps_len], &mut src2)
+                .expect("re-restore qsa before continue");
+            let (got_multi, _) = runner
+                .generate_greedy_continue(&suffix_t2, 8, |_| true)
+                .expect("qsa multi continue");
+            assert_eq!(got_multi, want_multi, "qsa multi ({kv_quant:?}, {fmt:?})");
+        }
+    }
+}

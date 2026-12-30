@@ -36,8 +36,8 @@ use rlx_dflash::runner::{
 pub use rlx_dflash::runner::DflashDrafter;
 use rlx_dflash::speculate::{SpecStats, accepted_prefix};
 use rlx_runtime::lm::{
-    SessionExtraState, SessionSnapshot, SessionWireView, WirePayloadSource, WireTensorSlice,
-    decode_wire_floats_into_slice,
+    SESSION_SNAPSHOT_Q8_BLOCK, SessionExtraState, SessionSnapshot, SessionWireView,
+    SnapshotWireFormat, WirePayloadSource, WireTensorSlice, decode_wire_floats_into_slice,
 };
 use rlx_runtime::model::json_schema::{JsonSchema, SchemaPrefix};
 use rlx_runtime::spec_decode::SparseDist;
@@ -3707,36 +3707,194 @@ impl Qwen4DflashRunner {
             ple_wire.push(p);
         }
 
+        let kv_is_int8 = target.verify_layout.kv_quant == KvQuantMode::Int8;
+        let qsa_long = target.verify_layout.qsa_long_ctx;
+        let qsa_r = target.cfg.indexer_compress_ratio.max(1);
+        let qsa_p_past = n / qsa_r;
+        let qsa_hd_idx = target.cfg.indexer_head_dim;
+        let qsa_pooled_elems = qsa_p_past * qsa_hd_idx;
+        let qsa_tail_elems = qsa_r.saturating_sub(1) * qsa_hd_idx;
+        let mut qsa_pooled_wire: Vec<Option<WireTensorSlice<'_>>> = Vec::with_capacity(n_attn);
+        let mut qsa_tail_wire: Vec<Option<WireTensorSlice<'_>>> = Vec::with_capacity(n_attn);
+        if qsa_long {
+            for ai in 0..n_attn {
+                if qsa_pooled_elems > 0 {
+                    let key = format!("attn.{ai}.idx_pooled");
+                    let Some(&w) = tensor_map.get(key.as_str()) else {
+                        bail!("missing QSA pooled tensor {key} in RLXQ4SN1 snapshot");
+                    };
+                    if w.count != qsa_pooled_elems {
+                        bail!(
+                            "QSA pooled tensor {key} count mismatch: got {}, expected {qsa_pooled_elems}",
+                            w.count
+                        );
+                    }
+                    qsa_pooled_wire.push(Some(w));
+                } else {
+                    qsa_pooled_wire.push(None);
+                }
+                if qsa_tail_elems > 0 {
+                    let key = format!("attn.{ai}.idx_tail");
+                    let Some(&w) = tensor_map.get(key.as_str()) else {
+                        bail!("missing QSA tail tensor {key} in RLXQ4SN1 snapshot");
+                    };
+                    if w.count != qsa_tail_elems {
+                        bail!(
+                            "QSA tail tensor {key} count mismatch: got {}, expected {qsa_tail_elems}",
+                            w.count
+                        );
+                    }
+                    qsa_tail_wire.push(Some(w));
+                } else {
+                    qsa_tail_wire.push(None);
+                }
+            }
+        }
+
         let mrope_pos = scalar("mrope_pos").unwrap_or(n as u64) as usize;
         let last_argmax_token = scalar("last_argmax_token").map(|v| v as u32);
         let gdn_state_base = scalar("gdn_state_base").unwrap_or(0) as usize;
 
+        if target.verify_layout.gpu_lowered_qsa_kv {
+            // Ensure Base + Slim/Burst resident KV/QSA arena slots exist and are zeroed
+            // (so trailing slots and `p_past == 0` / `r == 1` QSA handles are clean, and
+            // subsequent `switch_verify_bucket` D2D copies never fail).
+            for ai in 0..n_attn {
+                let kv_names: Vec<&str> = if kv_is_int8 {
+                    vec![
+                        target.names.attn_q[ai][0].as_str(),
+                        target.names.attn_q[ai][1].as_str(),
+                        target.names.attn_scale[ai][0].as_str(),
+                        target.names.attn_scale[ai][1].as_str(),
+                    ]
+                } else {
+                    vec![
+                        target.names.attn[ai][0].as_str(),
+                        target.names.attn[ai][1].as_str(),
+                    ]
+                };
+                for hn in kv_names {
+                    if !target.verify.prepare_resident_gpu_handle(hn)
+                        || target
+                            .slim_verify
+                            .as_mut()
+                            .is_some_and(|(sv, _, _)| !sv.prepare_resident_gpu_handle(hn))
+                        || target
+                            .burst_verify
+                            .as_mut()
+                            .is_some_and(|(bv, _, _)| !bv.prepare_resident_gpu_handle(hn))
+                    {
+                        bail!("qwen4exp(dflash): resident KV handle prep failed for {hn}");
+                    }
+                }
+                if qsa_long {
+                    for hn in [
+                        target.names.idx_pooled[ai].as_str(),
+                        target.names.idx_tail[ai].as_str(),
+                    ] {
+                        if !target.verify.prepare_resident_gpu_handle(hn)
+                            || target
+                                .slim_verify
+                                .as_mut()
+                                .is_some_and(|(sv, _, _)| !sv.prepare_resident_gpu_handle(hn))
+                            || target
+                                .burst_verify
+                                .as_mut()
+                                .is_some_and(|(bv, _, _)| !bv.prepare_resident_gpu_handle(hn))
+                        {
+                            bail!("qwen4exp(dflash): resident QSA handle prep failed for {hn}");
+                        }
+                    }
+                }
+            }
+        }
+
+        let kv_group_size = target.verify_layout.kv_group_size.max(1);
+        let kv_groups = target.cfg.head_dim / kv_group_size;
+        let scale_row_bytes = target.cfg.num_key_value_heads * kv_groups * 2;
+        let need_kv_scale_bytes = n * scale_row_bytes;
+
+        enum RestoreDesc<'a> {
+            F32 {
+                src: WireTensorSlice<'a>,
+                dst_idx: usize,
+            },
+            KvInt8 {
+                src: WireTensorSlice<'a>,
+                q_idx: usize,
+                s_idx: usize,
+                group_size: usize,
+            },
+        }
         let names = &target.names;
-        let total_handles = n_attn * 2 + n_gdn * 3 + n_ple;
+        let total_handles =
+            n_attn * if kv_is_int8 { 4 } else { 2 } + n_attn * usize::from(qsa_long) * 2 + n_gdn * 3 + n_ple;
         let mut handle_specs: Vec<(&str, usize)> = Vec::with_capacity(total_handles);
-        let mut wire_sources: Vec<WireTensorSlice<'_>> = Vec::with_capacity(total_handles);
-        let mut mark_resident_only: Vec<&str> = Vec::with_capacity(n_gdn);
+        let mut descs: Vec<RestoreDesc<'_>> = Vec::with_capacity(total_handles);
+        let mut mark_resident_only: Vec<&str> = Vec::with_capacity(n_gdn + n_attn * 2);
 
         for ai in 0..n_attn {
-            let kw = view.layers_k[ai];
-            let vw = view.layers_v[ai];
-            handle_specs.push((names.attn[ai][0].as_str(), kw.count));
-            wire_sources.push(kw);
-            handle_specs.push((names.attn[ai][1].as_str(), vw.count));
-            wire_sources.push(vw);
+            for (which, w) in [(0usize, view.layers_k[ai]), (1usize, view.layers_v[ai])] {
+                if kv_is_int8 {
+                    let q_idx = handle_specs.len();
+                    handle_specs.push((names.attn_q[ai][which].as_str(), w.count));
+                    let s_idx = handle_specs.len();
+                    handle_specs.push((names.attn_scale[ai][which].as_str(), need_kv_scale_bytes));
+                    descs.push(RestoreDesc::KvInt8 {
+                        src: w,
+                        q_idx,
+                        s_idx,
+                        group_size: kv_group_size,
+                    });
+                } else {
+                    let dst_idx = handle_specs.len();
+                    handle_specs.push((names.attn[ai][which].as_str(), w.count * 4));
+                    descs.push(RestoreDesc::F32 { src: w, dst_idx });
+                }
+            }
+            if qsa_long {
+                match qsa_pooled_wire[ai] {
+                    Some(pw) => {
+                        let dst_idx = handle_specs.len();
+                        handle_specs.push((names.idx_pooled[ai].as_str(), pw.count * 4));
+                        descs.push(RestoreDesc::F32 { src: pw, dst_idx });
+                    }
+                    None => mark_resident_only.push(names.idx_pooled[ai].as_str()),
+                }
+                match qsa_tail_wire[ai] {
+                    Some(tw) => {
+                        let dst_idx = handle_specs.len();
+                        handle_specs.push((names.idx_tail[ai].as_str(), tw.count * 4));
+                        descs.push(RestoreDesc::F32 { src: tw, dst_idx });
+                    }
+                    None => mark_resident_only.push(names.idx_tail[ai].as_str()),
+                }
+            }
         }
         for gi in 0..n_gdn {
             let cw = gdn_conv_wire[gi];
             let sw = gdn_scan_wire[gi];
-            handle_specs.push((names.gdn[gi][0].as_str(), cw.count));
-            wire_sources.push(cw);
-            handle_specs.push((names.gdn[gi][1].as_str(), sw.count));
-            wire_sources.push(sw);
+            let c_idx = handle_specs.len();
+            handle_specs.push((names.gdn[gi][0].as_str(), cw.count * 4));
+            descs.push(RestoreDesc::F32 {
+                src: cw,
+                dst_idx: c_idx,
+            });
+            let s_idx = handle_specs.len();
+            handle_specs.push((names.gdn[gi][1].as_str(), sw.count * 4));
+            descs.push(RestoreDesc::F32 {
+                src: sw,
+                dst_idx: s_idx,
+            });
             if target.verify_layout.lazy_gdn_ring {
                 match gdn_ring_wire[gi] {
                     Some(rw) => {
-                        handle_specs.push((names.gdn_ring[gi].as_str(), rw.count));
-                        wire_sources.push(rw);
+                        let r_idx = handle_specs.len();
+                        handle_specs.push((names.gdn_ring[gi].as_str(), rw.count * 4));
+                        descs.push(RestoreDesc::F32 {
+                            src: rw,
+                            dst_idx: r_idx,
+                        });
                     }
                     None => mark_resident_only.push(names.gdn_ring[gi].as_str()),
                 }
@@ -3744,32 +3902,186 @@ impl Qwen4DflashRunner {
         }
         for pi in 0..n_ple {
             let pw = ple_wire[pi];
-            handle_specs.push((names.ple[pi].as_str(), pw.count));
-            wire_sources.push(pw);
+            let p_idx = handle_specs.len();
+            handle_specs.push((names.ple[pi].as_str(), pw.count * 4));
+            descs.push(RestoreDesc::F32 {
+                src: pw,
+                dst_idx: p_idx,
+            });
         }
 
+        let decode_f32_bytes = |w: WireTensorSlice<'_>, dst: &mut [u8]| {
+            debug_assert_eq!(dst.len(), w.count * 4);
+            if w.count == 0 {
+                return;
+            }
+            if (dst.as_ptr() as usize).is_multiple_of(4) {
+                // SAFETY: alignment verified above, `dst` is uniquely borrowed and holds `w.count * 4` bytes.
+                let f32_dst = unsafe {
+                    std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<f32>(), w.count)
+                };
+                decode_wire_floats_into_slice(w.src, f32_dst, w.fmt);
+            } else {
+                let mut tmp = vec![0.0f32; w.count];
+                decode_wire_floats_into_slice(w.src, &mut tmp, w.fmt);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        tmp.as_ptr().cast::<u8>(),
+                        dst.as_mut_ptr(),
+                        w.count * 4,
+                    );
+                }
+            }
+        };
+
+        let quantize_group = |grp: &[f32], q_out: &mut [u8], s_out: &mut [u8]| {
+            let amax = grp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let scale_f16 = half::f16::from_f32(amax * (1.0 / 127.0));
+            let safe_scale = scale_f16.to_f32().max(1.0e-30);
+            let inv_scale = 1.0 / safe_scale;
+            let sb = scale_f16.to_bits().to_le_bytes();
+            s_out[0] = sb[0];
+            s_out[1] = sb[1];
+            for (qo, &v) in q_out.iter_mut().zip(grp.iter()) {
+                // Match `Op::Activation(Activation::Round)` = round_ties_even on Metal/CPU/ROCm.
+                let q = (v * inv_scale).round_ties_even().clamp(-127.0, 127.0) as i8;
+                *qo = q as u8;
+            }
+        };
+
+        let quantize_kv_int8_bytes =
+            |w: WireTensorSlice<'_>, dst_q: &mut [u8], dst_scale: &mut [u8], group_size: usize| {
+                debug_assert_eq!(dst_q.len(), w.count);
+                debug_assert!(w.count.is_multiple_of(group_size));
+                debug_assert_eq!(dst_scale.len(), (w.count / group_size) * 2);
+                if w.count == 0 {
+                    return;
+                }
+                if w.fmt == SnapshotWireFormat::Q8
+                    && SESSION_SNAPSHOT_Q8_BLOCK.is_multiple_of(group_size)
+                    && group_size <= SESSION_SNAPSHOT_Q8_BLOCK
+                {
+                    let n_blocks = w.count.div_ceil(SESSION_SNAPSHOT_Q8_BLOCK);
+                    let scales_bytes_len = n_blocks * 4;
+                    assert_eq!(w.src.len(), scales_bytes_len + w.count);
+                    let (scales_raw, q_raw) = w.src.split_at(scales_bytes_len);
+                    let mut buf = [0.0f32; SESSION_SNAPSHOT_Q8_BLOCK];
+                    let mut group_cursor = 0usize;
+                    for (bi, q_in_blk) in q_raw.chunks(SESSION_SNAPSHOT_Q8_BLOCK).enumerate() {
+                        let s_off = bi * 4;
+                        let wire_scale = f32::from_le_bytes([
+                            scales_raw[s_off],
+                            scales_raw[s_off + 1],
+                            scales_raw[s_off + 2],
+                            scales_raw[s_off + 3],
+                        ]);
+                        let len = q_in_blk.len();
+                        for (d, &qb) in buf[..len].iter_mut().zip(q_in_blk.iter()) {
+                            *d = f32::from(qb as i8) * wire_scale;
+                        }
+                        let mut off = 0usize;
+                        while off < len {
+                            let end = off + group_size;
+                            let q_start = bi * SESSION_SNAPSHOT_Q8_BLOCK + off;
+                            let s_start = group_cursor * 2;
+                            quantize_group(
+                                &buf[off..end],
+                                &mut dst_q[q_start..q_start + group_size],
+                                &mut dst_scale[s_start..s_start + 2],
+                            );
+                            off = end;
+                            group_cursor += 1;
+                        }
+                    }
+                    return;
+                }
+                let mut tmp = vec![0.0f32; w.count];
+                decode_wire_floats_into_slice(w.src, &mut tmp, w.fmt);
+                for (gi, grp) in tmp.chunks_exact(group_size).enumerate() {
+                    let q_start = gi * group_size;
+                    let s_start = gi * 2;
+                    quantize_group(
+                        grp,
+                        &mut dst_q[q_start..q_start + group_size],
+                        &mut dst_scale[s_start..s_start + 2],
+                    );
+                }
+            };
+
         let tb = Instant::now();
-        let bound = target.verify.write_gpu_handles_f32_in_place(
+        let bound = target.verify.write_gpu_handles_bytes_in_place(
             &handle_specs,
             &mark_resident_only,
             &mut |dst_slices| {
-                let total_elems: usize = wire_sources.iter().map(|w| w.count).sum();
+                enum RestoreJob<'a> {
+                    F32(WireTensorSlice<'a>, &'a mut [u8]),
+                    KvInt8(WireTensorSlice<'a>, &'a mut [u8], &'a mut [u8], usize),
+                }
+                impl RestoreJob<'_> {
+                    fn weight(&self) -> usize {
+                        match self {
+                            RestoreJob::F32(w, _) => w.count,
+                            // Int8 quantization does decode + absmax + round per group.
+                            RestoreJob::KvInt8(w, _, _, _) => w.count.saturating_mul(2),
+                        }
+                    }
+                }
+                let mut ptr_slices: Vec<Option<(*mut u8, usize)>> = dst_slices
+                    .iter_mut()
+                    .map(|s| Some((s.as_mut_ptr(), s.len())))
+                    .collect();
+                let mut jobs: Vec<RestoreJob<'_>> = Vec::with_capacity(descs.len());
+                for d in &descs {
+                    match *d {
+                        RestoreDesc::F32 { src, dst_idx } => {
+                            if src.count == 0 {
+                                continue;
+                            }
+                            let (p, l) = ptr_slices[dst_idx]
+                                .take()
+                                .expect("unique handle slice per descriptor");
+                            // SAFETY: disjoint ranges guaranteed by `write_gpu_handles_bytes_in_place`.
+                            let sl = unsafe { std::slice::from_raw_parts_mut(p, l) };
+                            jobs.push(RestoreJob::F32(src, sl));
+                        }
+                        RestoreDesc::KvInt8 {
+                            src,
+                            q_idx,
+                            s_idx,
+                            group_size,
+                        } => {
+                            if src.count == 0 {
+                                continue;
+                            }
+                            let (qp, ql) = ptr_slices[q_idx]
+                                .take()
+                                .expect("unique q handle slice");
+                            let (sp, sl) = ptr_slices[s_idx]
+                                .take()
+                                .expect("unique scale handle slice");
+                            // SAFETY: disjoint ranges guaranteed by `write_gpu_handles_bytes_in_place`.
+                            let q_dst = unsafe { std::slice::from_raw_parts_mut(qp, ql) };
+                            let s_dst = unsafe { std::slice::from_raw_parts_mut(sp, sl) };
+                            jobs.push(RestoreJob::KvInt8(src, q_dst, s_dst, group_size));
+                        }
+                    }
+                }
+                let total_weight: usize = jobs.iter().map(RestoreJob::weight).sum();
                 let n_workers = std::thread::available_parallelism()
                     .map_or(4, |nw| nw.get())
                     .min(8);
-                if total_elems < 65_536 || wire_sources.len() <= 1 || n_workers <= 1 {
-                    for (w, dst) in wire_sources.iter().zip(dst_slices.iter_mut()) {
-                        decode_wire_floats_into_slice(w.src, dst, w.fmt);
+                if total_weight < 65_536 || jobs.len() <= 1 || n_workers <= 1 {
+                    for job in jobs {
+                        match job {
+                            RestoreJob::F32(w, dst) => decode_f32_bytes(w, dst),
+                            RestoreJob::KvInt8(w, q_dst, s_dst, gs) => {
+                                quantize_kv_int8_bytes(w, q_dst, s_dst, gs);
+                            }
+                        }
                     }
                 } else {
-                    let mut jobs: Vec<(WireTensorSlice<'_>, &mut [f32])> = wire_sources
-                        .iter()
-                        .copied()
-                        .zip(dst_slices.iter_mut().map(|sl| &mut **sl))
-                        .filter(|(w, _)| w.count > 0)
-                        .collect();
-                    jobs.sort_unstable_by(|a, b| b.0.count.cmp(&a.0.count));
-                    let mut buckets: Vec<(usize, Vec<(WireTensorSlice<'_>, &mut [f32])>)> =
+                    jobs.sort_unstable_by(|a, b| b.weight().cmp(&a.weight()));
+                    let mut buckets: Vec<(usize, Vec<RestoreJob<'_>>)> =
                         (0..n_workers).map(|_| (0usize, Vec::new())).collect();
                     for job in jobs {
                         let best = buckets
@@ -3777,7 +4089,7 @@ impl Qwen4DflashRunner {
                             .enumerate()
                             .min_by_key(|(_, (w, _))| *w)
                             .map_or(0, |(i, _)| i);
-                        buckets[best].0 += job.0.count;
+                        buckets[best].0 += job.weight();
                         buckets[best].1.push(job);
                     }
                     std::thread::scope(|inner| {
@@ -3786,8 +4098,13 @@ impl Qwen4DflashRunner {
                                 continue;
                             }
                             inner.spawn(move || {
-                                for (w, dst) in wjobs {
-                                    decode_wire_floats_into_slice(w.src, dst, w.fmt);
+                                for job in wjobs {
+                                    match job {
+                                        RestoreJob::F32(w, dst) => decode_f32_bytes(w, dst),
+                                        RestoreJob::KvInt8(w, q_dst, s_dst, gs) => {
+                                            quantize_kv_int8_bytes(w, q_dst, s_dst, gs);
+                                        }
+                                    }
                                 }
                             });
                         }
@@ -3822,6 +4139,7 @@ impl Qwen4DflashRunner {
             gdn_unflushed,
             true,
         );
+        target.active_verify_bucket = VerifyBucket::Base;
         target.kv_handles_bound = true;
         target.handles_bound = true;
         Ok(Some((bind_ms, src_is_ring)))
@@ -3838,10 +4156,7 @@ impl Qwen4DflashRunner {
         let n = view.tokens.len();
         let past_len = view.past_len;
 
-        if self.target.verify_layout.gpu_lowered_qsa_kv
-            || self.target.device == rlx_runtime::Device::Cpu
-            || !view.has_extra
-        {
+        if self.target.device == rlx_runtime::Device::Cpu || !view.has_extra {
             let snap = SessionSnapshot::from_wire_bytes(wire)?;
             if !self.restore_session(&snap) {
                 bail!("runner declined restored RLXQ4SN1 session snapshot");
@@ -3979,12 +4294,12 @@ impl Qwen4DflashRunner {
 
         if prof {
             eprintln!(
-                "[rlx-dflash-snap-prof] op=restore_wire mode={drafter_mode_label} src_ring={src_is_ring} dst_ring={} drafter_n_past={} total_ms={:.2} drafter_seed_ms={:.2} target_decode_bind_ms={:.2}",
+                "[rlx-dflash-snap-prof] op=restore_wire mode={drafter_mode_label} metal_direct=true kv_q8={} qsa_long={} src_ring={src_is_ring} dst_ring={} drafter_n_past={} total_ms={:.2} drafter_seed_ms={drafter_seed_ms:.2} target_decode_bind_ms={bind_ms:.2}",
+                self.target.verify_layout.kv_quant == KvQuantMode::Int8,
+                self.target.verify_layout.qsa_long_ctx,
                 self.target.verify_layout.lazy_gdn_ring,
                 self.drafter.n_past(),
                 t0.elapsed().as_secs_f64() * 1e3,
-                drafter_seed_ms,
-                bind_ms
             );
         }
         Ok((n, past_len))
@@ -4053,9 +4368,7 @@ impl Qwen4DflashRunner {
                     .recv_payload()
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let t_after = Instant::now();
-                let metal_res = if !target.verify_layout.gpu_lowered_qsa_kv
-                    && target.device != rlx_runtime::Device::Cpu
-                {
+                let metal_res = if target.device != rlx_runtime::Device::Cpu {
                     let view = SessionSnapshot::parse_wire_view(main_wire)?;
                     if view.has_extra {
                         Self::restore_target_wire_metal(target, &view)?.map(
@@ -4079,9 +4392,13 @@ impl Qwen4DflashRunner {
             bail!("drafter declined pre-seeded RLXQ4SN1 taps");
         };
         let main_bytes = main_wire.len();
+        let metal_direct = metal_res.is_some();
         let (n, past_len, bind_ms, src_is_ring) = match metal_res {
             Some(v) => v,
             None => {
+                if self.target.verify_layout.gpu_lowered_qsa_kv {
+                    bail!("gpu-resident restore_target_wire_metal declined gpu_lowered_qsa_kv snapshot");
+                }
                 let snap = SessionSnapshot::from_wire_bytes(main_wire)?;
                 let n = snap.tokens.len();
                 let past_len = snap.kv.past_len;
@@ -4094,7 +4411,9 @@ impl Qwen4DflashRunner {
         let after_xfer_ms = t_after.elapsed().as_secs_f64() * 1e3;
         if prof {
             eprintln!(
-                "[rlx-dflash-snap-prof] op=restore_wire_pipelined mode={drafter_mode_label} src_ring={src_is_ring} dst_ring={} drafter_n_past={} after_xfer_ms={after_xfer_ms:.2} total_ms={:.2} main_xfer_ms={main_xfer_ms:.2} drafter_seed_ms={drafter_seed_ms:.2} target_decode_bind_ms={bind_ms:.2}",
+                "[rlx-dflash-snap-prof] op=restore_wire_pipelined mode={drafter_mode_label} metal_direct={metal_direct} kv_q8={} qsa_long={} src_ring={src_is_ring} dst_ring={} drafter_n_past={} after_xfer_ms={after_xfer_ms:.2} total_ms={:.2} main_xfer_ms={main_xfer_ms:.2} drafter_seed_ms={drafter_seed_ms:.2} target_decode_bind_ms={bind_ms:.2}",
+                self.target.verify_layout.kv_quant == KvQuantMode::Int8,
+                self.target.verify_layout.qsa_long_ctx,
                 self.target.verify_layout.lazy_gdn_ring,
                 self.drafter.n_past(),
                 t0.elapsed().as_secs_f64() * 1e3,
