@@ -775,7 +775,7 @@ fn parse_qwen4_kv_quant(kv_bits: u32) -> Result<rlx_qwen4exp::attention::KvQuant
 #[cfg(feature = "qwen4exp")]
 pub fn open_qwen4exp_runner(
     spec: &EngineSpec,
-    tp_group: Option<&rlx_collectives::TpGroup>,
+    tp_group: Option<&rlx_collectives::tp::TpGroup>,
 ) -> Result<rlx_qwen4exp::runner::Qwen4ExpRunner> {
     use rlx_qwen4exp::config::Qwen4ExpConfig;
     use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
@@ -898,7 +898,7 @@ fn load_qwen4exp(spec: &EngineSpec, rdma_cfg: &crate::rdma::RdmaConfig) -> Resul
 pub fn load_qwen4exp_with_tp(
     spec: &EngineSpec,
     rdma_cfg: &crate::rdma::RdmaConfig,
-    tp: Option<(rlx_collectives::TpGroup, Arc<dyn rlx_driver::Transport>)>,
+    tp: Option<(rlx_collectives::tp::TpGroup, Arc<dyn rlx_driver::Transport>)>,
 ) -> Result<Arc<dyn Engine>> {
     #[cfg(not(feature = "qwen4exp"))]
     {

@@ -7,7 +7,7 @@
 //! collective microbenchmark for `rlx-openai`.
 
 use anyhow::{Context, Result, bail, ensure};
-use rlx_collectives::TpGroup;
+use rlx_collectives::tp::TpGroup;
 use rlx_driver::{ProcessGroup, ReduceKind, TcpTransport, Transport};
 use serde_json::json;
 use std::net::SocketAddr;
@@ -368,7 +368,7 @@ pub mod qwen4exp_lockstep {
     }
 
     impl TpQwen4ExpServeRunner {
-        pub fn new(inner: Qwen4ExpRunner, transport: Arc<Transport>, tp: TpGroup) -> Self {
+        pub fn new(inner: Qwen4ExpRunner, transport: Arc<dyn Transport>, tp: TpGroup) -> Self {
             Self {
                 inner,
                 transport,
