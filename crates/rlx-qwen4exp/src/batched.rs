@@ -397,12 +397,9 @@ pub fn build_qwen4exp_batched_decode_flow(
         ple_conv_slot,
     };
 
-    let mut flow = ModelFlow::new("qwen4exp_batched").with_profile(CompileProfile::llama32_prefill());
-    flow = if host_embed {
-        flow.input("inputs_embeds", Shape::new(&[1, b, hidden], f))
-    } else {
-        flow.input("input_ids", Shape::new(&[1, b], f))
-    };
+    let mut flow = ModelFlow::new("qwen4exp_batched")
+        .with_profile(CompileProfile::llama32_prefill())
+        .input("input_ids", Shape::new(&[1, b], f));
     flow = flow
         .input(ROPE_COS_INPUT, Shape::new(&[b, rope_width], f))
         .input(ROPE_SIN_INPUT, Shape::new(&[b, rope_width], f))
@@ -1344,10 +1341,9 @@ impl Qwen4BatchedRunner {
                 + self.names.gdn.len() * 2
                 + self.names.attn.len() * 2,
         );
+        inputs.push(("input_ids", &self.ids_buf));
         if self.host_embed {
             inputs.push(("inputs_embeds", &self.emb_buf));
-        } else {
-            inputs.push(("input_ids", &self.ids_buf));
         }
         inputs.push((ROPE_COS_INPUT, &self.cos_buf));
         inputs.push((ROPE_SIN_INPUT, &self.sin_buf));

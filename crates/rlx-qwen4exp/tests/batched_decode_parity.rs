@@ -73,14 +73,14 @@ fn assert_logits_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
     );
 }
 
-fn run_parity(device: Device, tol: f32) {
+fn run_parity(device: Device, host_embed: bool, tol: f32) {
     let c = cfg();
     let cap = 32;
     let max_batch = 6; // 4 active sequences -> 2 slots stay idle
 
     let mut w_pre = weights(&c);
     let mut w_dec = weights(&c);
-    let mut opts = RunnerOptions::new(device);
+    let mut opts = RunnerOptions::new(device).host_embed(host_embed);
     opts.cap = cap;
     let mut batched = Qwen4BatchedRunner::from_sources(
         c.clone(),
@@ -165,11 +165,22 @@ fn run_parity(device: Device, tol: f32) {
 
 #[test]
 fn test_batched_decode_parity_cpu() {
-    run_parity(Device::Cpu, 1e-4);
+    run_parity(Device::Cpu, false, 1e-4);
+}
+
+#[test]
+fn test_batched_decode_parity_cpu_host_embed() {
+    run_parity(Device::Cpu, true, 1e-4);
 }
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn test_batched_decode_parity_metal() {
-    run_parity(Device::Metal, 1e-4);
+    run_parity(Device::Metal, false, 1e-4);
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn test_batched_decode_parity_metal_host_embed() {
+    run_parity(Device::Metal, true, 1e-4);
 }
