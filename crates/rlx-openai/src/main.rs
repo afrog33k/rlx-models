@@ -17,6 +17,7 @@ mod adapters;
 mod load;
 mod push;
 mod rdma;
+mod tp;
 
 use anyhow::{Context, Result, bail};
 use load::{EngineSpec, enabled_engine_kinds};
@@ -95,6 +96,13 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --rdma-bench-mb N   MiB transferred per RDMA benchmark iteration (default 256).
   --dflash-worker HOST:PORT
                       Start standalone minimal-activation RLXDRAF1 DFlash2 worker server.
+  --tp-world N        Tensor-parallel world size (default 1).
+  --tp-rank R         Tensor-parallel rank (0 = HTTP coordinator, 1.. = worker).
+  --tp-peers CSV      Comma-separated HOST:PORT OOB addresses, one per rank.
+  --tp-shares CSV     Comma-separated work shares per rank (e.g. 0.62,0.38).
+  --tp-transport KIND Collective transport: rdma (default) or tcp.
+  --tp-allreduce-bench
+                      Run standalone multi-node AllReduce latency bench and print JSON.
 
 Shared flags may appear anywhere.
 
@@ -115,6 +123,8 @@ struct ParsedCli {
     rdma_bench_client: Option<String>,
     rdma_bench_mb: usize,
     dflash_worker: Option<String>,
+    tp: tp::TpConfig,
+    tp_allreduce_bench: bool,
     engines: Vec<EngineSpec>,
 }
 
@@ -129,6 +139,8 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
     let mut rdma_bench_client: Option<String> = None;
     let mut rdma_bench_mb: usize = 256;
     let mut dflash_worker: Option<String> = None;
+    let mut tp_cfg = tp::TpConfig::default();
+    let mut tp_allreduce_bench = false;
     let mut engines: Vec<EngineSpec> = Vec::new();
     let mut cur: Option<EngineSpec> = None;
 
@@ -484,6 +496,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                     .get(i)
                     .ok_or_else(|| anyhow::anyhow!("--rdma-device requires CSV"))?;
                 rdma_cfg.devices = rdma::parse_device_csv(raw);
+                tp_cfg.rdma_device = rdma_cfg.devices.first().cloned();
             }
             "--rdma-qp-type" => {
                 i += 1;
@@ -491,6 +504,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                     .get(i)
                     .ok_or_else(|| anyhow::anyhow!("--rdma-qp-type requires auto|rc|uc"))?;
                 rdma_cfg.qp_mode = rdma::RdmaQpMode::parse(raw)?;
+                tp_cfg.rdma_qp_type = raw.trim().to_ascii_lowercase();
             }
             "--rdma-gid-index" => {
                 i += 1;
@@ -498,6 +512,9 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                     .get(i)
                     .ok_or_else(|| anyhow::anyhow!("--rdma-gid-index requires N"))?;
                 rdma_cfg.gid_indices = rdma::parse_gid_csv(raw)?;
+                if let Some(&gid) = rdma_cfg.gid_indices.first() {
+                    tp_cfg.rdma_gid_index = gid as u32;
+                }
             }
             "--require-rdma" => {
                 rdma_cfg.require_rdma = true;
@@ -538,6 +555,63 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                         .context("--dflash-worker requires HOST:PORT")?,
                 );
             }
+            "--tp-world" => {
+                i += 1;
+                tp_cfg.world = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--tp-world requires N"))?
+                    .parse()
+                    .context("--tp-world")?;
+            }
+            "--tp-rank" => {
+                i += 1;
+                tp_cfg.rank = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--tp-rank requires R"))?
+                    .parse()
+                    .context("--tp-rank")?;
+            }
+            "--tp-peers" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--tp-peers requires CSV"))?;
+                tp_cfg.peers = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        s.parse::<std::net::SocketAddr>()
+                            .with_context(|| format!("invalid --tp-peers address {s:?}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+            }
+            "--tp-shares" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--tp-shares requires CSV"))?;
+                let parsed = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        s.parse::<f64>()
+                            .with_context(|| format!("invalid --tp-shares float {s:?}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                tp_cfg.shares = Some(parsed);
+            }
+            "--tp-transport" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--tp-transport requires tcp|rdma"))?;
+                tp_cfg.transport = tp::TpTransportKind::parse(raw)?;
+            }
+            "--tp-allreduce-bench" => {
+                tp_allreduce_bench = true;
+            }
             other => bail!("unknown arg {other} (see --help)"),
         }
         i += 1;
@@ -551,6 +625,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
         && rdma_bench_server.is_none()
         && rdma_bench_client.is_none()
         && dflash_worker.is_none()
+        && !tp_allreduce_bench
     {
         bail!("pass at least one `--engine KIND --weights PATH` (see --help)");
     }
@@ -565,6 +640,8 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
         rdma_bench_client,
         rdma_bench_mb,
         dflash_worker,
+        tp: tp_cfg,
+        tp_allreduce_bench,
         engines,
     })
 }
@@ -618,16 +695,44 @@ async fn async_main() -> Result<()> {
         }
     }
 
+    if cli.tp_allreduce_bench {
+        return tp::run_tp_allreduce_bench(&cli.tp);
+    }
+
     let mut registry = RegistryBackend::new();
     let mut engine_map: HashMap<String, Arc<dyn Engine>> = HashMap::new();
     let mut default_model = String::new();
-    for spec in &cli.engines {
-        let engine = load::load_engine_with_rdma(spec, &cli.rdma)?;
-        if default_model.is_empty() {
-            default_model = spec.model_id.clone();
+    if cli.tp.world > 1 {
+        if cli.engines.len() != 1 || cli.engines[0].kind != "qwen4exp" {
+            bail!("--tp-world > 1 requires exactly one --engine qwen4exp spec");
         }
+        let (tp_group, tp_transport) = tp::build_tp_group(&cli.tp)?;
+        if cli.tp.rank > 0 {
+            #[cfg(not(feature = "qwen4exp"))]
+            {
+                let _ = (tp_group, tp_transport);
+                bail!("--tp-world > 1 requires --features qwen4exp");
+            }
+            #[cfg(feature = "qwen4exp")]
+            {
+                let runner = load::open_qwen4exp_runner(&cli.engines[0], Some(&tp_group))?;
+                return tp::run_tp_qwen4exp_worker(runner, tp_transport, tp_group);
+            }
+        }
+        let spec = &cli.engines[0];
+        let engine = load::load_qwen4exp_with_tp(spec, &cli.rdma, Some((tp_group, tp_transport)))?;
+        default_model = spec.model_id.clone();
         engine_map.insert(spec.model_id.clone(), Arc::clone(&engine));
         registry = registry.register(engine);
+    } else {
+        for spec in &cli.engines {
+            let engine = load::load_engine_with_rdma(spec, &cli.rdma)?;
+            if default_model.is_empty() {
+                default_model = spec.model_id.clone();
+            }
+            engine_map.insert(spec.model_id.clone(), Arc::clone(&engine));
+            registry = registry.register(engine);
+        }
     }
     let cards = registry.model_cards();
     eprintln!(

@@ -771,11 +771,138 @@ fn parse_qwen4_kv_quant(kv_bits: u32) -> Result<rlx_qwen4exp::attention::KvQuant
     }
 }
 
+/// Opens a standalone [`Qwen4ExpRunner`], entering `TpScope` when `tp_group` is supplied.
+#[cfg(feature = "qwen4exp")]
+pub fn open_qwen4exp_runner(
+    spec: &EngineSpec,
+    tp_group: Option<&rlx_collectives::TpGroup>,
+) -> Result<rlx_qwen4exp::runner::Qwen4ExpRunner> {
+    use rlx_qwen4exp::config::Qwen4ExpConfig;
+    use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
+
+    if spec.weights.as_os_str().is_empty() {
+        bail!("--engine qwen4exp requires --weights PATH");
+    }
+    if spec.continuous || spec.fused {
+        bail!(
+            "--engine qwen4exp does not support --continuous-batching or --fused \
+             (Qwen4ExpRunner has no session export/restore)"
+        );
+    }
+    let device = parse_device(&spec.device)?;
+    let kv_quant = parse_qwen4_kv_quant(spec.kv_bits)?;
+    let mut opts = RunnerOptions::new(device).kv_quant(kv_quant);
+    if let Some(ref table) = spec.ple_table {
+        opts = opts.ple_table(table);
+    }
+    if spec.ple_ram {
+        opts = opts.ple_ram_resident(true);
+    }
+    if spec.host_embed || spec.mmproj.is_some() {
+        if spec.mmproj.is_some() && !spec.host_embed {
+            eprintln!("[rlx-openai] --mmproj enables --host-embed automatically");
+        }
+        opts = opts.host_embed(true);
+    }
+    if spec.prefill_only {
+        opts = opts.prefill_only(true);
+        opts.scan = Some(rlx_qwen4exp::runner::scan_state_for(device));
+    } else if spec.single_sequence {
+        opts = opts.single_sequence();
+    } else {
+        opts.scan = Some(rlx_qwen4exp::ScanState::Portable);
+    }
+    if let Some(chunk) = spec.prefill_chunk {
+        opts = opts.prefill_chunk(chunk);
+    }
+    if let Some(cap) = spec.cap {
+        opts.cap = cap;
+    }
+    let qsa_long_ctx = if spec.qsa_long_ctx {
+        true
+    } else if spec.cap.is_some() {
+        let cfg = Qwen4ExpConfig::from_gguf_path(&spec.weights)
+            .with_context(|| format!("qwen4exp: reading metadata from {:?}", spec.weights))?;
+        let auto = resolve_qwen4_qsa_long_ctx(
+            false,
+            spec.cap,
+            spec.prefill_chunk,
+            spec.dflash.is_some() || spec.dflash_remote.is_some(),
+            cfg.indexer_budget,
+            cfg.indexer_compress_ratio,
+        );
+        if auto {
+            eprintln!(
+                "[rlx-openai] {}: auto-enabling --qsa-long-ctx for cap={} (indexer_budget={})",
+                spec.model_id,
+                spec.cap.unwrap_or(0),
+                cfg.indexer_budget
+            );
+        }
+        auto
+    } else {
+        false
+    };
+    opts = opts.qsa_long_ctx(qsa_long_ctx);
+    if let Some(m) = spec.short_prefill_max {
+        opts = opts.short_prefill_max(m);
+    }
+    if let Some(w) = spec.dflash_tap_window {
+        opts = opts.tap_window(w);
+    }
+    if spec.dflash_tap_layers.is_some() || spec.dflash_taps_from.is_some() {
+        let cfg = Qwen4ExpConfig::from_gguf_path(&spec.weights)
+            .with_context(|| format!("qwen4exp: reading metadata from {:?}", spec.weights))?;
+        let tap_shift: usize = std::env::var("RLX_DFLASH_TAP_SHIFT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let capture_layers = resolve_qwen4_dflash_tap_layers(
+            spec.dflash_tap_layers.as_deref(),
+            spec.dflash_taps_from.as_deref(),
+            cfg.num_hidden_layers,
+            tap_shift,
+        )?;
+        if !capture_layers.is_empty() {
+            eprintln!(
+                "[rlx-openai] {}: target-only DFlash2 tap capture layers={capture_layers:?} (tap_shift={tap_shift}, window={})",
+                spec.model_id, opts.tap_window
+            );
+            opts = opts.tap_layers(capture_layers);
+        }
+    }
+    eprintln!(
+        "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}, single_sequence={}, prefill_only={}, tap_layers={:?}, tap_window={}, tp_world={}) as {}",
+        spec.weights.display(),
+        opts.cap,
+        opts.prefill_chunk,
+        opts.qsa_long_ctx,
+        opts.ple_ram_resident,
+        opts.host_embed,
+        spec.single_sequence,
+        spec.prefill_only,
+        opts.tap_layers,
+        opts.tap_window,
+        tp_group.map_or(1, |g| g.world()),
+        spec.model_id
+    );
+    let _tp_scope = tp_group.map(rlx_qwen4exp::TpScope::enter);
+    Qwen4ExpRunner::open(&spec.weights, opts).context("opening Qwen4ExpRunner")
+}
+
 /// Qwen4Exp (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`) from a GGUF file or first split shard.
 fn load_qwen4exp(spec: &EngineSpec, rdma_cfg: &crate::rdma::RdmaConfig) -> Result<Arc<dyn Engine>> {
+    load_qwen4exp_with_tp(spec, rdma_cfg, None)
+}
+
+pub fn load_qwen4exp_with_tp(
+    spec: &EngineSpec,
+    rdma_cfg: &crate::rdma::RdmaConfig,
+    tp: Option<(rlx_collectives::TpGroup, Arc<dyn rlx_driver::Transport>)>,
+) -> Result<Arc<dyn Engine>> {
     #[cfg(not(feature = "qwen4exp"))]
     {
-        let _ = (spec, rdma_cfg);
+        let _ = (spec, rdma_cfg, tp);
         bail!("rebuild with --features qwen4exp for --engine qwen4exp");
     }
     #[cfg(feature = "qwen4exp")]
@@ -786,8 +913,44 @@ fn load_qwen4exp(spec: &EngineSpec, rdma_cfg: &crate::rdma::RdmaConfig) -> Resul
         };
         use rlx_qwen4exp::config::Qwen4ExpConfig;
         use rlx_qwen4exp::dflash::Qwen4DflashRunner;
-        use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
+        use rlx_qwen4exp::runner::RunnerOptions;
         use rlx_qwen4exp::vision::VisionEncoder;
+
+        if tp.is_some()
+            && (spec.dflash_remote.is_some() || spec.dflash.is_some() || spec.mmproj.is_some())
+        {
+            bail!("--tp-world > 1 currently supports text --engine qwen4exp without --dflash/--mmproj");
+        }
+        if let Some((tp_group, tp_transport)) = tp {
+            let (tokenizer, mut chat_template) = load_tokenizer_and_template(spec)?;
+            if chat_template.is_none() {
+                chat_template = fallback_chat_template();
+                if chat_template.is_some() {
+                    eprintln!(
+                        "[rlx-openai] {}: using built-in Qwen4 chat template",
+                        spec.model_id
+                    );
+                }
+            }
+            let runner = open_qwen4exp_runner(spec, Some(&tp_group))?;
+            let mut eos_ids = spec.eos_ids();
+            if eos_ids.is_empty() {
+                eos_ids = default_eos_ids_for_cfg(runner.config());
+            }
+            let engine = SingleEngine::new(
+                Box::new(crate::tp::TpQwen4ExpServeRunner::new(
+                    runner,
+                    tp_transport,
+                    tp_group,
+                )),
+                tokenizer,
+                chat_template,
+                eos_ids,
+                spec.model_id.clone(),
+            )
+            .with_default_thinking_none(true);
+            return Ok(Arc::new(engine));
+        }
 
         if spec.continuous || spec.fused {
             bail!(
@@ -974,48 +1137,7 @@ fn load_qwen4exp(spec: &EngineSpec, rdma_cfg: &crate::rdma::RdmaConfig) -> Resul
         if spec.tap_export_dir.is_some() {
             bail!("--tap-export-dir requires --dflash DIR on --engine qwen4exp");
         }
-        if let Some(m) = spec.short_prefill_max {
-            opts = opts.short_prefill_max(m);
-        }
-        if let Some(w) = spec.dflash_tap_window {
-            opts = opts.tap_window(w);
-        }
-        if spec.dflash_tap_layers.is_some() || spec.dflash_taps_from.is_some() {
-            let cfg = Qwen4ExpConfig::from_gguf_path(&spec.weights)
-                .with_context(|| format!("qwen4exp: reading metadata from {:?}", spec.weights))?;
-            let tap_shift: usize = std::env::var("RLX_DFLASH_TAP_SHIFT")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1);
-            let capture_layers = resolve_qwen4_dflash_tap_layers(
-                spec.dflash_tap_layers.as_deref(),
-                spec.dflash_taps_from.as_deref(),
-                cfg.num_hidden_layers,
-                tap_shift,
-            )?;
-            if !capture_layers.is_empty() {
-                eprintln!(
-                    "[rlx-openai] {}: target-only DFlash2 tap capture layers={capture_layers:?} (tap_shift={tap_shift}, window={})",
-                    spec.model_id, opts.tap_window
-                );
-                opts = opts.tap_layers(capture_layers);
-            }
-        }
-        eprintln!(
-            "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}, single_sequence={}, prefill_only={}, tap_layers={:?}, tap_window={}) as {}",
-            spec.weights.display(),
-            opts.cap,
-            opts.prefill_chunk,
-            opts.qsa_long_ctx,
-            opts.ple_ram_resident,
-            opts.host_embed,
-            spec.single_sequence,
-            spec.prefill_only,
-            opts.tap_layers,
-            opts.tap_window,
-            spec.model_id
-        );
-        let runner = Qwen4ExpRunner::open(&spec.weights, opts).context("opening Qwen4ExpRunner")?;
+        let runner = open_qwen4exp_runner(spec, None)?;
         let mut eos_ids = spec.eos_ids();
         if eos_ids.is_empty() {
             eos_ids = default_eos_ids_for_cfg(runner.config());
