@@ -2154,7 +2154,10 @@ pub fn serve_rlxsnap_connection<S: Read + Write + Send>(
                                 if !rx.drained {
                                     let _ = rx.recv_payload();
                                 }
-                                if let Some(io_err) = rx.recv_err.take() {
+                                let main_chunks = rx.main_chunks;
+                                let recv_err = rx.recv_err.take();
+                                drop(rx);
+                                if let Some(io_err) = recv_err {
                                     fatal_io_err = Some(io_err);
                                     DirectSnapAck {
                                         status: 1,
@@ -2177,7 +2180,7 @@ pub fn serve_rlxsnap_connection<S: Read + Write + Send>(
                                             "pipelined": true,
                                             "protocol": "rlxsnap2",
                                             "session_id": session_id,
-                                            "total_chunks": total_chunks + rx.main_chunks,
+                                            "total_chunks": total_chunks + main_chunks,
                                         })
                                         .to_string(),
                                     }
