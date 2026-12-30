@@ -135,7 +135,7 @@ pub fn build_relay_layer_graph(
     let rdh = cfg.retrieval_head_dim;
     let eps = cfg.rms_norm_eps;
 
-    let mut g = Graph::new();
+    let mut g = Graph::new(format!("relay_layer_{layer}"));
     let hidden = g.input("hidden_states", Shape::new(&[seq_len, h], DType::F32));
 
     let mut param_names = Vec::new();

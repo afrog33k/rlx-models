@@ -71,7 +71,7 @@ impl TrainedBankEncoder {
         let dh = self.head_dim;
         let kv_dim = kvh * dh;
 
-        let mut g = Graph::new();
+        let mut g = Graph::new("relay_bank_encoder");
         let hidden = g.input("chunk_hidden", Shape::new(&[chunk_len, h], DType::F32));
         let k_proj_w = g.param(&retrieval_k_proj_name(self.layer_idx), Shape::new(&[kv_dim, h], DType::F32));
         let k_norm_w = g.param(&retrieval_k_norm_name(self.layer_idx), Shape::new(&[dh], DType::F32));
