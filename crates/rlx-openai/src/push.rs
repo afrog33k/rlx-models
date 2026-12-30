@@ -45,6 +45,10 @@ pub const RLXSNAP2_KIND_CHUNK: u8 = 0x01;
 pub const RLXSNAP2_KIND_END_OF_SESSION: u8 = 0x02;
 /// `RLXSNAP2` header flag: sender skipped FNV-1a checksum (TCP/TB4 hardware CRC protects wire).
 pub const RLXSNAP2_FLAG_NO_CSUM: u8 = 1 << 0;
+/// `RLXSNAP2` header flag: this frame set carries `dflash.taps` pre-seed and is
+/// immediately followed on the same connection by the main session frame set.
+pub const RLXSNAP2_FLAG_TAPS_PRESEED: u8 = 1 << 1;
+const RLXSNAP2_KNOWN_FLAGS: u8 = RLXSNAP2_FLAG_NO_CSUM | RLXSNAP2_FLAG_TAPS_PRESEED;
 pub const DEFAULT_TCP_SOCKBUF_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_STREAM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
@@ -491,14 +495,14 @@ fn encode_rlxsnap2_header(
     hdr
 }
 
-pub fn write_chunk_frame_with_flags<W: Write>(
+fn write_chunk_frame_raw_flags<W: Write>(
     w: &mut W,
     model_id: &str,
     session_id: u64,
     chunk_idx: u32,
     total_chunks: u32,
     payload: &[u8],
-    no_csum: bool,
+    flags: u8,
 ) -> io::Result<u64> {
     let mbytes = model_id.as_bytes();
     if mbytes.is_empty() || mbytes.len() > MAX_MODEL_ID_BYTES {
@@ -522,7 +526,7 @@ pub fn write_chunk_frame_with_flags<W: Write>(
             ),
         ));
     }
-    let flags = if no_csum { RLXSNAP2_FLAG_NO_CSUM } else { 0 };
+    let no_csum = (flags & RLXSNAP2_FLAG_NO_CSUM) != 0;
     let csum = if no_csum { 0 } else { fnv1a_64(payload) };
     let hdr = encode_rlxsnap2_header(
         RLXSNAP2_KIND_CHUNK,
@@ -571,6 +575,27 @@ pub fn write_chunk_frame_with_flags<W: Write>(
     Ok(csum)
 }
 
+pub fn write_chunk_frame_with_flags<W: Write>(
+    w: &mut W,
+    model_id: &str,
+    session_id: u64,
+    chunk_idx: u32,
+    total_chunks: u32,
+    payload: &[u8],
+    no_csum: bool,
+) -> io::Result<u64> {
+    let flags = if no_csum { RLXSNAP2_FLAG_NO_CSUM } else { 0 };
+    write_chunk_frame_raw_flags(
+        w,
+        model_id,
+        session_id,
+        chunk_idx,
+        total_chunks,
+        payload,
+        flags,
+    )
+}
+
 pub fn write_chunk_frame<W: Write>(
     w: &mut W,
     model_id: &str,
@@ -590,14 +615,14 @@ pub fn write_chunk_frame<W: Write>(
     )
 }
 
-pub fn write_end_of_session_frame_with_flags<W: Write>(
+fn write_end_of_session_frame_raw_flags<W: Write>(
     w: &mut W,
     model_id: &str,
     session_id: u64,
     total_chunks: u32,
     total_bytes: u64,
     session_checksum: u64,
-    no_csum: bool,
+    flags: u8,
 ) -> io::Result<()> {
     let mbytes = model_id.as_bytes();
     if mbytes.is_empty() || mbytes.len() > MAX_MODEL_ID_BYTES {
@@ -618,7 +643,6 @@ pub fn write_end_of_session_frame_with_flags<W: Write>(
             format!("RLXSNAP2 total_bytes {total_bytes} exceeds cap {MAX_SNAPSHOT_BYTES}"),
         ));
     }
-    let flags = if no_csum { RLXSNAP2_FLAG_NO_CSUM } else { 0 };
     let hdr = encode_rlxsnap2_header(
         RLXSNAP2_KIND_END_OF_SESSION,
         flags,
@@ -631,6 +655,27 @@ pub fn write_end_of_session_frame_with_flags<W: Write>(
     );
     w.write_all(&hdr)?;
     w.flush()
+}
+
+pub fn write_end_of_session_frame_with_flags<W: Write>(
+    w: &mut W,
+    model_id: &str,
+    session_id: u64,
+    total_chunks: u32,
+    total_bytes: u64,
+    session_checksum: u64,
+    no_csum: bool,
+) -> io::Result<()> {
+    let flags = if no_csum { RLXSNAP2_FLAG_NO_CSUM } else { 0 };
+    write_end_of_session_frame_raw_flags(
+        w,
+        model_id,
+        session_id,
+        total_chunks,
+        total_bytes,
+        session_checksum,
+        flags,
+    )
 }
 
 pub fn write_end_of_session_frame<W: Write>(
@@ -666,7 +711,7 @@ pub fn read_chunk_frame_after_magic<R: Read>(r: &mut R) -> io::Result<DirectChun
         }
     };
     let flags = fixed[1];
-    if flags & !RLXSNAP2_FLAG_NO_CSUM != 0 {
+    if flags & !RLXSNAP2_KNOWN_FLAGS != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported RLXSNAP2 header flags 0x{flags:02x}"),
@@ -779,6 +824,7 @@ pub struct ChunkedSnapshotSender<W: Write> {
     total_bytes: u64,
     running_checksum: u64,
     no_csum: bool,
+    taps_preseed: bool,
 }
 
 impl<W: Write> ChunkedSnapshotSender<W> {
@@ -812,6 +858,7 @@ impl<W: Write> ChunkedSnapshotSender<W> {
             total_bytes: 0,
             running_checksum: FNV1A_64_OFFSET_BASIS,
             no_csum: false,
+            taps_preseed: false,
         })
     }
 
@@ -821,6 +868,22 @@ impl<W: Write> ChunkedSnapshotSender<W> {
             self.running_checksum = 0;
         }
         self
+    }
+
+    pub fn with_taps_preseed(mut self, taps_preseed: bool) -> Self {
+        self.taps_preseed = taps_preseed;
+        self
+    }
+
+    fn flags(&self) -> u8 {
+        let mut f = 0u8;
+        if self.no_csum {
+            f |= RLXSNAP2_FLAG_NO_CSUM;
+        }
+        if self.taps_preseed {
+            f |= RLXSNAP2_FLAG_TAPS_PRESEED;
+        }
+        f
     }
 
     pub fn send_chunk(&mut self, payload: &[u8]) -> io::Result<u64> {
@@ -851,14 +914,15 @@ impl<W: Write> ChunkedSnapshotSender<W> {
                 format!("RLXSNAP2 total session size {next_total} exceeds cap {MAX_SNAPSHOT_BYTES}"),
             ));
         }
-        let csum = write_chunk_frame_with_flags(
+        let flags = self.flags();
+        let csum = write_chunk_frame_raw_flags(
             &mut self.writer,
             &self.model_id,
             self.session_id,
             self.next_chunk_idx,
             self.total_chunks_hint,
             payload,
-            self.no_csum,
+            flags,
         )?;
         if !self.no_csum {
             self.running_checksum = fnv1a_64_update(self.running_checksum, payload);
@@ -891,14 +955,15 @@ impl<W: Write> ChunkedSnapshotSender<W> {
                 ),
             ));
         }
-        write_end_of_session_frame_with_flags(
+        let flags = self.flags();
+        write_end_of_session_frame_raw_flags(
             &mut self.writer,
             &self.model_id,
             self.session_id,
             self.next_chunk_idx,
             self.total_bytes,
             self.running_checksum,
-            self.no_csum,
+            flags,
         )?;
         Ok((self.writer, self.next_chunk_idx, self.running_checksum))
     }
@@ -950,7 +1015,7 @@ impl ChunkedSnapshotReceiver {
         frame: DirectChunkFrame,
     ) -> io::Result<Option<DirectStreamSession>> {
         let hdr = frame.header;
-        if hdr.flags & !RLXSNAP2_FLAG_NO_CSUM != 0 {
+        if hdr.flags & !RLXSNAP2_KNOWN_FLAGS != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported RLXSNAP2 header flags 0x{:02x}", hdr.flags),
@@ -1160,12 +1225,12 @@ impl ChunkedSnapshotReceiver {
 
     /// Zero-copy streaming receive directly into a caller-owned reusable `out` buffer
     /// (avoids per-chunk `Vec<u8>` allocs and `extend_from_slice` copies).
-    /// Returns `(model_id, session_id, total_chunks, checksum, total_bytes)`.
-    pub fn receive_from_into<R: Read>(
+    /// Returns `(model_id, session_id, total_chunks, checksum, total_bytes, flags)`.
+    pub fn receive_from_into_with_flags<R: Read>(
         r: &mut R,
         first_magic_consumed: bool,
         out: &mut Vec<u8>,
-    ) -> io::Result<(String, u64, u32, u64, usize)> {
+    ) -> io::Result<(String, u64, u32, u64, usize, u8)> {
         let mut first = first_magic_consumed;
         let mut started = false;
         let mut model_id = String::new();
@@ -1174,6 +1239,7 @@ impl ChunkedSnapshotReceiver {
         let mut next_chunk_idx = 0u32;
         let mut running_checksum = FNV1A_64_OFFSET_BASIS;
         let mut pos = 0usize;
+        let mut session_flags = 0u8;
         let mut mbuf = Vec::with_capacity(64);
         loop {
             if first {
@@ -1201,13 +1267,14 @@ impl ChunkedSnapshotReceiver {
                 }
             };
             let flags = fixed[1];
-            if flags & !RLXSNAP2_FLAG_NO_CSUM != 0 {
+            if flags & !RLXSNAP2_KNOWN_FLAGS != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unsupported RLXSNAP2 header flags 0x{flags:02x}"),
                 ));
             }
             let no_csum = (flags & RLXSNAP2_FLAG_NO_CSUM) != 0;
+            session_flags |= flags;
             let mlen = u16::from_le_bytes([fixed[2], fixed[3]]) as usize;
             if mlen == 0 || mlen > MAX_MODEL_ID_BYTES {
                 return Err(io::Error::new(
@@ -1328,10 +1395,30 @@ impl ChunkedSnapshotReceiver {
                         ));
                     }
                     let csum_out = if no_csum { 0 } else { running_checksum };
-                    return Ok((model_id, session_id, next_chunk_idx, csum_out, pos));
+                    return Ok((
+                        model_id,
+                        session_id,
+                        next_chunk_idx,
+                        csum_out,
+                        pos,
+                        session_flags,
+                    ));
                 }
             }
         }
+    }
+
+    /// Zero-copy streaming receive directly into a caller-owned reusable `out` buffer
+    /// (avoids per-chunk `Vec<u8>` allocs and `extend_from_slice` copies).
+    /// Returns `(model_id, session_id, total_chunks, checksum, total_bytes)`.
+    pub fn receive_from_into<R: Read>(
+        r: &mut R,
+        first_magic_consumed: bool,
+        out: &mut Vec<u8>,
+    ) -> io::Result<(String, u64, u32, u64, usize)> {
+        let (mid, sid, chunks, csum, n, _flags) =
+            Self::receive_from_into_with_flags(r, first_magic_consumed, out)?;
+        Ok((mid, sid, chunks, csum, n))
     }
 
     pub fn receive_from_after_first_magic<R: Read>(r: &mut R) -> io::Result<DirectStreamSession> {
@@ -1601,6 +1688,101 @@ impl PushServerState {
         self.checkin_pooled_stream(host_port, stream);
         Ok((ack, session_id, sent_chunks, csum))
     }
+
+    /// Pipelined `RLXSNAP2` push over persistent TCP: sends `taps_wire` first with
+    /// `RLXSNAP2_FLAG_TAPS_PRESEED`, immediately flushes so the receiver starts
+    /// `seed_drafter_taps` on GPU, then exports and sends the main session payload
+    /// on the same keep-alive socket.
+    #[allow(clippy::too_many_arguments)]
+    fn push_rlxsnap2_pipelined(
+        &self,
+        host_port: &str,
+        remote_model: &str,
+        taps_wire: &[u8],
+        eng: &Arc<dyn Engine>,
+        fmt: SnapshotWireFormat,
+        main_buf: &mut Vec<u8>,
+        session_id_opt: Option<u64>,
+        chunk_bytes: usize,
+    ) -> Result<(DirectSnapAck, u64, u32, usize, f64, u64)> {
+        if chunk_bytes == 0 || chunk_bytes > MAX_CHUNK_PAYLOAD_BYTES {
+            bail!("invalid chunk_bytes {chunk_bytes}; expected 1..={MAX_CHUNK_PAYLOAD_BYTES}");
+        }
+        let session_id = match session_id_opt {
+            Some(sid) if sid > 0 => sid,
+            _ => self.next_session_id.fetch_add(1, Ordering::Relaxed),
+        };
+        let taps_chunks = if taps_wire.is_empty() {
+            0u32
+        } else {
+            u32::try_from(taps_wire.len().div_ceil(chunk_bytes))
+                .context("RLXSNAP2 taps chunk count overflows u32")?
+        };
+        let no_csum = snap_skip_csum_default();
+        let mut stream = if let Some(cached) = self.pop_pooled_stream(host_port)
+            && let Ok(mut ts) =
+                ChunkedSnapshotSender::new(cached, remote_model, session_id, taps_chunks)
+                    .map(|s| s.with_no_csum(no_csum).with_taps_preseed(true))
+            && ts.send_sliced(taps_wire, chunk_bytes).is_ok()
+            && let Ok((s, _, _)) = ts.finish()
+        {
+            s
+        } else {
+            let fresh = Self::connect_tuned_stream(host_port, "rlxsnap2")?;
+            let mut ts = ChunkedSnapshotSender::new(fresh, remote_model, session_id, taps_chunks)
+                .with_context(|| format!("init RLXSNAP2 taps sender to {host_port}"))?
+                .with_no_csum(no_csum)
+                .with_taps_preseed(true);
+            ts.send_sliced(taps_wire, chunk_bytes)
+                .with_context(|| format!("streaming RLXSNAP2 taps chunks to {host_port}"))?;
+            let (s, _, _) = ts
+                .finish()
+                .with_context(|| format!("sending RLXSNAP2 taps END_OF_SESSION to {host_port}"))?;
+            s
+        };
+
+        let t_exp2 = Instant::now();
+        let main_len = match eng.export_session_wire_without_taps_into(fmt, main_buf) {
+            Ok(n) => n,
+            Err(e) => {
+                // Keep socket framed if export fails after taps frame was already flushed.
+                if let Ok(ms) = ChunkedSnapshotSender::new(&mut stream, remote_model, session_id, 0)
+                    .map(|s| s.with_no_csum(no_csum))
+                {
+                    let _ = ms.finish();
+                    let _ = read_snap_ack(&mut stream);
+                }
+                bail!("export_session_wire_without_taps_into failed: {e:#}");
+            }
+        };
+        let exp2_ms = t_exp2.elapsed().as_secs_f64() * 1e3;
+        let main_wire = &main_buf[..main_len];
+        let main_chunks = if main_wire.is_empty() {
+            0u32
+        } else {
+            u32::try_from(main_wire.len().div_ceil(chunk_bytes))
+                .context("RLXSNAP2 main chunk count overflows u32")?
+        };
+        let mut ms = ChunkedSnapshotSender::new(stream, remote_model, session_id, main_chunks)
+            .with_context(|| format!("init RLXSNAP2 main sender to {host_port}"))?
+            .with_no_csum(no_csum);
+        ms.send_sliced(main_wire, chunk_bytes)
+            .with_context(|| format!("streaming RLXSNAP2 main chunks to {host_port}"))?;
+        let (mut stream, sent_main_chunks, csum) = ms
+            .finish()
+            .with_context(|| format!("sending RLXSNAP2 main END_OF_SESSION to {host_port}"))?;
+        let ack = read_snap_ack(&mut stream)
+            .with_context(|| format!("reading RLXACK01 from {host_port}"))?;
+        self.checkin_pooled_stream(host_port, stream);
+        Ok((
+            ack,
+            session_id,
+            taps_chunks + sent_main_chunks,
+            main_len,
+            exp2_ms,
+            csum,
+        ))
+    }
 }
 
 fn push_http_once(host_port: &str, path_and_query: &str, wire: &[u8]) -> Result<(u16, String)> {
@@ -1738,12 +1920,37 @@ fn import_and_build_ack(
 /// Process a binary `RLXSNAP1` / `RLXSNAP2` keep-alive session on any read+write
 /// stream. When `initial_magic` is `Some(m)`, that 8-byte magic has already been
 /// consumed from `stream`.
-pub fn serve_rlxsnap_connection<S: Read + Write>(
+struct TcpSnap2MainReceiver<'a, S: Read + Send> {
+    stream: &'a mut S,
+    main_buf: &'a mut Vec<u8>,
+    main_xfer_ms: &'a mut f64,
+    drained: bool,
+}
+
+impl<S: Read + Send> WirePayloadSource for TcpSnap2MainReceiver<'_, S> {
+    fn recv_payload(&mut self) -> std::result::Result<(&[u8], f64), String> {
+        self.drained = true;
+        let t_rx = Instant::now();
+        let (_mid, _sid, _chunks, _csum, n, _flags) =
+            ChunkedSnapshotReceiver::receive_from_into_with_flags(
+                self.stream,
+                false,
+                self.main_buf,
+            )
+            .map_err(|e| format!("{e}"))?;
+        let xfer_ms = t_rx.elapsed().as_secs_f64() * 1e3;
+        *self.main_xfer_ms = xfer_ms;
+        Ok((&self.main_buf[..n], xfer_ms))
+    }
+}
+
+pub fn serve_rlxsnap_connection<S: Read + Write + Send>(
     state: &PushServerState,
     stream: &mut S,
     mut initial_magic: Option<[u8; 8]>,
 ) -> io::Result<()> {
     let mut snap2_recv_buf: Vec<u8> = Vec::new();
+    let mut snap2_taps_buf: Vec<u8> = Vec::new();
     loop {
         let magic = if let Some(m) = initial_magic.take() {
             m
@@ -1782,8 +1989,12 @@ pub fn serve_rlxsnap_connection<S: Read + Write>(
             write_snap_ack(stream, &ack)?;
         } else if &magic == RLXSNAP2_MAGIC {
             let t_rx = Instant::now();
-            let (model_id, session_id, total_chunks, checksum, total_bytes) =
-                match ChunkedSnapshotReceiver::receive_from_into(stream, true, &mut snap2_recv_buf) {
+            let (model_id, session_id, total_chunks, checksum, total_bytes, flags) =
+                match ChunkedSnapshotReceiver::receive_from_into_with_flags(
+                    stream,
+                    true,
+                    &mut snap2_recv_buf,
+                ) {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = write_snap_ack(
@@ -1797,14 +2008,78 @@ pub fn serve_rlxsnap_connection<S: Read + Write>(
                     }
                 };
             let recv_wire_ms = t_rx.elapsed().as_secs_f64() * 1e3;
-            let ack = import_and_build_ack(
-                state,
-                &model_id,
-                &snap2_recv_buf[..total_bytes],
-                checksum,
-                recv_wire_ms,
-                Some((session_id, total_chunks)),
-            );
+            let ack = if (flags & RLXSNAP2_FLAG_TAPS_PRESEED) != 0 {
+                let taps_len = total_bytes;
+                if taps_len > snap2_taps_buf.len() {
+                    snap2_taps_buf.resize(taps_len, 0);
+                }
+                snap2_taps_buf[..taps_len].copy_from_slice(&snap2_recv_buf[..taps_len]);
+                let mut main_xfer_ms = 0.0f64;
+                match state.resolve_engine(Some(&model_id)) {
+                    Ok((resolved_model, eng)) => {
+                        let mut rx = TcpSnap2MainReceiver {
+                            stream,
+                            main_buf: &mut snap2_recv_buf,
+                            main_xfer_ms: &mut main_xfer_ms,
+                            drained: false,
+                        };
+                        match eng.import_session_wire_pipelined(&snap2_taps_buf[..taps_len], &mut rx)
+                        {
+                            Ok((info, after_xfer_ms)) => DirectSnapAck {
+                                status: 0,
+                                body: serde_json::json!({
+                                    "ok": true,
+                                    "model": resolved_model,
+                                    "tokens": info.tokens,
+                                    "past_len": info.past_len,
+                                    "wire_bytes": taps_len + info.wire_bytes,
+                                    "recv_wire_ms": ((recv_wire_ms + main_xfer_ms) * 100.0).round() / 100.0,
+                                    "import_ms": (after_xfer_ms * 100.0).round() / 100.0,
+                                    "pipelined": true,
+                                    "protocol": "rlxsnap2",
+                                    "session_id": session_id,
+                                    "total_chunks": total_chunks,
+                                })
+                                .to_string(),
+                            },
+                            Err(e) => {
+                                if !rx.drained {
+                                    let _ = rx.recv_payload();
+                                }
+                                DirectSnapAck {
+                                    status: 1,
+                                    body: serde_json::json!({
+                                        "error": format!("import_session_wire_pipelined failed: {e}")
+                                    })
+                                    .to_string(),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let mut rx = TcpSnap2MainReceiver {
+                            stream,
+                            main_buf: &mut snap2_recv_buf,
+                            main_xfer_ms: &mut main_xfer_ms,
+                            drained: false,
+                        };
+                        let _ = rx.recv_payload();
+                        DirectSnapAck {
+                            status: 1,
+                            body: serde_json::json!({"error": format!("{e}")}).to_string(),
+                        }
+                    }
+                }
+            } else {
+                import_and_build_ack(
+                    state,
+                    &model_id,
+                    &snap2_recv_buf[..total_bytes],
+                    checksum,
+                    recv_wire_ms,
+                    Some((session_id, total_chunks)),
+                )
+            };
             write_snap_ack(stream, &ack)?;
         } else {
             let _ = write_snap_ack(
@@ -1824,7 +2099,7 @@ pub fn serve_rlxsnap_connection<S: Read + Write>(
 
 /// Process a binary `RLXSNAP1` (or mixed `RLXSNAP1`/`RLXSNAP2`) keep-alive
 /// session on any read+write stream.
-pub fn serve_rlxsnap_stream<S: Read + Write>(
+pub fn serve_rlxsnap_stream<S: Read + Write + Send>(
     state: &PushServerState,
     stream: &mut S,
     first_magic_already_read: bool,
@@ -2082,7 +2357,7 @@ pub fn serve_rlxrdma2_stream(
 
 /// Process a binary `RLXSNAP2` (or mixed `RLXSNAP2`/`RLXSNAP1`) keep-alive
 /// session on any read+write stream.
-pub fn serve_rlxsnap2_stream<S: Read + Write>(
+pub fn serve_rlxsnap2_stream<S: Read + Write + Send>(
     state: &PushServerState,
     stream: &mut S,
     first_magic_already_read: bool,
@@ -2321,12 +2596,18 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
 
     let t_total = Instant::now();
     let t_exp = Instant::now();
-    let mut piped_result: Option<(usize, f64, u64, serde_json::Value)> = None;
-    if let PushTarget::RlxRdma {
-        ref host_port,
-        ref model,
-    } = target
-        && pipeline_taps_enabled()
+    let mut piped_result: Option<(
+        usize,
+        f64,
+        &'static str,
+        u64,
+        serde_json::Value,
+        Option<(u64, u32, usize)>,
+    )> = None;
+    if matches!(
+        target,
+        PushTarget::RlxRdma { .. } | PushTarget::RlxSnap2 { .. }
+    ) && pipeline_taps_enabled()
     {
         let mut taps_guard = state
             .taps_wire_buf
@@ -2339,47 +2620,106 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
                     .export_wire_buf
                     .lock()
                     .expect("export_wire_buf mutex poisoned");
-                match state.push_rlxrdma2_persistent_pipelined(
-                    host_port,
-                    model,
-                    &taps_guard[..taps_len],
-                    &eng,
-                    fmt,
-                    &mut wire_guard,
-                ) {
-                    Ok((receipt, main_len, exp2_ms, csum)) => {
-                        if !receipt.ok {
+                match target {
+                    PushTarget::RlxRdma {
+                        ref host_port,
+                        ref model,
+                    } => match state.push_rlxrdma2_persistent_pipelined(
+                        host_port,
+                        model,
+                        &taps_guard[..taps_len],
+                        &eng,
+                        fmt,
+                        &mut wire_guard,
+                    ) {
+                        Ok((receipt, main_len, exp2_ms, csum)) => {
+                            if !receipt.ok {
+                                write_http_json(
+                                    &mut writer,
+                                    502,
+                                    "Bad Gateway",
+                                    &serde_json::json!({
+                                        "error": "remote rlxrdma import failed",
+                                        "remote": receipt.to_json(),
+                                    })
+                                    .to_string(),
+                                );
+                                return;
+                            }
+                            piped_result = Some((
+                                taps_len + main_len,
+                                exp1_ms + exp2_ms,
+                                "rdma",
+                                csum,
+                                receipt.to_json(),
+                                None,
+                            ));
+                        }
+                        Err(e) => {
                             write_http_json(
                                 &mut writer,
                                 502,
                                 "Bad Gateway",
                                 &serde_json::json!({
-                                    "error": "remote rlxrdma import failed",
-                                    "remote": receipt.to_json(),
+                                    "error": format!("rlxrdma push failed (fail-closed, no TCP fallback): {e:#}")
                                 })
                                 .to_string(),
                             );
                             return;
                         }
-                        piped_result = Some((
-                            taps_len + main_len,
-                            exp1_ms + exp2_ms,
-                            csum,
-                            receipt.to_json(),
-                        ));
-                    }
-                    Err(e) => {
-                        write_http_json(
-                            &mut writer,
-                            502,
-                            "Bad Gateway",
-                            &serde_json::json!({
-                                "error": format!("rlxrdma push failed (fail-closed, no TCP fallback): {e:#}")
-                            })
-                            .to_string(),
-                        );
-                        return;
-                    }
+                    },
+                    PushTarget::RlxSnap2 {
+                        ref host_port,
+                        ref model,
+                    } => match state.push_rlxsnap2_pipelined(
+                        host_port,
+                        model,
+                        &taps_guard[..taps_len],
+                        &eng,
+                        fmt,
+                        &mut wire_guard,
+                        session_id_opt,
+                        chunk_bytes,
+                    ) {
+                        Ok((ack, sid, total_chunks, main_len, exp2_ms, csum)) => {
+                            if ack.status != 0 {
+                                write_http_json(
+                                    &mut writer,
+                                    502,
+                                    "Bad Gateway",
+                                    &serde_json::json!({
+                                        "error": "remote rlxsnap2 pipelined import failed",
+                                        "remote": ack.body,
+                                    })
+                                    .to_string(),
+                                );
+                                return;
+                            }
+                            let parsed: serde_json::Value = serde_json::from_str(&ack.body)
+                                .unwrap_or(serde_json::json!({"raw": ack.body}));
+                            piped_result = Some((
+                                taps_len + main_len,
+                                exp1_ms + exp2_ms,
+                                "rlxsnap2",
+                                csum,
+                                parsed,
+                                Some((sid, total_chunks, chunk_bytes)),
+                            ));
+                        }
+                        Err(e) => {
+                            write_http_json(
+                                &mut writer,
+                                502,
+                                "Bad Gateway",
+                                &serde_json::json!({
+                                    "error": format!("rlxsnap2 pipelined push failed: {e:#}")
+                                })
+                                .to_string(),
+                            );
+                            return;
+                        }
+                    },
+                    _ => unreachable!(),
                 }
             }
             Ok(None) => {}
@@ -2397,10 +2737,10 @@ fn handle_http_connection(state: &PushServerState, first8: [u8; 8], stream: TcpS
     }
 
     let (wire_bytes, export_ms, transport_name, csum, import_json, stream_meta, push_ms, total_ms) =
-        if let Some((wb, exp_ms, csum, imp_json)) = piped_result {
+        if let Some((wb, exp_ms, tname, csum, imp_json, smeta)) = piped_result {
             let tot_ms = t_total.elapsed().as_secs_f64() * 1e3;
             let p_ms = (tot_ms - exp_ms).max(0.01);
-            (wb, exp_ms, "rdma", csum, imp_json, None, p_ms, tot_ms)
+            (wb, exp_ms, tname, csum, imp_json, smeta, p_ms, tot_ms)
         } else {
             let t_exp_single = Instant::now();
             let mut wire_guard = state
@@ -3069,5 +3409,164 @@ mod tests {
             ChunkedSnapshotReceiver::receive_from_into(&mut wire.as_slice(), false, &mut recv_buf)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rlxsnap2_pipelined_taps_preseed_keepalive_and_error_drain() {
+        struct PipelinedDummyEngine {
+            id: String,
+            piped_calls: AtomicUsize,
+            fail_next: AtomicUsize,
+            taps_len: AtomicUsize,
+            main_len: AtomicUsize,
+        }
+        impl Engine for PipelinedDummyEngine {
+            fn model_cards(&self) -> Vec<ModelCard> {
+                vec![ModelCard {
+                    id: self.id.clone(),
+                }]
+            }
+            fn encode_chat(&self, _turns: &[ChatTurn]) -> Result<Vec<u32>> {
+                Ok(vec![1])
+            }
+            fn encode_text(&self, _text: &str) -> Result<Vec<u32>> {
+                Ok(vec![1])
+            }
+            fn eos_ids(&self) -> Vec<u32> {
+                vec![]
+            }
+            fn decode_token(&self, _id: u32) -> String {
+                String::new()
+            }
+            fn run(&self, _req: &GenRequest, _emit: &mut dyn FnMut(StreamItem) -> bool) {}
+            fn export_taps_preseed_wire_into(
+                &self,
+                _fmt: SnapshotWireFormat,
+                out: &mut Vec<u8>,
+            ) -> Result<Option<usize>> {
+                let data: Vec<u8> = (0..1024).map(|i| (i & 0xFF) as u8).collect();
+                out.clear();
+                out.extend_from_slice(&data);
+                Ok(Some(data.len()))
+            }
+            fn export_session_wire_without_taps_into(
+                &self,
+                _fmt: SnapshotWireFormat,
+                out: &mut Vec<u8>,
+            ) -> Result<usize> {
+                let data: Vec<u8> = (0..8192).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+                out.clear();
+                out.extend_from_slice(&data);
+                Ok(data.len())
+            }
+            fn import_session_wire_pipelined(
+                &self,
+                taps_wire: &[u8],
+                recv_main: &mut dyn WirePayloadSource,
+            ) -> Result<(SessionImportInfo, f64)> {
+                self.piped_calls.fetch_add(1, Ordering::Relaxed);
+                self.taps_len.store(taps_wire.len(), Ordering::Relaxed);
+                if self.fail_next.swap(0, Ordering::Relaxed) != 0 {
+                    bail!("injected preseed failure before recv_main");
+                }
+                let (main, _ms) = recv_main
+                    .recv_payload()
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                self.main_len.store(main.len(), Ordering::Relaxed);
+                Ok((
+                    SessionImportInfo {
+                        model: self.id.clone(),
+                        tokens: 512,
+                        past_len: 512,
+                        wire_bytes: main.len(),
+                    },
+                    1.25,
+                ))
+            }
+        }
+
+        let dst_eng = Arc::new(PipelinedDummyEngine {
+            id: "qwen4".to_owned(),
+            piped_calls: AtomicUsize::new(0),
+            fail_next: AtomicUsize::new(0),
+            taps_len: AtomicUsize::new(0),
+            main_len: AtomicUsize::new(0),
+        });
+        let mut map = HashMap::new();
+        map.insert("qwen4".to_owned(), dst_eng.clone() as Arc<dyn Engine>);
+        let dst_state = Arc::new(PushServerState::new(map, "qwen4".to_owned()));
+        let srv_state = dst_state.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = serve_rlxsnap_connection(&srv_state, &mut conn, None);
+        });
+
+        let src_state = PushServerState::new(HashMap::new(), "qwen4".to_owned());
+        let src_eng: Arc<dyn Engine> = dst_eng.clone();
+        let mut main_buf = Vec::new();
+        let mut taps_buf = Vec::new();
+        let tlen = src_eng
+            .export_taps_preseed_wire_into(SnapshotWireFormat::Q8, &mut taps_buf)
+            .unwrap()
+            .unwrap();
+
+        // Request 1: happy path
+        let (ack1, _, chunks1, main_len1, _, _) = src_state
+            .push_rlxsnap2_pipelined(
+                &addr.to_string(),
+                "qwen4",
+                &taps_buf[..tlen],
+                &src_eng,
+                SnapshotWireFormat::Q8,
+                &mut main_buf,
+                Some(101),
+                4096,
+            )
+            .unwrap();
+        assert_eq!(ack1.status, 0);
+        let d1: serde_json::Value = serde_json::from_str(&ack1.body).unwrap();
+        assert_eq!(d1["pipelined"], true);
+        assert_eq!(d1["wire_bytes"], 1024 + 8192);
+        assert_eq!(chunks1, 3);
+        assert_eq!(main_len1, 8192);
+
+        // Request 2: injected error before draining main — keep-alive socket must drain cleanly.
+        dst_eng.fail_next.store(1, Ordering::Relaxed);
+        let (ack2, _, _, _, _, _) = src_state
+            .push_rlxsnap2_pipelined(
+                &addr.to_string(),
+                "qwen4",
+                &taps_buf[..tlen],
+                &src_eng,
+                SnapshotWireFormat::Q8,
+                &mut main_buf,
+                Some(102),
+                4096,
+            )
+            .unwrap();
+        assert_eq!(ack2.status, 1);
+
+        // Request 3: same pooled keep-alive socket still framed and healthy!
+        let (ack3, _, _, _, _, _) = src_state
+            .push_rlxsnap2_pipelined(
+                &addr.to_string(),
+                "qwen4",
+                &taps_buf[..tlen],
+                &src_eng,
+                SnapshotWireFormat::Q8,
+                &mut main_buf,
+                Some(103),
+                4096,
+            )
+            .unwrap();
+        assert_eq!(ack3.status, 0);
+        assert_eq!(dst_eng.piped_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(dst_eng.taps_len.load(Ordering::Relaxed), 1024);
+        assert_eq!(dst_eng.main_len.load(Ordering::Relaxed), 8192);
+
+        drop(src_state);
+        handle.join().unwrap();
     }
 }
