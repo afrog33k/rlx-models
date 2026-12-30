@@ -246,14 +246,17 @@ fn emit_relay_layer(
 
     let q_norm = per_head_rms_norm(g, q_raw, qn_w, seq_len, cfg.num_attention_heads, dh, eps);
     let k_norm = per_head_rms_norm(g, k_raw, kn_w, seq_len, cfg.num_key_value_heads, dh, eps);
-    let q_rot = g.rope(q_norm, rope_cos, rope_sin, dh);
-    let k_rot = g.rope(k_norm, rope_cos, rope_sin, dh);
-    let k_rep = repeat_kv_heads(g, k_rot, seq_len, cfg.num_attention_heads, cfg.num_key_value_heads, dh);
+    // `Op::Rope` requires rank >= 3 (`[1, seq, H * head_dim]`) so `heads_per_seq` is decoded cleanly.
+    let q_3d_pre = g.reshape_(q_norm, vec![1, seq_len as i64, q_dim as i64]);
+    let k_3d_pre = g.reshape_(k_norm, vec![1, seq_len as i64, kv_dim as i64]);
+    let q_3d = g.rope(q_3d_pre, rope_cos, rope_sin, dh);
+    let k_3d_rot = g.rope(k_3d_pre, rope_cos, rope_sin, dh);
+    let k_2d_rot = g.reshape_(k_3d_rot, vec![seq_len as i64, kv_dim as i64]);
+    let k_rep = repeat_kv_heads(g, k_2d_rot, seq_len, cfg.num_attention_heads, cfg.num_key_value_heads, dh);
     let v_rep = repeat_kv_heads(g, v_raw, seq_len, cfg.num_attention_heads, cfg.num_key_value_heads, dh);
 
     let causal_ones = g.full(&[seq_len, seq_len], 1.0, DType::F32);
     let causal_mask = g.trilu_(causal_ones, false, 0);
-    let q_3d = g.reshape_(q_rot, vec![1, seq_len as i64, q_dim as i64]);
     let k_3d = g.reshape_(k_rep, vec![1, seq_len as i64, q_dim as i64]);
     let v_3d = g.reshape_(v_rep, vec![1, seq_len as i64, q_dim as i64]);
     let attn_out_3d = g.attention_(q_3d, k_3d, v_3d, causal_mask, cfg.num_attention_heads, dh);

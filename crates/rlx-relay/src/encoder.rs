@@ -1,6 +1,7 @@
 // RLX — ReLay-LM bidirectional 256-token bank encoder (`arXiv:2612.44477`).
 
 use std::collections::HashMap;
+use std::mem::{Discriminant, discriminant};
 
 use anyhow::{Result, bail};
 use rlx_ir::infer::GraphExt;
@@ -28,14 +29,7 @@ pub struct TrainedBankEncoder {
     pub v_proj_w: Vec<f32>,
     /// Learned or sentinel `[hidden_size]` EOS vector appended/pooled at chunk end.
     pub eos_summary_weight: Vec<f32>,
-    compiled_by_len: HashMap<(u8, usize), CompiledGraph>,
-}
-
-fn device_tag(device: Device) -> u8 {
-    match device {
-        Device::Cpu => 0,
-        _ => 1,
-    }
+    compiled_by_len: HashMap<(Discriminant<Device>, usize), CompiledGraph>,
 }
 
 impl TrainedBankEncoder {
@@ -120,7 +114,7 @@ impl TrainedBankEncoder {
     }
 
     fn get_or_compile(&mut self, device: Device, total_rows: usize) -> &mut CompiledGraph {
-        let key = (device_tag(device), total_rows);
+        let key = (discriminant(&device), total_rows);
         if !self.compiled_by_len.contains_key(&key) {
             let graph = self.build_chunk_graph(total_rows);
             let mut compiled = Session::new(device).compile(graph);

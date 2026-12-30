@@ -147,6 +147,12 @@ fn relay_layer_cpu_metal_parity_empty_bank_and_multilayer_safetensors() {
         .collect();
     let st_bytes = serialize(views, None).unwrap();
     let loaded = load_safetensors_f32(&st_bytes, Some(&m_param_names)).unwrap();
+    for name in &m_param_names {
+        let orig = &m_params[name];
+        let rt = &loaded[name];
+        assert_eq!(rt.len(), orig.len());
+        assert!(max_abs_diff(orig, rt) < 2e-3, "bf16 roundtrip drift for {name}");
+    }
 
     let device = if rlx_runtime::is_available(Device::Metal) {
         Device::Metal

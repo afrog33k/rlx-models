@@ -702,6 +702,15 @@ impl ShardedBank {
         principal: Option<&str>,
         out: &mut [f32],
     ) -> Result<(), String> {
+        if let Some(first) = self.shards.first()
+            && out.len() != first.head_dim
+        {
+            return Err(format!(
+                "output head slice len {} != head_dim {}",
+                out.len(),
+                first.head_dim
+            ));
+        }
         out.fill(0.0);
         if top_k == 0 || self.shards.is_empty() {
             return Ok(());
