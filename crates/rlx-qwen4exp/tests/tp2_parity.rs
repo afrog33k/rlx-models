@@ -269,10 +269,6 @@ fn tp2_asymmetric_shares_parity_cpu() {
 
     for (step, (got, exp)) in tp_outs[0].0.iter().zip(&ref_logits).enumerate() {
         let diff = max_abs_diff(got, exp);
-        eprintln!("[diag] chunk=4 CPU step {step} max_abs_diff={diff:.6e}");
-    }
-    for (step, (got, exp)) in tp_outs[0].0.iter().zip(&ref_logits).enumerate() {
-        let diff = max_abs_diff(got, exp);
         assert!(
             diff < 1e-4,
             "CPU TP2 step {step} max_abs_diff={diff:.6e} >= 1e-4"
@@ -363,7 +359,7 @@ fn eval_moe_block_once(rows: usize, tp: &TpGroup) -> Result<Vec<f32>> {
 }
 
 #[test]
-fn diag_moe_block_tp2_cpu() {
+fn moe_block_tp2_parity_cpu() {
     for rows in [1usize, 4usize] {
         let single = eval_moe_block_once(rows, &TpGroup::single()).expect("single moe");
         let outs = run_local_ranks(2, move |tp| -> Result<_> {
@@ -372,18 +368,17 @@ fn diag_moe_block_tp2_cpu() {
         });
         let r0 = outs[0].as_ref().expect("r0 moe");
         let r1 = outs[1].as_ref().expect("r1 moe");
-        let d_ranks = max_abs_diff(r0, r1);
+        assert_eq!(r0, r1, "MoE block CPU rank0 != rank1 for rows={rows}");
         let d_single = max_abs_diff(r0, &single);
-        println!(
-            "[diag_moe_block_tp2_cpu] rows={rows} diff(r0,r1)={d_ranks:.6e} diff(r0,single)={d_single:.6e} single[..4]={:?} r0[..4]={:?}",
-            &single[..4],
-            &r0[..4]
+        assert!(
+            d_single < 1e-5,
+            "MoE block CPU rows={rows} max_abs_diff={d_single:.6e} >= 1e-5"
         );
     }
 }
 
 #[test]
-fn diag_tp2_cpu_chunk1() {
+fn tp2_asymmetric_shares_parity_cpu_chunk1() {
     let cfg = synth::tiny_config(128);
     let prompt = [3u32, 17, 9, 25, 11];
     let decode_steps = 3;
@@ -432,10 +427,11 @@ fn diag_tp2_cpu_chunk1() {
     let r0 = outs[0].as_ref().expect("r0 chunk1");
     let r1 = outs[1].as_ref().expect("r1 chunk1");
     for step in 0..ref_logits.len() {
-        let d_ranks = max_abs_diff(&r0[step], &r1[step]);
+        assert_eq!(r0[step], r1[step], "CPU chunk1 step {step} r0 != r1");
         let d_single = max_abs_diff(&r0[step], &ref_logits[step]);
-        println!(
-            "[diag_tp2_cpu_chunk1] step={step} diff(r0,r1)={d_ranks:.6e} diff(r0,single)={d_single:.6e}"
+        assert!(
+            d_single < 1e-4,
+            "CPU chunk1 TP2 step {step} max_abs_diff={d_single:.6e} >= 1e-4"
         );
     }
 }

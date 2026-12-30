@@ -88,7 +88,18 @@ fn shard_expert_indices(
     let hi_c = const_f32_fill(gb, &[n], (hi as f32) - 0.5);
     let ge_lo = gb.lt(lo_c, eidx);
     let lt_hi = gb.lt(eidx, hi_c);
-    let in_slice = gb.mul(ge_lo, lt_hi);
+    let ones = const_f32_fill(gb, &[n], 1.0);
+    let zeros = const_f32_fill(gb, &[n], 0.0);
+    let ge_lo_f = gb.add_node(
+        rlx_ir::op::Op::Where,
+        vec![ge_lo, ones, zeros],
+        Shape::new(&[n], f),
+    );
+    let in_slice = gb.add_node(
+        rlx_ir::op::Op::Where,
+        vec![lt_hi, ge_lo_f, zeros],
+        Shape::new(&[n], f),
+    );
 
     let lo_off = const_f32_fill(gb, &[n], lo as f32);
     let shifted = gb.sub(eidx, lo_off);
