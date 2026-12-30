@@ -3725,10 +3725,12 @@ mod tests {
     fn rlxsnap2_pipelined_stream_error_terminates_keepalive_and_sends_err_ack() {
         struct SimpleEngine(String);
         impl Engine for SimpleEngine {
-            fn model_id(&self) -> &str {
-                &self.0
+            fn model_cards(&self) -> Vec<ModelCard> {
+                vec![ModelCard {
+                    id: self.0.clone(),
+                }]
             }
-            fn encode(&self, _msgs: &[ChatMsg], _opts: &ChatTemplateOpts) -> Result<Vec<u32>> {
+            fn encode_chat(&self, _turns: &[ChatTurn]) -> Result<Vec<u32>> {
                 Ok(vec![1])
             }
             fn encode_text(&self, _text: &str) -> Result<Vec<u32>> {
@@ -3809,10 +3811,12 @@ mod tests {
     fn rlxsnap2_pipelined_retries_stale_pooled_socket_after_taps_flush() {
         struct RetryEngine;
         impl Engine for RetryEngine {
-            fn model_id(&self) -> &str {
-                "qwen4"
+            fn model_cards(&self) -> Vec<ModelCard> {
+                vec![ModelCard {
+                    id: "qwen4".to_owned(),
+                }]
             }
-            fn encode(&self, _msgs: &[ChatMsg], _opts: &ChatTemplateOpts) -> Result<Vec<u32>> {
+            fn encode_chat(&self, _turns: &[ChatTurn]) -> Result<Vec<u32>> {
                 Ok(vec![1])
             }
             fn encode_text(&self, _text: &str) -> Result<Vec<u32>> {
@@ -3866,7 +3870,7 @@ mod tests {
             // preseed frame and immediately drop the socket before main/ack.
             let (mut stale_conn, _) = listener.accept().unwrap();
             let mut tmp = Vec::new();
-            let _ = ChunkedSnapshotReceiver::receive_from_into_with_flags(&mut stale_conn, true, &mut tmp)
+            let _ = ChunkedSnapshotReceiver::receive_from_into_with_flags(&mut stale_conn, false, &mut tmp)
                 .unwrap();
             write_snap_ack(
                 &mut stale_conn,
@@ -3876,7 +3880,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let _ = ChunkedSnapshotReceiver::receive_from_into_with_flags(&mut stale_conn, true, &mut tmp);
+            let _ = ChunkedSnapshotReceiver::receive_from_into_with_flags(&mut stale_conn, false, &mut tmp);
             drop(stale_conn);
 
             // Conn 2: healthy keep-alive connection for retry.
