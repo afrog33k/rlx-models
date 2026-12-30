@@ -56,6 +56,87 @@ use crate::common::{
     OP_MOE_COMBINE, OP_SWIGLU2, ensure_qwen4_fused_ops_registered, linear, packed_bank, sigmoid,
 };
 use crate::config::Qwen4ExpConfig;
+use crate::tp::HirTpExt;
+
+fn const_f32_fill(gb: &mut HirMut<'_>, dims: &[usize], v: f32) -> HirNodeId {
+    let numel: usize = dims.iter().product();
+    let bytes = v.to_le_bytes();
+    let mut data = Vec::with_capacity(numel * 4);
+    for _ in 0..numel {
+        data.extend_from_slice(&bytes);
+    }
+    gb.add_node(
+        rlx_ir::op::Op::Constant { data },
+        vec![],
+        Shape::new(dims, DType::F32),
+    )
+}
+
+fn const_f32_broadcast_1d(gb: &mut HirMut<'_>, n: usize, v: f32) -> HirNodeId {
+    let s = const_f32_fill(gb, &[1], v);
+    gb.expand_(s, vec![n as i64])
+}
+
+/// Maps global expert indices `eidx` (`[n]`) into rank-local indices in
+/// `0..local_e` for owned experts `[lo, hi)`, and sentinel `local_e` for
+/// non-owned experts, returning `(local_eidx, in_slice)` (both `[n]` F32).
+fn shard_expert_indices(
+    gb: &mut HirMut<'_>,
+    eidx: HirNodeId,
+    n: usize,
+    lo: usize,
+    hi: usize,
+) -> (HirNodeId, HirNodeId) {
+    let f = DType::F32;
+    let local_e = hi - lo;
+    let lo_c = const_f32_broadcast_1d(gb, n, (lo as f32) - 0.5);
+    let hi_c = const_f32_broadcast_1d(gb, n, (hi as f32) - 0.5);
+    let ge_lo = gb.lt(lo_c, eidx);
+    let lt_hi = gb.lt(eidx, hi_c);
+    let ones = const_f32_broadcast_1d(gb, n, 1.0);
+    let zeros = const_f32_broadcast_1d(gb, n, 0.0);
+    let ge_lo_f = gb.add_node(
+        rlx_ir::op::Op::Where,
+        vec![ge_lo, ones, zeros],
+        Shape::new(&[n], f),
+    );
+    let in_slice = gb.add_node(
+        rlx_ir::op::Op::Where,
+        vec![lt_hi, ge_lo_f, zeros],
+        Shape::new(&[n], f),
+    );
+
+    let lo_off = const_f32_broadcast_1d(gb, n, lo as f32);
+    let shifted = gb.sub(eidx, lo_off);
+    let junk_idx = const_f32_broadcast_1d(gb, n, local_e as f32);
+    let local_eidx = gb.add_node(
+        rlx_ir::op::Op::Where,
+        vec![in_slice, shifted, junk_idx],
+        Shape::new(&[n], f),
+    );
+    (local_eidx, in_slice)
+}
+
+/// Masks `[n, hidden]` expert output with `in_slice` (`[n]`) via `Op::Where`
+/// so non-owned rows become exact `0.0` instead of `NaN * 0`.
+fn mask_routed_output(
+    gb: &mut HirMut<'_>,
+    out: HirNodeId,
+    in_slice: HirNodeId,
+    n: usize,
+    hidden: usize,
+) -> HirNodeId {
+    let f = DType::F32;
+    let cond_2d = gb.reshape_(in_slice, vec![n as i64, 1]);
+    let cond = gb.expand_(cond_2d, vec![n as i64, hidden as i64]);
+    let zero_scalar = const_f32_fill(gb, &[1, 1], 0.0);
+    let zeros = gb.expand_(zero_scalar, vec![n as i64, hidden as i64]);
+    gb.add_node(
+        rlx_ir::op::Op::Where,
+        vec![cond, out, zeros],
+        Shape::new(&[n, hidden], f),
+    )
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct MoeDims {
@@ -154,6 +235,15 @@ pub fn emit_moe_with(
     if fused_gpu_ops {
         ensure_qwen4_fused_ops_registered();
     }
+    let tp = crate::tp::current();
+    if tp.world() > 1 && d.paged {
+        anyhow::bail!("qwen4exp: paged MoE is not supported with TP world > 1");
+    }
+    let shard_range = if tp.world() > 1 {
+        Some(crate::tp::expert_range(d.num_experts, &tp)?)
+    } else {
+        None
+    };
     let f = DType::F32;
     let rows = d.seq;
 
@@ -192,6 +282,17 @@ pub fn emit_moe_with(
     });
 
     let mut gb = HirMut::new(emit.hir());
+    // ── shared expert gate+up SwiGLU right next to sg_lin/su_lin so the
+    // fusion pass sees consecutive thunks before routed MoE reuses h2d's slot ──
+    let got = gb.shape(sg_lin).dim(1).unwrap_static();
+    if got != d.shared_ffn {
+        anyhow::bail!(
+            "qwen4exp: {prefix}.ffn_gate_shexp projects to {got}, but \
+             shared_expert_intermediate_size is {}",
+            d.shared_ffn
+        );
+    }
+    let sh = emit_swiglu2(&mut gb, sg_lin, su_lin, fused_gpu_ops);
     let (top_idx, top_probs) = emit_router_from_logits(&mut gb, logits, d);
 
     let prepared = banks.prepare(&mut gb);
@@ -203,27 +304,39 @@ pub fn emit_moe_with(
 
     let routed = if !d.paged && (prepared.is_packed() || fused_gpu_ops) {
         let total = rows * d.top_k;
+        let eidx_flat = gb.reshape_(top_idx, vec![total as i64]);
+        let (local_eidx_flat, in_slice) = match shard_range {
+            Some((lo, hi)) => {
+                let (le, mask) = shard_expert_indices(&mut gb, eidx_flat, total, lo, hi);
+                (le, Some(mask))
+            }
+            None => (eidx_flat, None),
+        };
         let h3 = gb.reshape_(h2d, vec![rows as i64, 1, d.hidden as i64]);
         let h_exp = gb.expand_(h3, vec![rows as i64, d.top_k as i64, d.hidden as i64]);
         let h_flat = gb.reshape_(h_exp, vec![total as i64, d.hidden as i64]);
-        let eidx_flat = gb.reshape_(top_idx, vec![total as i64]);
 
-        let g = prepared.gate(&mut gb, h_flat, eidx_flat, total, d.expert_ffn);
-        let u = prepared.up(&mut gb, h_flat, eidx_flat, total, d.expert_ffn);
+        let g = prepared.gate(&mut gb, h_flat, local_eidx_flat, total, d.expert_ffn);
+        let u = prepared.up(&mut gb, h_flat, local_eidx_flat, total, d.expert_ffn);
         let hx = emit_swiglu2(&mut gb, g, u, fused_gpu_ops);
-        let down_flat = prepared.down(&mut gb, hx, eidx_flat, total, d.hidden);
+        let down_flat = prepared.down(&mut gb, hx, local_eidx_flat, total, d.hidden);
+        let down_flat = match in_slice {
+            Some(mask) => mask_routed_output(&mut gb, down_flat, mask, total, d.hidden),
+            None => down_flat,
+        };
         let down_3d = gb.reshape_(
             down_flat,
             vec![rows as i64, d.top_k as i64, d.hidden as i64],
         );
-        if fused_gpu_ops {
+        if fused_gpu_ops && tp.world() <= 1 {
             RoutedOut::Down3d(down_3d)
         } else {
             let probs_3d = gb.reshape_(top_probs, vec![rows as i64, d.top_k as i64, 1]);
             let probs_exp =
                 gb.expand_(probs_3d, vec![rows as i64, d.top_k as i64, d.hidden as i64]);
             let weighted = gb.mul(down_3d, probs_exp);
-            RoutedOut::Summed(gb.sum(weighted, vec![1], false))
+            let summed = gb.sum(weighted, vec![1], false);
+            RoutedOut::Summed(summed)
         }
     } else {
         let mut acc: Option<HirNodeId> = None;
@@ -235,35 +348,35 @@ pub fn emit_moe_with(
                     gb.reshape_(idx_col, vec![rows as i64])
                 }
             };
+            let (local_eidx, in_slice) = match shard_range {
+                Some((lo, hi)) => {
+                    let (le, mask) = shard_expert_indices(&mut gb, eidx, rows, lo, hi);
+                    (le, Some(mask))
+                }
+                None => (eidx, None),
+            };
             let prob_col = gb.narrow_(top_probs, 1, ki, 1);
             let prob = gb.reshape_(prob_col, vec![rows as i64, 1]);
 
-            let g = prepared.gate(&mut gb, h2d, eidx, rows, d.expert_ffn);
-            let u = prepared.up(&mut gb, h2d, eidx, rows, d.expert_ffn);
+            let g = prepared.gate(&mut gb, h2d, local_eidx, rows, d.expert_ffn);
+            let u = prepared.up(&mut gb, h2d, local_eidx, rows, d.expert_ffn);
             let hx = emit_swiglu2(&mut gb, g, u, fused_gpu_ops);
-            let down = prepared.down(&mut gb, hx, eidx, rows, d.hidden);
+            let down = prepared.down(&mut gb, hx, local_eidx, rows, d.hidden);
+            let down = match in_slice {
+                Some(mask) => mask_routed_output(&mut gb, down, mask, rows, d.hidden),
+                None => down,
+            };
             let weighted = gb.mul(down, prob);
             acc = Some(match acc {
                 Some(prev) => gb.add(prev, weighted),
                 None => weighted,
             });
         }
-        RoutedOut::Summed(acc.expect("top_k >= 1"))
+        let summed = acc.expect("top_k >= 1");
+        RoutedOut::Summed(summed)
     };
 
-    // ── shared expert, gated by its own scalar ──
-    // The shared projections' width comes from the weights, so check it against
-    // the config: a transposed `ffn_gate_shexp` still multiplies cleanly and
-    // would only show up as a wrong answer.
-    let got = gb.shape(sg_lin).dim(1).unwrap_static();
-    if got != d.shared_ffn {
-        anyhow::bail!(
-            "qwen4exp: {prefix}.ffn_gate_shexp projects to {got}, but \
-             shared_expert_intermediate_size is {}",
-            d.shared_ffn
-        );
-    }
-    let sh = emit_swiglu2(&mut gb, sg_lin, su_lin, fused_gpu_ops);
+    // ── shared expert gate (scalar) ──
     let gw = gb.reshape_(shared_gate_w, vec![d.hidden as i64, 1]);
     let sgate_raw = gb.mm(h2d, gw); // [rows, 1]
     let sgate_act = match routed {
@@ -294,6 +407,11 @@ pub fn emit_moe_with(
         }
         (RoutedOut::Summed(routed), Some(sgate)) => {
             let shared = gb.mul(shared, sgate);
+            let routed = if tp.world() > 1 {
+                gb.tp_all_reduce(routed, &tp)
+            } else {
+                routed
+            };
             gb.add(routed, shared)
         }
         _ => unreachable!(),

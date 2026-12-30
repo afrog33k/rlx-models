@@ -33,8 +33,15 @@ pub struct EngineSpec {
     pub ple_ram: bool,
     pub host_embed: bool,
     pub single_sequence: bool,
+    pub prefill_only: bool,
     pub prefill_chunk: Option<usize>,
     pub dflash: Option<PathBuf>,
+    pub dflash_remote: Option<String>,
+    pub dflash_rdma_devices: Vec<String>,
+    pub dflash_tap_layers: Option<String>,
+    pub dflash_taps_from: Option<PathBuf>,
+    pub dflash_tap_window: Option<usize>,
+    pub short_prefill_max: Option<usize>,
     pub mmproj: Option<PathBuf>,
     pub cap: Option<usize>,
     pub qsa_long_ctx: bool,
@@ -62,8 +69,15 @@ impl EngineSpec {
             ple_ram: false,
             host_embed: false,
             single_sequence: false,
+            prefill_only: false,
             prefill_chunk: None,
             dflash: None,
+            dflash_remote: None,
+            dflash_rdma_devices: Vec::new(),
+            dflash_tap_layers: None,
+            dflash_taps_from: None,
+            dflash_tap_window: None,
+            short_prefill_max: None,
             mmproj: None,
             cap: None,
             qsa_long_ctx: false,
@@ -162,6 +176,13 @@ pub fn enabled_engine_kinds() -> Vec<&'static str> {
 }
 
 pub fn load_engine(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
+    load_engine_with_rdma(spec, &crate::rdma::RdmaConfig::default())
+}
+
+pub fn load_engine_with_rdma(
+    spec: &EngineSpec,
+    rdma_cfg: &crate::rdma::RdmaConfig,
+) -> Result<Arc<dyn Engine>> {
     if spec.weights.as_os_str().is_empty() {
         bail!("--engine {} requires --weights PATH", spec.kind);
     }
@@ -174,7 +195,7 @@ pub fn load_engine(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         "lfm" => load_lfm(spec),
         "kimi-k3" => load_kimi_k3(spec),
         "inkling2" => load_inkling2(spec),
-        "qwen4exp" => load_qwen4exp(spec),
+        "qwen4exp" => load_qwen4exp(spec, rdma_cfg),
         other => bail!(
             "unknown --engine {other:?}; enabled in this build: {}",
             enabled_engine_kinds().join(", ")
@@ -264,8 +285,29 @@ fn reject_qwen4_only_flags(spec: &EngineSpec) -> Result<()> {
     if spec.single_sequence {
         bail!("--single-sequence is only supported for --engine qwen4exp");
     }
+    if spec.prefill_only {
+        bail!("--prefill-only is only supported for --engine qwen4exp");
+    }
     if spec.dflash.is_some() {
         bail!("--dflash is only supported for --engine qwen4exp");
+    }
+    if spec.dflash_remote.is_some() {
+        bail!("--dflash-remote is only supported for --engine qwen4exp");
+    }
+    if !spec.dflash_rdma_devices.is_empty() {
+        bail!("--dflash-rdma-device is only supported for --engine qwen4exp");
+    }
+    if spec.dflash_tap_layers.is_some() {
+        bail!("--dflash-tap-layers is only supported for --engine qwen4exp");
+    }
+    if spec.dflash_taps_from.is_some() {
+        bail!("--dflash-taps-from is only supported for --engine qwen4exp");
+    }
+    if spec.dflash_tap_window.is_some() {
+        bail!("--dflash-tap-window is only supported for --engine qwen4exp");
+    }
+    if spec.short_prefill_max.is_some() {
+        bail!("--short-prefill-max is only supported for --engine qwen4exp");
     }
     if spec.mmproj.is_some() {
         bail!("--mmproj is only supported for --engine qwen4exp");
@@ -641,6 +683,86 @@ fn resolve_qwen4_qsa_long_ctx(
 }
 
 #[cfg(feature = "qwen4exp")]
+const QWEN4_DEFAULT_DFLASH_TARGET_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
+
+#[cfg(feature = "qwen4exp")]
+fn resolve_qwen4_dflash_tap_layers(
+    dflash_tap_layers: Option<&str>,
+    dflash_taps_from: Option<&Path>,
+    num_hidden_layers: usize,
+    tap_shift: usize,
+) -> Result<Vec<usize>> {
+    let target_layers: Vec<usize> = if let Some(raw) = dflash_tap_layers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+            return Ok(Vec::new());
+        } else if trimmed.eq_ignore_ascii_case("auto") {
+            QWEN4_DEFAULT_DFLASH_TARGET_LAYERS.to_vec()
+        } else {
+            let mut parsed = Vec::new();
+            for part in trimmed.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let idx: usize = p
+                    .parse()
+                    .with_context(|| format!("invalid layer index {p:?} in --dflash-tap-layers"))?;
+                parsed.push(idx);
+            }
+            if parsed.is_empty() {
+                bail!("--dflash-tap-layers produced an empty layer list");
+            }
+            parsed
+        }
+    } else if let Some(path) = dflash_taps_from {
+        let cfg_path = if path.is_dir() {
+            path.join("config.json")
+        } else {
+            path.to_path_buf()
+        };
+        let raw = std::fs::read_to_string(&cfg_path)
+            .with_context(|| format!("reading --dflash-taps-from config {}", cfg_path.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing --dflash-taps-from config {}", cfg_path.display()))?;
+        let arr = val
+            .get("dflash_config")
+            .and_then(|d| d.get("target_layers"))
+            .or_else(|| val.get("target_layers"))
+            .and_then(serde_json::Value::as_array)
+            .with_context(|| {
+                format!(
+                    "--dflash-taps-from {} missing target_layers array",
+                    cfg_path.display()
+                )
+            })?;
+        let mut parsed = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let l = entry
+                .as_u64()
+                .with_context(|| format!("non-integer target_layer in {}", cfg_path.display()))?;
+            parsed.push(l as usize);
+        }
+        if parsed.is_empty() {
+            bail!("--dflash-taps-from {} has empty target_layers", cfg_path.display());
+        }
+        parsed
+    } else {
+        return Ok(Vec::new());
+    };
+
+    let capture_layers: Vec<usize> = target_layers.iter().map(|&l| l + tap_shift).collect();
+    for &l in &capture_layers {
+        if l > num_hidden_layers {
+            bail!(
+                "qwen4exp: DFlash tap capture layer {l} (tap_shift={tap_shift}) > num_hidden_layers {num_hidden_layers}"
+            );
+        }
+    }
+    Ok(capture_layers)
+}
+
+#[cfg(feature = "qwen4exp")]
 fn parse_qwen4_kv_quant(kv_bits: u32) -> Result<rlx_qwen4exp::attention::KvQuantMode> {
     match kv_bits {
         0 => Ok(rlx_qwen4exp::attention::KvQuantMode::F32),
@@ -649,23 +771,190 @@ fn parse_qwen4_kv_quant(kv_bits: u32) -> Result<rlx_qwen4exp::attention::KvQuant
     }
 }
 
+/// Opens a standalone [`Qwen4ExpRunner`], entering `TpScope` when `tp_group` is supplied.
+#[cfg(feature = "qwen4exp")]
+pub fn open_qwen4exp_runner(
+    spec: &EngineSpec,
+    tp_group: Option<&rlx_collectives::tp::TpGroup>,
+) -> Result<rlx_qwen4exp::runner::Qwen4ExpRunner> {
+    use rlx_qwen4exp::config::Qwen4ExpConfig;
+    use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
+
+    if spec.weights.as_os_str().is_empty() {
+        bail!("--engine qwen4exp requires --weights PATH");
+    }
+    if spec.continuous || spec.fused {
+        bail!(
+            "--engine qwen4exp does not support --continuous-batching or --fused \
+             (Qwen4ExpRunner has no session export/restore)"
+        );
+    }
+    let device = parse_device(&spec.device)?;
+    let kv_quant = parse_qwen4_kv_quant(spec.kv_bits)?;
+    let mut opts = RunnerOptions::new(device).kv_quant(kv_quant);
+    if let Some(ref table) = spec.ple_table {
+        opts = opts.ple_table(table);
+    }
+    if spec.ple_ram {
+        opts = opts.ple_ram_resident(true);
+    }
+    if spec.host_embed || spec.mmproj.is_some() {
+        if spec.mmproj.is_some() && !spec.host_embed {
+            eprintln!("[rlx-openai] --mmproj enables --host-embed automatically");
+        }
+        opts = opts.host_embed(true);
+    }
+    if spec.prefill_only {
+        opts = opts.prefill_only(true);
+        opts.scan = Some(rlx_qwen4exp::runner::scan_state_for(device));
+    } else if spec.single_sequence {
+        opts = opts.single_sequence();
+    } else {
+        opts.scan = Some(rlx_qwen4exp::ScanState::Portable);
+    }
+    if let Some(chunk) = spec.prefill_chunk {
+        opts = opts.prefill_chunk(chunk);
+    }
+    if let Some(cap) = spec.cap {
+        opts.cap = cap;
+    }
+    let qsa_long_ctx = if spec.qsa_long_ctx {
+        true
+    } else if spec.cap.is_some() {
+        let cfg = Qwen4ExpConfig::from_gguf_path(&spec.weights)
+            .with_context(|| format!("qwen4exp: reading metadata from {:?}", spec.weights))?;
+        let auto = resolve_qwen4_qsa_long_ctx(
+            false,
+            spec.cap,
+            spec.prefill_chunk,
+            spec.dflash.is_some() || spec.dflash_remote.is_some(),
+            cfg.indexer_budget,
+            cfg.indexer_compress_ratio,
+        );
+        if auto {
+            eprintln!(
+                "[rlx-openai] {}: auto-enabling --qsa-long-ctx for cap={} (indexer_budget={})",
+                spec.model_id,
+                spec.cap.unwrap_or(0),
+                cfg.indexer_budget
+            );
+        }
+        auto
+    } else {
+        false
+    };
+    opts = opts.qsa_long_ctx(qsa_long_ctx);
+    if let Some(m) = spec.short_prefill_max {
+        opts = opts.short_prefill_max(m);
+    }
+    if let Some(w) = spec.dflash_tap_window {
+        opts = opts.tap_window(w);
+    }
+    if spec.dflash_tap_layers.is_some() || spec.dflash_taps_from.is_some() {
+        let cfg = Qwen4ExpConfig::from_gguf_path(&spec.weights)
+            .with_context(|| format!("qwen4exp: reading metadata from {:?}", spec.weights))?;
+        let tap_shift: usize = std::env::var("RLX_DFLASH_TAP_SHIFT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let capture_layers = resolve_qwen4_dflash_tap_layers(
+            spec.dflash_tap_layers.as_deref(),
+            spec.dflash_taps_from.as_deref(),
+            cfg.num_hidden_layers,
+            tap_shift,
+        )?;
+        if !capture_layers.is_empty() {
+            eprintln!(
+                "[rlx-openai] {}: target-only DFlash2 tap capture layers={capture_layers:?} (tap_shift={tap_shift}, window={})",
+                spec.model_id, opts.tap_window
+            );
+            opts = opts.tap_layers(capture_layers);
+        }
+    }
+    if tp_group.is_some_and(|g| g.rank() > 0) {
+        opts = opts.skip_lm_head(true);
+    }
+    eprintln!(
+        "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}, single_sequence={}, prefill_only={}, tap_layers={:?}, tap_window={}, tp_world={}, skip_lm_head={}) as {}",
+        spec.weights.display(),
+        opts.cap,
+        opts.prefill_chunk,
+        opts.qsa_long_ctx,
+        opts.ple_ram_resident,
+        opts.host_embed,
+        spec.single_sequence,
+        spec.prefill_only,
+        opts.tap_layers,
+        opts.tap_window,
+        tp_group.map_or(1, |g| g.world()),
+        opts.skip_lm_head,
+        spec.model_id
+    );
+    let _tp_scope = tp_group.map(rlx_qwen4exp::TpScope::enter);
+    Qwen4ExpRunner::open(&spec.weights, opts).context("opening Qwen4ExpRunner")
+}
+
 /// Qwen4Exp (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B`) from a GGUF file or first split shard.
-fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
+fn load_qwen4exp(spec: &EngineSpec, rdma_cfg: &crate::rdma::RdmaConfig) -> Result<Arc<dyn Engine>> {
+    load_qwen4exp_with_tp(spec, rdma_cfg, None)
+}
+
+pub fn load_qwen4exp_with_tp(
+    spec: &EngineSpec,
+    rdma_cfg: &crate::rdma::RdmaConfig,
+    tp: Option<(rlx_collectives::tp::TpGroup, Arc<dyn rlx_driver::Transport>)>,
+) -> Result<Arc<dyn Engine>> {
     #[cfg(not(feature = "qwen4exp"))]
     {
-        let _ = spec;
+        let _ = (spec, rdma_cfg, tp);
         bail!("rebuild with --features qwen4exp for --engine qwen4exp");
     }
     #[cfg(feature = "qwen4exp")]
     {
         use crate::adapters::qwen4exp::{
-            Qwen4DflashEngine, Qwen4ExpServeRunner, Qwen4ExpVisionEngine,
-            default_eos_ids_for_cfg, fallback_chat_template,
+            Qwen4DflashEngine, Qwen4ExpServeRunner, Qwen4ExpVisionEngine, default_eos_ids_for_cfg,
+            fallback_chat_template,
         };
         use rlx_qwen4exp::config::Qwen4ExpConfig;
         use rlx_qwen4exp::dflash::Qwen4DflashRunner;
-        use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
+        use rlx_qwen4exp::runner::RunnerOptions;
         use rlx_qwen4exp::vision::VisionEncoder;
+
+        if tp.is_some()
+            && (spec.dflash_remote.is_some() || spec.dflash.is_some() || spec.mmproj.is_some())
+        {
+            bail!("--tp-world > 1 currently supports text --engine qwen4exp without --dflash/--mmproj");
+        }
+        if let Some((tp_group, tp_transport)) = tp {
+            let (tokenizer, mut chat_template) = load_tokenizer_and_template(spec)?;
+            if chat_template.is_none() {
+                chat_template = fallback_chat_template();
+                if chat_template.is_some() {
+                    eprintln!(
+                        "[rlx-openai] {}: using built-in Qwen4 chat template",
+                        spec.model_id
+                    );
+                }
+            }
+            let runner = open_qwen4exp_runner(spec, Some(&tp_group))?;
+            let mut eos_ids = spec.eos_ids();
+            if eos_ids.is_empty() {
+                eos_ids = default_eos_ids_for_cfg(runner.config());
+            }
+            let engine = SingleEngine::new(
+                Box::new(crate::tp::TpQwen4ExpServeRunner::new(
+                    runner,
+                    tp_transport,
+                    tp_group,
+                )),
+                tokenizer,
+                chat_template,
+                eos_ids,
+                spec.model_id.clone(),
+            )
+            .with_default_thinking_none(true);
+            return Ok(Arc::new(engine));
+        }
 
         if spec.continuous || spec.fused {
             bail!(
@@ -688,7 +977,10 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
             }
             opts = opts.host_embed(true);
         }
-        if spec.single_sequence {
+        if spec.prefill_only {
+            opts = opts.prefill_only(true);
+            opts.scan = Some(rlx_qwen4exp::runner::scan_state_for(device));
+        } else if spec.single_sequence {
             opts = opts.single_sequence();
         } else {
             opts.scan = Some(rlx_qwen4exp::ScanState::Portable);
@@ -708,7 +1000,7 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
                 false,
                 spec.cap,
                 spec.prefill_chunk,
-                spec.dflash.is_some(),
+                spec.dflash.is_some() || spec.dflash_remote.is_some(),
                 cfg.indexer_budget,
                 cfg.indexer_compress_ratio,
             );
@@ -735,7 +1027,63 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
                 );
             }
         }
-        if let Some(ref dflash_dir) = spec.dflash {
+        let remote_or_local_dflash = if let Some(ref remote_url) = spec.dflash_remote {
+            if spec.prefill_only {
+                bail!("--dflash-remote does not support --prefill-only");
+            }
+            if spec.single_sequence {
+                bail!("--dflash-remote does not support --single-sequence");
+            }
+            let cfg_path = spec
+                .dflash_taps_from
+                .as_deref()
+                .or(spec.dflash.as_deref())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--dflash-remote requires --dflash DIR or --dflash-taps-from CONFIG_JSON"
+                    )
+                })?;
+            let mut remote_rdma = rdma_cfg.clone();
+            if !spec.dflash_rdma_devices.is_empty() {
+                remote_rdma.devices = spec.dflash_rdma_devices.clone();
+            } else if let Ok(raw) = std::env::var("RLX_DFLASH_RDMA_DEVICE")
+                && !raw.trim().is_empty()
+            {
+                remote_rdma.devices = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+            eprintln!(
+                "[rlx-openai] loading qwen4exp+remote-dflash {} (remote={}, cfg={}, rdma_devices={:?}) on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}) as {}",
+                spec.weights.display(),
+                remote_url,
+                cfg_path.display(),
+                remote_rdma.devices,
+                opts.cap,
+                opts.prefill_chunk,
+                opts.qsa_long_ctx,
+                opts.ple_ram_resident,
+                opts.host_embed,
+                spec.model_id
+            );
+            let backend = crate::rdma::RdmaRemoteDflashClient::connect(remote_url, &remote_rdma)
+                .with_context(|| format!("connecting --dflash-remote {remote_url}"))?;
+            Some(
+                Qwen4DflashRunner::open_with_remote_drafter(
+                    &spec.weights,
+                    cfg_path,
+                    opts.clone(),
+                    Box::new(backend),
+                )
+                .context("opening Qwen4DflashRunner with remote RDMA drafter")?,
+            )
+        } else if let Some(ref dflash_dir) = spec.dflash {
+            if spec.prefill_only {
+                bail!("--dflash does not support --prefill-only");
+            }
             if spec.single_sequence {
                 bail!("--dflash does not support --single-sequence");
             }
@@ -750,8 +1098,14 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
                 opts.host_embed,
                 spec.model_id
             );
-            let runner = Qwen4DflashRunner::open(&spec.weights, dflash_dir, opts)
-                .context("opening Qwen4DflashRunner")?;
+            Some(
+                Qwen4DflashRunner::open(&spec.weights, dflash_dir, opts.clone())
+                    .context("opening Qwen4DflashRunner")?,
+            )
+        } else {
+            None
+        };
+        if let Some(runner) = remote_or_local_dflash {
             let mut eos_ids = spec.eos_ids();
             if eos_ids.is_empty() {
                 eos_ids = default_eos_ids_for_cfg(runner.config());
@@ -787,18 +1141,7 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         if spec.tap_export_dir.is_some() {
             bail!("--tap-export-dir requires --dflash DIR on --engine qwen4exp");
         }
-        eprintln!(
-            "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}, single_sequence={}) as {}",
-            spec.weights.display(),
-            opts.cap,
-            opts.prefill_chunk,
-            opts.qsa_long_ctx,
-            opts.ple_ram_resident,
-            opts.host_embed,
-            spec.single_sequence,
-            spec.model_id
-        );
-        let runner = Qwen4ExpRunner::open(&spec.weights, opts).context("opening Qwen4ExpRunner")?;
+        let runner = open_qwen4exp_runner(spec, None)?;
         let mut eos_ids = spec.eos_ids();
         if eos_ids.is_empty() {
             eos_ids = default_eos_ids_for_cfg(runner.config());
@@ -839,6 +1182,35 @@ fn load_qwen4exp(spec: &EngineSpec) -> Result<Arc<dyn Engine>> {
         }
         Ok(Arc::new(engine))
     }
+}
+
+#[cfg(feature = "qwen4exp")]
+pub fn open_qwen4_standalone_drafter(spec: &EngineSpec) -> Result<rlx_qwen4exp::dflash::DflashDrafter> {
+    if spec.kind != "qwen4exp" {
+        bail!("--dflash-worker requires --engine qwen4exp (got {})", spec.kind);
+    }
+    if spec.weights.as_os_str().is_empty() {
+        bail!("--dflash-worker requires --weights PATH (target GGUF for shared emb/lm_head)");
+    }
+    let dflash_dir = spec
+        .dflash
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--dflash-worker requires --dflash DIR"))?;
+    let device = parse_device(&spec.device)?;
+    let cap = spec.cap.unwrap_or(0);
+    eprintln!(
+        "[rlx-openai] opening standalone qwen4exp DFlash2 drafter {} (target_weights={}, device={device:?}, cap={cap}, host_embed={})",
+        dflash_dir.display(),
+        spec.weights.display(),
+        spec.host_embed,
+    );
+    rlx_qwen4exp::dflash::open_standalone_drafter(
+        dflash_dir,
+        &spec.weights,
+        device,
+        cap,
+        spec.host_embed,
+    )
 }
 
 #[cfg(test)]
@@ -926,5 +1298,33 @@ mod tests {
         assert_eq!(parse_qwen4_kv_quant(0).unwrap(), KvQuantMode::F32);
         assert_eq!(parse_qwen4_kv_quant(8).unwrap(), KvQuantMode::Int8);
         assert!(parse_qwen4_kv_quant(4).is_err());
+    }
+
+    #[cfg(feature = "qwen4exp")]
+    #[test]
+    fn resolve_qwen4_dflash_tap_layers_handles_auto_csv_and_config() {
+        assert_eq!(
+            resolve_qwen4_dflash_tap_layers(Some("auto"), None, 40, 1).unwrap(),
+            vec![20, 24, 28, 32, 36]
+        );
+        assert_eq!(
+            resolve_qwen4_dflash_tap_layers(Some("19, 23, 27, 31, 35"), None, 40, 1).unwrap(),
+            vec![20, 24, 28, 32, 36]
+        );
+        assert!(resolve_qwen4_dflash_tap_layers(Some("off"), None, 40, 1).unwrap().is_empty());
+        assert!(resolve_qwen4_dflash_tap_layers(Some("40"), None, 40, 1).is_err());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rlx_dflash_taps_from_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &tmp,
+            r#"{"dflash_config":{"target_layers":[1, 3, 5]}}"#,
+        )
+        .unwrap();
+        let got = resolve_qwen4_dflash_tap_layers(None, Some(&tmp), 40, 1).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(got, vec![2, 4, 6]);
     }
 }

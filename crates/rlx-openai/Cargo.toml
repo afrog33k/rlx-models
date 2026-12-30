@@ -16,6 +16,8 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 rlx-serve = { workspace = true }
 rlx-core = { workspace = true, features = ["tokenizer"] }
+rlx-driver = { workspace = true }
+rlx-collectives = { workspace = true }
 rlx-text = { workspace = true }
 rlx-runtime = { workspace = true }
 rlx-qwen3 = { workspace = true }
@@ -31,6 +33,7 @@ rlx-qwen4exp = { workspace = true, optional = true }
 
 [features]
 default = []
+rdma = ["rlx-driver/rdma"]
 laguna = ["dep:rlx-laguna"]
 qwen35 = ["dep:rlx-qwen35"]
 gemma = ["dep:rlx-gemma"]

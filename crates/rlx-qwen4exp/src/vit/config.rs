@@ -54,9 +54,18 @@ pub struct VisionConfig {
 
 /// Default vision-token floor when the file pins no `image_min_pixels`.
 ///
-/// In post-merge **tokens**, not pixels: fewer tokens is a faster ViT *and* a
-/// shorter multimodal LM prefill, at some loss of fine detail.
-const DEFAULT_MIN_VISION_TOKENS: usize = 576;
+/// In post-merge **tokens**, not pixels: 64 matches Qwen4's ~65k min_pixels
+/// floor so small crops (`256x256` -> 64 tok) and 360p frames (`640x360` -> 220
+/// tok) are not bloated 3x-9x up to 576 tokens while keeping >=576-token images
+/// unchanged.
+const DEFAULT_MIN_VISION_TOKENS: usize = 64;
+
+fn default_min_vision_tokens() -> usize {
+    rlx_ir::env::var("RLX_QWEN4EXP_MIN_VISION_TOKENS")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MIN_VISION_TOKENS)
+}
 /// Default ceiling, matching Qwen3-VL's processor (`16777216` longest-edge
 /// pixels is the preprocessor's bound; this is the token-equivalent cap).
 const DEFAULT_MAX_VISION_TOKENS: usize = 4096;
@@ -206,7 +215,7 @@ impl VisionConfig {
             // token budget, which is the quantity that actually matters.
             image_min_pixels: u32opt("clip.vision.image_min_pixels")
                 .map(|v| v as usize)
-                .unwrap_or(DEFAULT_MIN_VISION_TOKENS * per_token),
+                .unwrap_or_else(|| default_min_vision_tokens() * per_token),
             image_max_pixels: u32opt("clip.vision.image_max_pixels")
                 .map(|v| v as usize)
                 .unwrap_or(DEFAULT_MAX_VISION_TOKENS * per_token),

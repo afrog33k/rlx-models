@@ -280,6 +280,16 @@ impl ShortlistPlan {
         }
     }
 
+    /// Qwen4-35B-A3B tighter 64K shortlist layout (`65536` + `[248032..248096)`).
+    pub const fn qwen4_64k() -> Self {
+        Self {
+            common_end: 65_536,
+            ctrl_start: 248_032,
+            ctrl_end: 248_096,
+            mask_tokens: [248_058, 248_077],
+        }
+    }
+
     #[inline]
     pub const fn total_rows(&self) -> usize {
         self.common_end + (self.ctrl_end - self.ctrl_start)
@@ -330,6 +340,13 @@ fn dflash_vocab_plan(vocab_size: usize) -> Option<VocabHeadPlan> {
             let t = v.trim();
             if t == "0" {
                 None
+            } else if t.eq_ignore_ascii_case("64k") || t == "65600" {
+                let sl64 = ShortlistPlan::qwen4_64k();
+                if vocab_size >= sl64.ctrl_end {
+                    Some(VocabHeadPlan::Shortlist(sl64))
+                } else {
+                    Some(VocabHeadPlan::Prefix(65_536usize.min(vocab_size)))
+                }
             } else if t.eq_ignore_ascii_case("shortlist")
                 || t.eq_ignore_ascii_case("98k")
                 || t == "98368"
@@ -468,6 +485,86 @@ pub fn build_kv_inject_graph_with_rocm_opts(
     let fused = g.input("dflash_fused", Shape::new(&[batch, seq, h], f));
     let cos = g.input("rope_cos", Shape::new(&[seq, half], f));
     let sin = g.input("rope_sin", Shape::new(&[seq, half], f));
+    let fuse_qk = rocm_fused
+        && batch == 1
+        && cfg.rope_style == rlx_ir::RopeStyle::NeoX
+        && dh <= 256
+        && dh.is_multiple_of(2);
+
+    let mut outs = Vec::with_capacity(cfg.num_hidden_layers * 2);
+    for il in 0..cfg.num_hidden_layers {
+        let p = format!("blk.{il}");
+        let kv_shape = Shape::new(&[batch, seq, cfg.kv_proj_dim()], f);
+
+        let (kw, ks) = load_proj(
+            &mut g,
+            &mut params,
+            packed,
+            weights,
+            &format!("{p}.attn_k.weight"),
+        )?;
+        let (vw, vs) = load_proj(
+            &mut g,
+            &mut params,
+            packed,
+            weights,
+            &format!("{p}.attn_v.weight"),
+        )?;
+        let k = emit_proj(&mut g, fused, kw, ks, kv_shape.clone());
+        let v = emit_proj(&mut g, fused, vw, vs, kv_shape);
+
+        let kn = load_norm(
+            &mut g,
+            &mut params,
+            weights,
+            &format!("{p}.attn_k_norm.weight"),
+        )?;
+        let k = if fuse_qk {
+            emit_per_head_rms_rope(&mut g, k, kn, cos, sin, seq, nkv, dh, eps)
+        } else {
+            let k = per_head_rms(&mut g, k, kn, zero_dh, batch, seq, nkv, dh, eps);
+            g.rope_styled(k, cos, sin, dh, cfg.rope_style)
+        };
+
+        outs.push(k);
+        outs.push(v);
+    }
+
+    g.set_outputs(outs);
+    Ok((g, params))
+}
+
+/// Fused encoder + KV injection pass: runs `fc -> enc.output_norm -> per-layer K/V + K-norm + RoPE`
+/// in a single compiled graph so `dflash_fused` never leaves device memory or forces a host sync.
+pub fn build_enc_kv_inject_graph_with_rocm_opts(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    seq: usize,
+    rocm_fused: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params)> {
+    let mut g = Graph::new("dflash_enc_kv_inject");
+    let mut params: Params = HashMap::new();
+    let f = DType::F32;
+    let (h, dh, nkv) = (cfg.hidden_size, cfg.head_dim, cfg.num_key_value_heads);
+    let eps = cfg.rms_norm_eps as f32;
+    let half = dh / 2;
+
+    let zero_h = zero_beta(&mut g, &mut params, "dflash.zero_beta.hidden", h);
+    let zero_dh = zero_beta(&mut g, &mut params, "dflash.zero_beta.head_dim", dh);
+    let taps = g.input(
+        "dflash_taps",
+        Shape::new(&[batch, seq, cfg.fused_input_dim()], f),
+    );
+    let cos = g.input("rope_cos", Shape::new(&[seq, half], f));
+    let sin = g.input("rope_sin", Shape::new(&[seq, half], f));
+
+    let (fc_w, fc_s) = load_proj(&mut g, &mut params, packed, weights, "fc.weight")?;
+    let pre_fused = emit_proj(&mut g, taps, fc_w, fc_s, Shape::new(&[batch, seq, h], f));
+    let enc_n = load_norm(&mut g, &mut params, weights, "enc.output_norm.weight")?;
+    let fused = g.rms_norm(pre_fused, enc_n, zero_h, eps);
+
     let fuse_qk = rocm_fused
         && batch == 1
         && cfg.rope_style == rlx_ir::RopeStyle::NeoX

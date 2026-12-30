@@ -95,8 +95,9 @@ pub mod selector;
 pub mod speculate;
 
 pub use builder::{
-    DecoderOutputs, build_decoder_graph, build_decoder_graph_with_opts, build_encoder_graph,
-    build_kv_inject_graph, rope_tables,
+    DecoderOutputs, build_decoder_graph, build_decoder_graph_with_opts,
+    build_enc_kv_inject_graph_with_rocm_opts, build_encoder_graph, build_kv_inject_graph,
+    rope_tables,
 };
 pub use config::{Dflash2Config, DflashConfig, hf_to_dflash_name};
 pub use conv::{ConvSide, emit_dyn_conv};

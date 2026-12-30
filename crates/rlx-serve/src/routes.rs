@@ -15,6 +15,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
+use rlx_runtime::lm::SnapshotWireFormat;
 use std::convert::Infallible;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -22,6 +23,8 @@ use tokio_stream::wrappers::ReceiverStream;
 pub struct SessionModelQuery {
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 pub async fn health() -> &'static str {
@@ -172,6 +175,42 @@ pub async fn metrics(State(st): State<AppState>) -> Response {
             "rlx_dflash_last_acceptance_length{{model=\"{m}\"}} {:.6}",
             s.last_acceptance_length
         );
+    }
+    for (metric, help, mtype) in [
+        ("rlx_dflash_draft_ms_total", "Total DFlash draft phase time in ms.", "counter"),
+        ("rlx_dflash_verify_ms_total", "Total DFlash target verify phase time in ms.", "counter"),
+        ("rlx_dflash_commit_ms_total", "Total DFlash KV/state commit phase time in ms.", "counter"),
+        ("rlx_dflash_inject_ms_total", "Total DFlash drafter tap-inject phase time in ms.", "counter"),
+        ("rlx_dflash_bucket_switch_ms_total", "Total DFlash verify bucket switch blit time in ms.", "counter"),
+    ] {
+        let _ = writeln!(body, "# HELP {metric} {help}\n# TYPE {metric} {mtype}");
+        for s in &snaps {
+            let m = escape_prom_label(&s.model);
+            let val = match metric {
+                "rlx_dflash_draft_ms_total" => s.draft_ms_total,
+                "rlx_dflash_verify_ms_total" => s.verify_ms_total,
+                "rlx_dflash_commit_ms_total" => s.commit_ms_total,
+                "rlx_dflash_inject_ms_total" => s.inject_ms_total,
+                _ => s.bucket_switch_ms_total,
+            };
+            let _ = writeln!(body, "{metric}{{model=\"{m}\"}} {val:.6}");
+        }
+    }
+    for (metric, help, mtype) in [
+        ("rlx_dflash_bucket_switches_total", "Total DFlash verify bucket transitions.", "counter"),
+        ("rlx_dflash_slim_rounds_total", "Total DFlash rounds run on slim bucket.", "counter"),
+        ("rlx_dflash_base_rounds_total", "Total DFlash rounds run on base bucket.", "counter"),
+    ] {
+        let _ = writeln!(body, "# HELP {metric} {help}\n# TYPE {metric} {mtype}");
+        for s in &snaps {
+            let m = escape_prom_label(&s.model);
+            let val = match metric {
+                "rlx_dflash_bucket_switches_total" => s.bucket_switches_total,
+                "rlx_dflash_slim_rounds_total" => s.slim_rounds_total,
+                _ => s.base_rounds_total,
+            };
+            let _ = writeln!(body, "{metric}{{model=\"{m}\"}} {val}");
+        }
     }
 
     let mut resp = (StatusCode::OK, body).into_response();
@@ -568,11 +607,13 @@ pub async fn session_export(
     Query(q): Query<SessionModelQuery>,
 ) -> Result<Response, ApiError> {
     let model = q.model.unwrap_or_default();
+    let fmt = SnapshotWireFormat::parse_str(q.format.as_deref().unwrap_or(""))
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let engine = st
         .backend
         .resolve(&model)
         .ok_or_else(|| ApiError::bad_request(format!("unknown model: {model}")))?;
-    let wire = tokio::task::spawn_blocking(move || engine.export_session_wire())
+    let wire = tokio::task::spawn_blocking(move || engine.export_session_wire_with_format(fmt))
         .await
         .map_err(|e| ApiError::internal(format!("join: {e}")))?
         .map_err(|e| ApiError::bad_request(format!("session export: {e}")))?;

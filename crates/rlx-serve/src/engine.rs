@@ -17,7 +17,9 @@ use rlx_core::lm_host_driven::HostDriven;
 use rlx_core::prompt_cache::{PromptCache, lower_current_thread_priority};
 use rlx_qwen3::SampleOpts;
 use rlx_qwen3::sampling::{apply_logit_bias, sample_token_with_history, softmax_logits};
-use rlx_runtime::lm::{LmRunner, SessionExtraState, SessionSnapshot};
+use rlx_runtime::lm::{
+    LmRunner, SessionExtraState, SessionSnapshot, SnapshotWireFormat, WirePayloadSource,
+};
 use rlx_text::{ChatTemplate, StreamingDetokenizer, TokenizerHandle};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -263,6 +265,14 @@ pub struct SpecMetricsSnapshot {
     pub last_accepted_tokens: u64,
     pub last_verify_steps: u64,
     pub last_acceptance_length: f64,
+    pub draft_ms_total: f64,
+    pub verify_ms_total: f64,
+    pub commit_ms_total: f64,
+    pub inject_ms_total: f64,
+    pub bucket_switches_total: u64,
+    pub bucket_switch_ms_total: f64,
+    pub slim_rounds_total: u64,
+    pub base_rounds_total: u64,
 }
 
 /// One item in the generation stream.
@@ -382,6 +392,20 @@ pub fn run_generation(
     decode_loop(runner, req, logits, detok, emit)
 }
 
+/// Variant of [`run_generation`] taking a stateless single-token `piece`
+/// decoder for `json_schema` candidate probing so schema filtering never
+/// mutates a stateful [`StreamingDetokenizer`].
+pub fn run_generation_with_piece(
+    runner: &mut dyn LmRunner,
+    req: &GenRequest,
+    detok: &mut dyn FnMut(u32) -> Result<String>,
+    piece: &mut dyn FnMut(u32) -> Result<String>,
+    emit: &mut dyn FnMut(StreamItem) -> bool,
+) -> Result<()> {
+    let logits = runner.prefill_logits(&req.prompt_ids)?;
+    decode_loop_with_piece(runner, req, logits, detok, piece, emit)
+}
+
 /// The decode half of [`run_generation`]: sample from a pre-computed prefill
 /// `logits`, then loop. Split out so the engine can prefill with prompt-cache
 /// reuse and snapshot the prompt KV before decoding.
@@ -392,7 +416,21 @@ pub fn decode_loop(
     detok: &mut dyn FnMut(u32) -> Result<String>,
     emit: &mut dyn FnMut(StreamItem) -> bool,
 ) -> Result<()> {
-    decode_loop_tracking(runner, req, logits, detok, emit, None)
+    decode_loop_tracking(runner, req, logits, detok, None, emit, None)
+}
+
+/// Variant of [`decode_loop`] taking a stateless single-token `piece`
+/// decoder for `json_schema` candidate probing so schema filtering never
+/// mutates a stateful [`StreamingDetokenizer`].
+pub fn decode_loop_with_piece(
+    runner: &mut dyn LmRunner,
+    req: &GenRequest,
+    logits: Vec<f32>,
+    detok: &mut dyn FnMut(u32) -> Result<String>,
+    piece: &mut dyn FnMut(u32) -> Result<String>,
+    emit: &mut dyn FnMut(StreamItem) -> bool,
+) -> Result<()> {
+    decode_loop_tracking(runner, req, logits, detok, Some(piece), emit, None)
 }
 
 fn constrain_logits_to_schema(
@@ -450,6 +488,7 @@ fn decode_loop_tracking(
     req: &GenRequest,
     mut logits: Vec<f32>,
     detok: &mut dyn FnMut(u32) -> Result<String>,
+    mut piece: Option<&mut dyn FnMut(u32) -> Result<String>>,
     emit: &mut dyn FnMut(StreamItem) -> bool,
     mut live_tokens: Option<&mut Vec<u32>>,
 ) -> Result<()> {
@@ -463,7 +502,11 @@ fn decode_loop_tracking(
     for step in 0..req.max_tokens {
         apply_logit_bias(&mut logits, &req.bias);
         if let Some(ref prefix) = json_prefix {
-            constrain_logits_to_schema(&mut logits, prefix, &req.stop_ids, detok)?;
+            let probe_detok: &mut dyn FnMut(u32) -> Result<String> = match piece.as_deref_mut() {
+                Some(p) => p,
+                None => detok,
+            };
+            constrain_logits_to_schema(&mut logits, prefix, &req.stop_ids, probe_detok)?;
         }
         let tok = sample_token_with_history(&logits, &req.opts, &history, step as u64);
 
@@ -506,10 +549,12 @@ fn decode_loop_tracking(
             return Ok(()); // client disconnected
         }
         emitted = candidate;
-        history.push(tok);
-        logits = runner.decode_logits(tok)?;
-        if let Some(live) = live_tokens.as_deref_mut() {
-            live.push(tok);
+        if runner.supports_decode() || step + 1 < req.max_tokens {
+            history.push(tok);
+            logits = runner.decode_logits(tok)?;
+            if let Some(live) = live_tokens.as_deref_mut() {
+                live.push(tok);
+            }
         }
     }
 
@@ -710,13 +755,64 @@ pub trait Engine: Send + Sync {
     fn decode_token(&self, id: u32) -> String;
     /// Run one request to completion, pushing items to `emit`. Blocking.
     fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool);
-    /// Export the active or parked session snapshot in raw `RLXQ4SN1` binary format.
+    /// Export the active or parked session snapshot in raw `RLXQ4SN1` binary format (`F32`).
     fn export_session_wire(&self) -> Result<Vec<u8>> {
-        anyhow::bail!("session export is unsupported by this engine")
+        self.export_session_wire_with_format(SnapshotWireFormat::F32)
+    }
+    /// Export the active or parked session snapshot in `RLXQ4SN1` binary format using `fmt`.
+    fn export_session_wire_with_format(&self, fmt: SnapshotWireFormat) -> Result<Vec<u8>> {
+        if fmt == SnapshotWireFormat::F32 {
+            anyhow::bail!("session export is unsupported by this engine")
+        }
+        anyhow::bail!("compressed session export ({fmt:?}) is unsupported by this engine")
+    }
+    /// Export the active or parked session snapshot into a caller-owned reusable buffer `out`,
+    /// returning the serialized byte length in `&out[..n]`.
+    fn export_session_wire_into(&self, fmt: SnapshotWireFormat, out: &mut Vec<u8>) -> Result<usize> {
+        let wire = self.export_session_wire_with_format(fmt)?;
+        let n = wire.len();
+        if out.len() < n {
+            out.resize(n, 0);
+        }
+        out[..n].copy_from_slice(&wire);
+        Ok(n)
+    }
+    /// Zero-copy serialize ONLY captured `dflash.taps` pre-seed metadata into `out`
+    /// for two-stage pipelined RDMA overlap. Returns `Ok(None)` when unsupported.
+    fn export_taps_preseed_wire_into(
+        &self,
+        _fmt: SnapshotWireFormat,
+        _out: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    /// Zero-copy serialize the session wire payload without duplicating `dflash.taps`.
+    fn export_session_wire_without_taps_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Result<usize> {
+        self.export_session_wire_into(fmt, out)
     }
     /// Import a raw `RLXQ4SN1` binary session snapshot into this engine's runner.
     fn import_session_wire(&self, _wire: &[u8]) -> Result<SessionImportInfo> {
         anyhow::bail!("session import is unsupported by this engine")
+    }
+    /// Import a pipelined two-stage session (`taps_wire` followed by `recv_main`),
+    /// overlapping drafter tap seeding with the main RDMA transfer.
+    /// Returns `(info, import_after_xfer_ms)`.
+    fn import_session_wire_pipelined(
+        &self,
+        taps_wire: &[u8],
+        recv_main: &mut dyn WirePayloadSource,
+    ) -> Result<(SessionImportInfo, f64)> {
+        let _ = taps_wire;
+        let (main_wire, _xfer_ms) = recv_main
+            .recv_payload()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let t_imp = std::time::Instant::now();
+        let info = self.import_session_wire(main_wire)?;
+        Ok((info, t_imp.elapsed().as_secs_f64() * 1e3))
     }
     /// Speculative decoding telemetry snapshot for `/metrics`, if supported.
     fn spec_metrics(&self) -> Option<SpecMetricsSnapshot> {
@@ -1400,12 +1496,14 @@ impl Engine for SingleEngine {
 
         let mut detok = StreamingDetokenizer::new(&self.tokenizer, true);
         let mut detok_fn = |tok: u32| detok.push(tok);
+        let mut piece_fn = |tok: u32| self.tokenizer.decode(&[tok], true);
         let mut current_tokens = req.prompt_ids.clone();
         match decode_loop_tracking(
             runner.as_mut(),
             req,
             logits,
             &mut detok_fn,
+            Some(&mut piece_fn),
             emit,
             Some(&mut current_tokens),
         ) {
@@ -1423,34 +1521,82 @@ impl Engine for SingleEngine {
         }
     }
 
-    fn export_session_wire(&self) -> Result<Vec<u8>> {
+    fn export_session_wire_with_format(&self, fmt: SnapshotWireFormat) -> Result<Vec<u8>> {
         let runner = self.runner.lock().expect("runner mutex poisoned");
         if let Some(snap) = self.export_using_pool(runner.as_ref()) {
-            let wire = snap.to_wire_bytes();
+            let wire = snap.to_wire_bytes_with_format(fmt);
             self.pool.recycle_snapshot(snap);
             return Ok(wire);
         }
         drop(runner);
         let park = self.park.lock().expect("park mutex poisoned");
         if let Some(ref snap) = park.untiered_park {
-            return Ok(snap.to_wire_bytes());
+            return Ok(snap.to_wire_bytes_with_format(fmt));
         }
         anyhow::bail!("no active or parked session snapshot available to export")
     }
 
+    fn export_session_wire_into(&self, fmt: SnapshotWireFormat, out: &mut Vec<u8>) -> Result<usize> {
+        let runner = self.runner.lock().expect("runner mutex poisoned");
+        if let Some(n) = runner.export_session_wire_into(fmt, out) {
+            return Ok(n);
+        }
+        if let Some(snap) = self.export_using_pool(runner.as_ref()) {
+            let n = snap.to_wire_bytes_with_format_into(fmt, out);
+            self.pool.recycle_snapshot(snap);
+            return Ok(n);
+        }
+        drop(runner);
+        let park = self.park.lock().expect("park mutex poisoned");
+        if let Some(ref snap) = park.untiered_park {
+            return Ok(snap.to_wire_bytes_with_format_into(fmt, out));
+        }
+        anyhow::bail!("no active or parked session snapshot available to export")
+    }
+
+    fn export_taps_preseed_wire_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<usize>> {
+        let runner = self.runner.lock().expect("runner mutex poisoned");
+        Ok(runner.export_taps_preseed_wire_into(fmt, out))
+    }
+
+    fn export_session_wire_without_taps_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Result<usize> {
+        let runner = self.runner.lock().expect("runner mutex poisoned");
+        if let Some(n) = runner.export_session_wire_without_taps_into(fmt, out) {
+            return Ok(n);
+        }
+        drop(runner);
+        self.export_session_wire_into(fmt, out)
+    }
+
     fn import_session_wire(&self, wire: &[u8]) -> Result<SessionImportInfo> {
-        let snap = SessionSnapshot::from_wire_bytes(wire)?;
+        let (mut bufs, initial_len) = self.pool.take_all();
+        let snap_res = SessionSnapshot::from_wire_bytes_into(wire, &mut bufs);
+        self.pool.return_after_export(bufs, initial_len);
+        let snap = snap_res?;
         let tokens_len = snap.tokens.len();
         let past_len = snap.kv.past_len;
         let mut runner = self.runner.lock().expect("runner mutex poisoned");
         if !runner.restore_session(&snap) {
+            drop(runner);
+            self.pool.recycle_snapshot(snap);
             anyhow::bail!("runner declined restored RLXQ4SN1 session snapshot");
         }
         drop(runner);
-        {
+        let prev = {
             let mut park = self.park.lock().expect("park mutex poisoned");
             park.live_tokens = snap.tokens.clone();
-            park.untiered_park = Some(snap);
+            park.untiered_park.replace(snap)
+        };
+        if let Some(old) = prev {
+            self.pool.recycle_snapshot(old);
         }
         Ok(SessionImportInfo {
             model: self.model_id.clone(),
@@ -1667,6 +1813,63 @@ mod tests {
         assert!(lp.logprob <= 0.0);
         assert_eq!(lp.top.len(), 3);
         assert_eq!(lp.top[0].0, 5); // argmax is the one-hot token
+    }
+
+    #[test]
+    fn decode_loop_with_piece_schema_probing_does_not_mutate_streaming_detok() {
+        // Vocab: 0 = "bad", 1 = "{", 2 = "}", 3 = EOS.
+        // Without filtering, runner prefers token 0 ("bad") first, then 1, 2, 3.
+        struct SchemaMockRunner;
+        impl LmRunner for SchemaMockRunner {
+            fn family(&self) -> &'static str {
+                "schema-mock"
+            }
+            fn vocab_size(&self) -> usize {
+                4
+            }
+            fn predict_logits(&mut self, _p: &[u32]) -> Result<Vec<f32>> {
+                Ok(vec![0.0; 4])
+            }
+            fn prefill_logits(&mut self, _p: &[u32]) -> Result<Vec<f32>> {
+                Ok(vec![10.0, 5.0, 1.0, -5.0])
+            }
+            fn decode_logits(&mut self, tok: u32) -> Result<Vec<f32>> {
+                Ok(match tok {
+                    1 => vec![10.0, 1.0, 5.0, 2.0],
+                    _ => vec![10.0, 1.0, 1.0, 5.0],
+                })
+            }
+        }
+        let mut r = req(8);
+        r.stop_ids = vec![3];
+        r.json_schema = Some(rlx_runtime::model::json_schema::JsonSchema::any());
+        let vocab = ["bad", "{", "}", "<eos>"];
+        let mut detok_calls: Vec<u32> = Vec::new();
+        let mut detok_state = String::new();
+        let mut detok = |tok: u32| {
+            detok_calls.push(tok);
+            let s = vocab[tok as usize];
+            detok_state.push_str(s);
+            Ok(s.to_string())
+        };
+        let mut piece_calls = 0usize;
+        let mut piece = |tok: u32| {
+            piece_calls += 1;
+            Ok(vocab[tok as usize].to_string())
+        };
+        let mut emitted_text = String::new();
+        let mut runner = SchemaMockRunner;
+        run_generation_with_piece(&mut runner, &r, &mut detok, &mut piece, &mut |item| {
+            if let StreamItem::Token { text, .. } = item {
+                emitted_text.push_str(&text);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(emitted_text, "{}");
+        assert_eq!(detok_calls, vec![1, 2]);
+        assert_eq!(detok_state, "{}");
+        assert!(piece_calls > 2);
     }
 
     /// Stateful mock runner whose next-token logits depend deterministically on
@@ -2126,5 +2329,87 @@ mod tests {
         let cont_src = run_engine_req(&src, cont.clone(), 2);
         let cont_dst = run_engine_req(&dst, cont, 2);
         assert_eq!(cont_dst, cont_src);
+    }
+
+    #[test]
+    fn prefill_only_runner_skips_trailing_decode_on_max_tokens_one() {
+        struct PrefillOnlyMockRunner {
+            inner: StatefulMockRunner,
+            decode_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl LmRunner for PrefillOnlyMockRunner {
+            fn family(&self) -> &'static str {
+                "prefill-only-mock"
+            }
+            fn vocab_size(&self) -> usize {
+                self.inner.vocab_size()
+            }
+            fn predict_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+                self.prefill_logits(prompt_ids)
+            }
+            fn prefill_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+                self.inner.prefill_logits(prompt_ids)
+            }
+            fn decode_logits(&mut self, _token: u32) -> Result<Vec<f32>> {
+                self.decode_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                anyhow::bail!("decode is disabled on a --prefill-only runner")
+            }
+            fn supports_decode(&self) -> bool {
+                false
+            }
+            fn export_session(&self) -> Option<SessionSnapshot> {
+                self.inner.export_session()
+            }
+        }
+
+        let decode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = SingleEngine::new(
+            Box::new(PrefillOnlyMockRunner {
+                inner: StatefulMockRunner::new(64, 256),
+                decode_calls: Arc::clone(&decode_calls),
+            }),
+            test_tokenizer(),
+            None,
+            vec![],
+            "qwen4".into(),
+        );
+        let dst = SingleEngine::new(
+            Box::new(StatefulMockRunner::new(64, 256)),
+            test_tokenizer(),
+            None,
+            vec![],
+            "qwen4".into(),
+        );
+
+        let out = run_engine_req(&engine, vec![10, 20, 30], 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(decode_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let wire = engine.export_session_wire().expect("prompt wire snapshot");
+        let info = dst.import_session_wire(&wire).expect("import prompt wire");
+        assert_eq!(info.tokens, 3);
+        assert_eq!(info.past_len, 3);
+
+        // Requesting >1 tokens still invokes decode_logits and propagates the error.
+        let mut got_err = false;
+        let req2 = GenRequest {
+            prompt_ids: vec![10, 20, 30],
+            opts: SampleOpts::greedy(),
+            bias: vec![],
+            max_tokens: 2,
+            stop_ids: vec![],
+            stop_strings: vec![],
+            want_logprobs: None,
+            json_schema: None,
+        };
+        engine.run(&req2, &mut |item| {
+            if matches!(item, StreamItem::Error(_)) {
+                got_err = true;
+            }
+            true
+        });
+        assert!(got_err, "max_tokens=2 must still fail on prefill-only runner");
+        assert_eq!(decode_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

@@ -398,6 +398,22 @@ impl VerifyCostModel {
         )
     }
 
+    /// Hardware-calibrated preset for Apple M2 Ultra (76 GPU cores, 800 GB/s,
+    /// Metal 3.2, Shuffle-Row FP32 + Grouped MoE UD-IQ4_XS + DFlash2:
+    /// `m<=4 ~20.5ms`, `m=5..8 ~24.6ms` (1.20×), `m=9..16 ~35.9ms` (1.75×),
+    /// `draft ~2.86ms` (~0.14×), mild QSA slope `0.08 ms/1K`).
+    pub fn m2_ultra() -> Self {
+        Self {
+            costs: [
+                1.00, 1.00, 1.00, 1.00, 1.20, 1.20, 1.20, 1.20, 1.75, 1.75, 1.75, 1.75, 1.75,
+                1.75, 1.75, 1.75,
+            ],
+            draft_overhead: 0.14,
+            c0_base_ms: 20.5,
+            qsa_slope_ms: 0.08,
+        }
+    }
+
     /// Hardware-calibrated preset for AMD Strix Halo (`gfx1151`), using
     /// Ciru-CROWN's piecewise verify model (`dflash_selector.loom`):
     /// - `M=1` (`w=0`): `c0_base = 22.52` ms
@@ -444,6 +460,8 @@ impl VerifyCostModel {
                 let s = raw.trim().to_ascii_lowercase();
                 if s == "strix_halo" || s == "strix" || s == "gfx1151" {
                     Self::strix_halo()
+                } else if s == "m2_ultra" || s == "m2u" {
+                    Self::m2_ultra()
                 } else if s == "r9700" || s == "gfx1201" {
                     Self::r9700()
                 } else {
@@ -481,6 +499,8 @@ impl VerifyCostModel {
                     .is_some_and(|a| a.starts_with("gfx115"));
                 if is_strix {
                     Self::strix_halo()
+                } else if cfg!(target_os = "macos") {
+                    Self::m2_ultra()
                 } else {
                     Self::r9700()
                 }
@@ -1696,5 +1716,16 @@ mod tests {
             &dec_hi.blocks[0].tokens[..dec_lo.blocks[0].tokens.len()],
             dec_lo.blocks[0].tokens.as_slice()
         );
+    }
+
+    #[test]
+    fn m2_ultra_bucket_flat_selects_full_slim_or_base_buckets() {
+        let cfg = RatePruneConfig::default();
+        let m2u = VerifyCostModel::m2_ultra();
+        let uncertain = [0.60, 0.50, 0.40, 0.30, 0.25, 0.20, 0.15];
+        assert_eq!(cfg.optimal_k(&uncertain, &m2u, 512), 3);
+
+        let confident = [0.95; 7];
+        assert_eq!(cfg.optimal_k(&confident, &m2u, 512), 7);
     }
 }

@@ -626,13 +626,43 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
     fused_gpu_ops: bool,
     rocm_fused_ops: bool,
 ) -> Result<(BuiltModel, DecodeLayout)> {
+    build_qwen4exp_step_flow_with_gpu_ops(
+        cfg,
+        weights,
+        cap,
+        chunk,
+        output,
+        scan_mode,
+        opts,
+        fused_gpu_ops,
+        rocm_fused_ops,
+        rocm_fused_ops,
+    )
+}
+
+/// [`build_qwen4exp_step_flow_with_rocm_fused`] with independent control over
+/// GPU-lowered QSA long-context / Int8 KV ops (`gpu_qsa_kv_ops`), allowing Metal
+/// to enable GPU-resident QSA + Int8 KV without ROCm-only ops.
+#[allow(clippy::too_many_arguments)]
+pub fn build_qwen4exp_step_flow_with_gpu_ops(
+    cfg: &Qwen4ExpConfig,
+    weights: &mut dyn WeightSource,
+    cap: usize,
+    chunk: usize,
+    output: OutputKind,
+    scan_mode: ScanState,
+    opts: DecodeStepOpts,
+    fused_gpu_ops: bool,
+    rocm_fused_ops: bool,
+    gpu_qsa_kv_ops: bool,
+) -> Result<(BuiltModel, DecodeLayout)> {
     let host_embed = opts.host_embed;
     let qsa_long_ctx = opts.qsa_long_ctx;
     let kv_quant = opts.kv_quant;
     let verify_resident = opts.verify_resident;
     let lazy_gdn_ring = opts.lazy_gdn_ring;
     let argmax_logits = opts.argmax_logits && matches!(output, OutputKind::Logits);
-    let gpu_lowered_qsa_kv = rocm_fused_ops && (qsa_long_ctx || kv_quant == KvQuantMode::Int8);
+    let gpu_lowered_qsa_kv = gpu_qsa_kv_ops && (qsa_long_ctx || kv_quant == KvQuantMode::Int8);
     let resident_kv = if gpu_lowered_qsa_kv {
         true
     } else if kv_quant == KvQuantMode::Int8 || qsa_long_ctx {
@@ -644,16 +674,16 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
     let last_row_logits = opts.last_row_logits && chunk > 1 && matches!(output, OutputKind::Logits);
     let tap_layers = opts.tap_layers.clone();
     cfg.validate()?;
-    if verify_resident && (qsa_long_ctx || kv_quant == KvQuantMode::Int8) && !rocm_fused_ops {
+    if verify_resident && (qsa_long_ctx || kv_quant == KvQuantMode::Int8) && !gpu_qsa_kv_ops {
         bail!(
-            "qwen4exp: verify_resident GPU handles for qsa_long_ctx / int8 KV require ROCm fused ops"
+            "qwen4exp: verify_resident GPU handles for qsa_long_ctx / int8 KV require GPU QSA/KV fused ops"
         );
     }
     if verify_resident && scan_mode != ScanState::Portable {
         bail!("qwen4exp: verify_resident requires ScanState::Portable input handles");
     }
-    if lazy_gdn_ring && (!verify_resident || !rocm_fused_ops) {
-        bail!("qwen4exp: lazy_gdn_ring requires verify_resident and rocm_fused_ops");
+    if lazy_gdn_ring && !verify_resident {
+        bail!("qwen4exp: lazy_gdn_ring requires verify_resident");
     }
     for &tl in &tap_layers {
         if tl > cfg.num_hidden_layers
@@ -1322,16 +1352,24 @@ pub fn build_qwen4exp_step_flow_with_rocm_fused(
                 let mut gb = HirMut::new(emit.hir());
                 let out_head = if argmax_logits {
                     let rows = if last_row_logits { 1 } else { chunk };
-                    gb.add_node(
-                        Op::Sample {
-                            top_k: 0,
-                            top_p: 1.0,
-                            temperature: 1.0,
-                            seed: 0,
-                        },
-                        vec![y],
-                        Shape::new(&[rows], f),
-                    )
+                    if rocm_fused_ops {
+                        gb.add_node(
+                            Op::Sample {
+                                top_k: 0,
+                                top_p: 1.0,
+                                temperature: 1.0,
+                                seed: 0,
+                            },
+                            vec![y],
+                            Shape::new(&[rows], f),
+                        )
+                    } else {
+                        gb.add_node(
+                            Op::TopK { k: 1 },
+                            vec![y],
+                            Shape::new(&[rows, 1], f),
+                        )
+                    }
                 } else {
                     y
                 };
@@ -1577,7 +1615,8 @@ impl DecodeSession {
     pub(crate) fn record_mrope_positions(&mut self, start_slot: usize, sections: &[[usize; 4]]) {
         if self.slot_mrope.len() < start_slot {
             let old_len = self.slot_mrope.len();
-            self.slot_mrope.reserve(start_slot - old_len + sections.len());
+            self.slot_mrope
+                .reserve(start_slot - old_len + sections.len());
             for slot in old_len..start_slot {
                 self.slot_mrope.push(slot.saturating_sub(self.mrope_delta));
             }
@@ -1601,7 +1640,6 @@ fn mrope_pos_from(slot_mrope: &[usize], mrope_delta: usize, slot: usize) -> usiz
 }
 
 impl DecodeSession {
-
     /// Bytes of state moved in+out per token — the portability tax of threading
     /// state through I/O instead of mutating it in place.
     pub fn state_bytes(&self) -> usize {
@@ -2497,6 +2535,28 @@ impl DecodeSession {
         self.history.extend_from_slice(history);
         true
     }
+
+    pub(crate) fn ngram_context(&self) -> usize {
+        self.ngram_context
+    }
+
+    /// Update only host control/mask metadata (`pos`, `mask`, `pad`, `shift`,
+    /// `history`) without copying KV/GDN/PLE payloads into dead host buffers
+    /// when GPU-resident handles own the state.
+    pub(crate) fn restore_metadata_only(&mut self, pos: usize, history: &[u32]) -> bool {
+        if pos > self.cap || history.len() > self.ngram_context {
+            return false;
+        }
+        self.pos = pos;
+        self.mask[..pos].fill(1.0);
+        self.mask[pos..self.cap].fill(0.0);
+        self.mask[self.cap..].fill(1.0);
+        self.pad.fill(1.0);
+        self.shift = [0.0];
+        self.history.clear();
+        self.history.extend_from_slice(history);
+        true
+    }
 }
 
 /// Pop a reusable `Vec<f32>` buffer from `recycle` (preferring the smallest
@@ -3060,5 +3120,49 @@ mod tests {
                 "commit={commit} post-rollback next_tok logits max_diff={max_diff}"
             );
         }
+    }
+
+    #[test]
+    fn restore_metadata_only_updates_control_without_touching_kv_buffers() {
+        let cfg = tiny_config(128);
+        let cap = 16usize;
+        let layout = DecodeLayout::build_with_longctx_opts(
+            &cfg,
+            cfg.vocab_size,
+            4,
+            ScanState::Portable,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            &[],
+            false,
+            KvQuantMode::F32,
+            false,
+        );
+        let mut session = DecodeSession::with_chunk(&cfg, layout, cap, 4);
+
+        // Sentinel values inside KV/GDN/PLE host slices must remain untouched.
+        session.attn_cache_mut(0).0.fill(42.5);
+        session.gdn_conv_mut(0).fill(-7.25);
+        session.gdn_scan_mut(0).fill(3.5);
+        session.ple_conv_mut(0).fill(-1.75);
+
+        let hist = vec![10u32, 20u32];
+        assert!(session.restore_metadata_only(5, &hist));
+        assert!(!session.restore_metadata_only(cap + 1, &hist));
+        assert_eq!(session.position(), 5);
+        assert_eq!(session.ngram_history(), &[10, 20]);
+        assert!(session.mask[..5].iter().all(|&m| m == 1.0));
+        assert!(session.mask[5..cap].iter().all(|&m| m == 0.0));
+        assert!(session.mask[cap..].iter().all(|&m| m == 1.0));
+        assert!(session.pad.iter().all(|&p| p == 1.0));
+        assert_eq!(session.shift, [0.0]);
+        assert!(session.attn_cache(0).0.iter().all(|&v| v == 42.5));
+        assert!(session.gdn_conv(0).iter().all(|&v| v == -7.25));
+        assert!(session.gdn_scan(0).iter().all(|&v| v == 3.5));
+        assert!(session.ple_conv(0).iter().all(|&v| v == -1.75));
     }
 }

@@ -75,6 +75,16 @@ pub fn qwen4_rocm_fused_ops_for(device: rlx_runtime::Device) -> bool {
     ) && qwen4_fused_ops_env_enabled()
 }
 
+/// True when `device` supports the GPU-lowered QSA long-context + int8 KV ops
+/// (`rlx.qwen4_qsa_append_and_select`, `rlx.qwen4_kv_q8_quantize`, `rlx.qwen4_kv_q8_attend`).
+pub fn qwen4_gpu_qsa_kv_for(device: rlx_runtime::Device) -> bool {
+    matches!(
+        device,
+        rlx_runtime::Device::Cuda | rlx_runtime::Device::Rocm | rlx_runtime::Device::Metal
+    ) && qwen4_fused_ops_env_enabled()
+        && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_QSA_KV")
+}
+
 #[derive(Clone, Copy)]
 enum Qwen4CustomOpKind {
     HcGroupedRmsNorm,

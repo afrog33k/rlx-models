@@ -41,7 +41,7 @@ use crate::attention::KvQuantMode;
 use crate::config::{PleHash, Qwen4ExpConfig};
 use crate::decode::{
     DecodeLayout, DecodeNames, DecodeSession, DecodeStepOpts, ScanState,
-    build_qwen4exp_step_flow_with_rocm_fused, commit_qsa_kv_gpu_step,
+    build_qwen4exp_step_flow_with_gpu_ops, commit_qsa_kv_gpu_step,
 };
 use crate::flow::{EMBED_KEY, OutputKind, ROPE_COS_INPUT, ROPE_SIN_INPUT};
 use crate::ple::{GgufPleRows, PleRowSource, RamPleRows, ngram_embeddings_batch, ple_embed_input};
@@ -542,6 +542,7 @@ impl Qwen4TapExporter {
         let (cap, qsa_long_ctx) = resolve_export_cap(&cfg, opts.cap, chunk)?;
         let fused = crate::common::qwen4_fused_ops_for(opts.device);
         let rocm_fused = crate::common::qwen4_rocm_fused_ops_for(opts.device);
+        let gpu_qsa_kv = crate::common::qwen4_gpu_qsa_kv_for(opts.device);
 
         let mut raw_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)
             .with_context(|| format!("qwen4exp(tap-export): opening {gguf:?}"))?;
@@ -576,7 +577,7 @@ impl Qwen4TapExporter {
             kv_quant: opts.kv_quant,
         };
         let (built, layout) = with_weight_source(&cfg, &mut shared_loader, opts.packed, |src| {
-            build_qwen4exp_step_flow_with_rocm_fused(
+            build_qwen4exp_step_flow_with_gpu_ops(
                 &cfg,
                 src,
                 cap,
@@ -586,6 +587,7 @@ impl Qwen4TapExporter {
                 step_opts,
                 fused,
                 rocm_fused,
+                gpu_qsa_kv,
             )
         })?;
         let scope = next_param_scope(gguf);
@@ -655,6 +657,7 @@ impl Qwen4TapExporter {
         let (cap, qsa_long_ctx) = resolve_export_cap(&cfg, opts.cap, chunk)?;
         let fused = crate::common::qwen4_fused_ops_for(opts.device);
         let rocm_fused = crate::common::qwen4_rocm_fused_ops_for(opts.device);
+        let gpu_qsa_kv = crate::common::qwen4_gpu_qsa_kv_for(opts.device);
 
         let step_opts = DecodeStepOpts {
             host_embed: false,
@@ -669,7 +672,7 @@ impl Qwen4TapExporter {
             kv_quant: opts.kv_quant,
         };
         let mut split = crate::merged::SplitMergedSource::new(&cfg, weights);
-        let (built, layout) = build_qwen4exp_step_flow_with_rocm_fused(
+        let (built, layout) = build_qwen4exp_step_flow_with_gpu_ops(
             &cfg,
             &mut split,
             cap,
@@ -679,6 +682,7 @@ impl Qwen4TapExporter {
             step_opts,
             fused,
             rocm_fused,
+            gpu_qsa_kv,
         )?;
         let scope = next_param_scope(Path::new("tap-export-source"));
         let graph =

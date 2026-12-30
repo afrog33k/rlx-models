@@ -772,8 +772,14 @@ pub fn emit_attention_longctx(
 
     let mut gb = HirMut::new(emit.hir());
     let factor = nh / nkv.max(1);
-    let k_full = repeat_kv(&mut gb, k_seq, nkv, hd, factor);
-    let v_full = repeat_kv(&mut gb, v_seq, nkv, hd, factor);
+    let (k_full, v_full) = if nkv > 1 || factor <= 1 {
+        (k_seq, v_seq)
+    } else {
+        (
+            repeat_kv(&mut gb, k_seq, nkv, hd, factor),
+            repeat_kv(&mut gb, v_seq, nkv, hd, factor),
+        )
+    };
 
     let attn_shape = Shape::new(&[1, s, q_dim], f);
     let y = match (prefill_bias, kv_cache, cached_bias) {

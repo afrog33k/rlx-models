@@ -123,7 +123,8 @@ pub fn build_qwen4exp_vision_flow_with_options(
         .input(VISION_ROPE_COS_INPUT, Shape::new(&[n_pos, head_dim], f))
         .input(VISION_ROPE_SIN_INPUT, Shape::new(&[n_pos, head_dim], f))
         .plugin_named("vit", move |emit, _prev| {
-            let id = emit_vision_tower_with_options(emit, &cfg, img_w, img_h, &merge_idx, f16_linears)?;
+            let id =
+                emit_vision_tower_with_options(emit, &cfg, img_w, img_h, &merge_idx, f16_linears)?;
             Ok(Some(emit.wrap(id, out_shape.clone())))
         });
 
@@ -232,7 +233,16 @@ fn emit_vision_tower_with_options(
     };
 
     for il in 0..cfg.n_layer {
-        h = emit_vision_block(emit, &format!("v.blk.{il}"), h, cos, sin, cfg, n_pos, f16_linears)?;
+        h = emit_vision_block(
+            emit,
+            &format!("v.blk.{il}"),
+            h,
+            cos,
+            sin,
+            cfg,
+            n_pos,
+            f16_linears,
+        )?;
     }
 
     // `v.post_ln` IS the merger norm — applied once, before the spatial
@@ -289,11 +299,15 @@ fn emit_vision_block(
 
     let qkv = vit_linear(emit, &format!("{prefix}.attn_qkv.weight"), x2d, f16_linears)?;
     let qkv_b = emit.load_param(&format!("{prefix}.attn_qkv.bias"), false)?;
-    let scale = crate::common::scalar(
-        emit,
-        &format!("{prefix}.sdpa_scale"),
-        1.0 / (dh as f32).sqrt(),
-    );
+    let use_sdpa = f16_linears
+        && rlx_ir::env::var("RLX_QWEN4EXP_VISION_SDPA").as_deref() == Some("1");
+    let scale = (!use_sdpa).then(|| {
+        crate::common::scalar(
+            emit,
+            &format!("{prefix}.sdpa_scale"),
+            1.0 / (dh as f32).sqrt(),
+        )
+    });
 
     let attn2d = {
         let mut gb = HirMut::new(emit.hir());
@@ -305,28 +319,46 @@ fn emit_vision_block(
         let q = apply_axial_rope(&mut gb, q, cos, sin, seq, nh, dh);
         let k = apply_axial_rope(&mut gb, k, cos, sin, seq, nh, dh);
 
-        // SDPA as explicit matmul → softmax → matmul rather than the fused
-        // `Op::Attention`. Bidirectional ViT attention at ~1024 tokens is a
-        // shape the fused kernel handles badly on some backends, while batched
-        // GEMM is fast everywhere; the two are numerically the same with the
-        // default `1/√dh` score scale, which is folded into `q` here.
-        let (s, hh, d) = (si, nh as i64, dh as i64);
-        let qh = gb.reshape_(q, vec![1, s, hh, d]);
-        let qh = gb.transpose_(qh, vec![0, 2, 1, 3]);
-        let qh = gb.mul(qh, scale);
-        let kh = gb.reshape_(k, vec![1, s, hh, d]);
-        let kh = gb.transpose_(kh, vec![0, 2, 1, 3]);
-        let vh = gb.reshape_(v, vec![1, s, hh, d]);
-        let vh = gb.transpose_(vh, vec![0, 2, 1, 3]);
-        let kh_t = gb.transpose_(kh, vec![0, 1, 3, 2]);
-        let scores = gb.mm(qh, kh_t);
-        let probs = gb.sm(scores, 3);
-        let ctx = gb.mm(probs, vh);
-        let ctx = gb.transpose_(ctx, vec![0, 2, 1, 3]);
-        gb.reshape_(ctx, vec![si, ni])
+        if let Some(scale) = scale {
+            // Explicit matmul → softmax → matmul path (CPU / bisect override).
+            let (s, hh, d) = (si, nh as i64, dh as i64);
+            let qh = gb.reshape_(q, vec![1, s, hh, d]);
+            let qh = gb.transpose_(qh, vec![0, 2, 1, 3]);
+            let qh = gb.mul(qh, scale);
+            let kh = gb.reshape_(k, vec![1, s, hh, d]);
+            let kh = gb.transpose_(kh, vec![0, 2, 1, 3]);
+            let vh = gb.reshape_(v, vec![1, s, hh, d]);
+            let vh = gb.transpose_(vh, vec![0, 2, 1, 3]);
+            let kh_t = gb.transpose_(kh, vec![0, 1, 3, 2]);
+            let scores = gb.mm(qh, kh_t);
+            let probs = gb.sm(scores, 3);
+            let ctx = gb.mm(probs, vh);
+            let ctx = gb.transpose_(ctx, vec![0, 2, 1, 3]);
+            gb.reshape_(ctx, vec![si, ni])
+        } else {
+            let attn_shape = Shape::new(&[1, seq, n], DType::F32);
+            let ctx = gb.add_node(
+                rlx_ir::op::Op::Attention {
+                    num_heads: nh,
+                    head_dim: dh,
+                    v_head_dim: None,
+                    mask_kind: rlx_ir::op::MaskKind::None,
+                    score_scale: None,
+                    attn_logit_softcap: None,
+                },
+                vec![q, k, v],
+                attn_shape,
+            );
+            gb.reshape_(ctx, vec![si, ni])
+        }
     };
 
-    let attn_out = vit_linear(emit, &format!("{prefix}.attn_out.weight"), attn2d, f16_linears)?;
+    let attn_out = vit_linear(
+        emit,
+        &format!("{prefix}.attn_out.weight"),
+        attn2d,
+        f16_linears,
+    )?;
     let attn_out_b = emit.load_param(&format!("{prefix}.attn_out.bias"), false)?;
     let ln2_w = emit.load_param(&format!("{prefix}.ln2.weight"), false)?;
     let ln2_b = emit.load_param(&format!("{prefix}.ln2.bias"), false)?;
@@ -350,7 +382,12 @@ fn emit_vision_block(
         // merger's exact erf GELU.
         act(&mut gb, Activation::GeluApprox, x)
     };
-    let down = vit_linear(emit, &format!("{prefix}.ffn_down.weight"), act_out, f16_linears)?;
+    let down = vit_linear(
+        emit,
+        &format!("{prefix}.ffn_down.weight"),
+        act_out,
+        f16_linears,
+    )?;
     let down_b = emit.load_param(&format!("{prefix}.ffn_down.bias"), false)?;
 
     let mut gb = HirMut::new(emit.hir());
