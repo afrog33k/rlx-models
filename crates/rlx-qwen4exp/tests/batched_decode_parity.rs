@@ -258,3 +258,103 @@ fn test_batched_decode_hd256_icb_parity_metal() {
         }
     }
 }
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn test_batched_decode_gdn128_icb_parity_metal() {
+    let mut c = cfg();
+    c.ssm_state_size = 128;
+    c.ssm_inner_size = 128 * c.ssm_time_step_rank;
+    c.head_dim = 256;
+    c.rope_dim_count = 64;
+    c.rope_dim_sections = vec![16, 16, 0, 0];
+    c.indexer_head_dim = 256;
+    c.indexer_budget = 2048;
+    let cap = 96;
+    let max_batch = 8; // 6 active sequences -> 2 slots stay idle
+
+    let mut w_pre = weights(&c);
+    let mut w_dec = weights(&c);
+    let mut opts = RunnerOptions::new(Device::Metal);
+    opts.cap = cap;
+    let mut batched = Qwen4BatchedRunner::from_sources(
+        c.clone(),
+        &mut WeightMapSource(&mut w_pre),
+        &mut WeightMapSource(&mut w_dec),
+        opts,
+        max_batch,
+    )
+    .expect("build gdn128 Qwen4BatchedRunner")
+    .with_ple_rows(Box::new(table(&c)));
+
+    let make_ref = || {
+        let mut wr = weights(&c);
+        let mut ropts = RunnerOptions::new(Device::Cpu);
+        ropts.cap = cap;
+        Qwen4ExpRunner::from_source(c.clone(), &mut WeightMapSource(&mut wr), ropts)
+            .expect("build gdn128 CPU reference")
+            .with_ple_rows(Box::new(table(&c)))
+    };
+
+    let prompts: Vec<(u64, Vec<u32>)> = (0..6u64)
+        .map(|i| {
+            let len = 65 + (i as usize % 6);
+            let toks: Vec<u32> = (0..len)
+                .map(|j| ((i as usize * 7 + j * 3) % 30) as u32)
+                .collect();
+            (i + 1, toks)
+        })
+        .collect();
+
+    let mut refs: HashMap<u64, Qwen4ExpRunner> = HashMap::new();
+    let mut next_tok: HashMap<u64, u32> = HashMap::new();
+    for (id, p) in &prompts {
+        let mut r = make_ref();
+        let ref_logits = r.prefill_logits(p).expect("ref prefill");
+        let bat_logits = batched.prefill_slot(*id, p).expect("batched prefill");
+        assert_logits_close(
+            &format!("gdn128 prefill seq={id}"),
+            &bat_logits,
+            &ref_logits,
+            1e-3,
+        );
+        next_tok.insert(*id, argmax(&ref_logits));
+        refs.insert(*id, r);
+    }
+
+    let mut active_ids: Vec<u64> = prompts.iter().map(|(id, _)| *id).collect();
+    for step in 0..4usize {
+        if step == 2 {
+            batched.release_slot(3);
+            refs.remove(&3);
+            next_tok.remove(&3);
+            active_ids.retain(|&id| id != 3);
+
+            let p7: Vec<u32> = (0..68).map(|j| ((7 * 7 + j * 5) % 30) as u32).collect();
+            let mut r7 = make_ref();
+            let ref7 = r7.prefill_logits(&p7).expect("ref7 prefill");
+            let bat7 = batched.prefill_slot(7, &p7).expect("bat7 prefill");
+            assert_logits_close("gdn128 prefill seq=7", &bat7, &ref7, 1e-3);
+            next_tok.insert(7, argmax(&ref7));
+            refs.insert(7, r7);
+            active_ids.push(7);
+        }
+
+        let items: Vec<(u64, u32)> = active_ids.iter().map(|&id| (id, next_tok[&id])).collect();
+        let got_rows: HashMap<u64, Vec<f32>> = batched
+            .decode_step_slots(&items)
+            .expect("gdn128 batched decode")
+            .into_iter()
+            .collect();
+        for &(id, tok) in &items {
+            let ref_logits = refs.get_mut(&id).unwrap().decode_logits(tok).unwrap();
+            assert_logits_close(
+                &format!("gdn128 step={step} seq={id}"),
+                &got_rows[&id],
+                &ref_logits,
+                1e-3,
+            );
+            next_tok.insert(id, argmax(&ref_logits));
+        }
+    }
+}
