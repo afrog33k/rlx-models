@@ -490,6 +490,9 @@ fn restore_session_wire_matches_ar_oracle_cpu_and_metal() {
         .to_wire_bytes_with_format(SnapshotWireFormat::Q8);
 
     let mut devices = vec![Device::Cpu];
+    if rlx_runtime::is_available(Device::Metal) {
+        devices.push(Device::Metal);
+    }
     if rlx_runtime::device_ext::is_available(Device::Gpu) {
         devices.push(Device::Gpu);
     }
@@ -607,6 +610,9 @@ fn pipelined_taps_preseed_and_zero_copy_export_match_ar_oracle_cpu_and_metal() {
     );
 
     let mut devices = vec![Device::Cpu];
+    if rlx_runtime::is_available(Device::Metal) {
+        devices.push(Device::Metal);
+    }
     if rlx_runtime::device_ext::is_available(Device::Gpu) {
         devices.push(Device::Gpu);
     }
@@ -666,8 +672,8 @@ fn build_dflash_runner_opts(
 /// matches a monolithic `Int8` KV DFlash2 runner on Metal for both `F32` and `Q8` wire.
 #[test]
 fn disagg_pd_pipelined_kv8_target_parity() {
-    if !rlx_runtime::device_ext::is_available(Device::Gpu) {
-        eprintln!("skipping disagg_pd_pipelined_kv8_target_parity: no GPU available");
+    if !rlx_runtime::is_available(Device::Metal) {
+        eprintln!("skipping disagg_pd_pipelined_kv8_target_parity: Metal not available");
         return;
     }
     let cfg = tiny_cfg();
@@ -677,7 +683,7 @@ fn disagg_pd_pipelined_kv8_target_parity() {
     let mut full_t2 = prompt_t1.clone();
     full_t2.extend_from_slice(&suffix_t2);
 
-    let mut mono_opts = RunnerOptions::new(Device::Gpu)
+    let mut mono_opts = RunnerOptions::new(Device::Metal)
         .kv_quant(rlx_qwen4exp::attention::KvQuantMode::Int8);
     mono_opts.cap = cap;
     let mut mono = build_dflash_runner_opts(&cfg, Some(16), mono_opts.clone());
@@ -740,8 +746,8 @@ fn disagg_pd_pipelined_kv8_target_parity() {
 /// matches monolithic DFlash2 on Metal.
 #[test]
 fn disagg_pd_pipelined_qsa_long_ctx_parity() {
-    if !rlx_runtime::device_ext::is_available(Device::Gpu) {
-        eprintln!("skipping disagg_pd_pipelined_qsa_long_ctx_parity: no GPU available");
+    if !rlx_runtime::is_available(Device::Metal) {
+        eprintln!("skipping disagg_pd_pipelined_qsa_long_ctx_parity: Metal not available");
         return;
     }
     let cfg = synth::tiny_config(8);
@@ -753,7 +759,7 @@ fn disagg_pd_pipelined_qsa_long_ctx_parity() {
 
     // Target-only prefill_only graph with GPU-lowered QSA long-context KV.
     let mut wm_pre = target_weights(&cfg);
-    let mut pre_opts = RunnerOptions::new(Device::Gpu)
+    let mut pre_opts = RunnerOptions::new(Device::Metal)
         .qsa_long_ctx(true)
         .prefill_chunk(4)
         .tap_layers(vec![1, 2])
@@ -775,7 +781,7 @@ fn disagg_pd_pipelined_qsa_long_ctx_parity() {
         rlx_qwen4exp::attention::KvQuantMode::F32,
         rlx_qwen4exp::attention::KvQuantMode::Int8,
     ] {
-        let mut mono_opts = RunnerOptions::new(Device::Gpu)
+        let mut mono_opts = RunnerOptions::new(Device::Metal)
             .qsa_long_ctx(true)
             .kv_quant(kv_quant);
         mono_opts.cap = cap;
