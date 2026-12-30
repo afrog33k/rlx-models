@@ -241,7 +241,7 @@ pub fn build_tp_group(cfg: &TpConfig) -> Result<(TpGroup, Arc<dyn Transport>)> {
         tp.set_shares(shares)?;
     }
     if cfg.wire_dtype == TpWireDtype::F16 {
-        tp.set_wire(rlx_ir::DType::F16);
+        tp.set_wire(rlx_runtime::DType::F16);
     }
     eprintln!(
         "[rlx-tp] rank={}/{} group_id={} transport={} wire={} shares={:?} dev={:?}",
