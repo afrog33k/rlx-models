@@ -151,7 +151,7 @@ pub fn synthetic_relay_layer_params(cfg: &ReLayConfig, layer: usize) -> HashMap<
 pub fn synthetic_relay_model_params(cfg: &ReLayConfig) -> HashMap<String, Vec<f32>> {
     let h = cfg.hidden_size;
     let mut all = HashMap::new();
-    let mut pat_scaled = |len: usize, seed: u32| -> Vec<f32> {
+    let pat_scaled = |len: usize, seed: u32| -> Vec<f32> {
         synthetic_pat(len, seed).into_iter().map(|x| x * 0.1).collect()
     };
     all.insert("model.embed_tokens.weight".into(), pat_scaled(cfg.vocab_size * h, 1));
