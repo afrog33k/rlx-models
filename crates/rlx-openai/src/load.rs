@@ -871,8 +871,11 @@ pub fn open_qwen4exp_runner(
             opts = opts.tap_layers(capture_layers);
         }
     }
+    if tp_group.is_some_and(|g| g.rank() > 0) {
+        opts = opts.skip_lm_head(true);
+    }
     eprintln!(
-        "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}, single_sequence={}, prefill_only={}, tap_layers={:?}, tap_window={}, tp_world={}) as {}",
+        "[rlx-openai] loading qwen4exp {} on {device:?} (cap={}, prefill_chunk={}, qsa_long_ctx={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}, single_sequence={}, prefill_only={}, tap_layers={:?}, tap_window={}, tp_world={}, skip_lm_head={}) as {}",
         spec.weights.display(),
         opts.cap,
         opts.prefill_chunk,
@@ -884,6 +887,7 @@ pub fn open_qwen4exp_runner(
         opts.tap_layers,
         opts.tap_window,
         tp_group.map_or(1, |g| g.world()),
+        opts.skip_lm_head,
         spec.model_id
     );
     let _tp_scope = tp_group.map(rlx_qwen4exp::TpScope::enter);

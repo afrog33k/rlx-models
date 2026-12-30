@@ -467,3 +467,87 @@ fn tp2_asymmetric_shares_parity_metal() {
         );
     }
 }
+
+#[test]
+fn tp2_worker_skip_lm_head_matches_rank0_logits() {
+    let cfg = synth::tiny_config(128);
+    let prompt = [3u32, 17, 9, 25, 11];
+    let decode_steps = 3;
+
+    let mut wm_single = target_weights(&cfg);
+    let mut opts_s = RunnerOptions::new(Device::Cpu).prefill_chunk(1);
+    opts_s.scan = Some(ScanState::Portable);
+    opts_s.cap = 64;
+    let mut r_single =
+        Qwen4ExpRunner::from_source(cfg.clone(), &mut WeightMapSource(&mut wm_single), opts_s)
+            .expect("single chunk1")
+            .with_ple_rows(Box::new(ple_table(&cfg)));
+    let mut ref_logits = Vec::with_capacity(1 + decode_steps);
+    let mut ref_tokens = Vec::with_capacity(1 + decode_steps);
+    let pre = r_single.prefill_logits(&prompt).expect("pre");
+    let mut tok = argmax_u32(&pre);
+    ref_logits.push(pre);
+    ref_tokens.push(tok);
+    for _ in 0..decode_steps {
+        let l = r_single.decode_logits(tok).expect("dec");
+        tok = argmax_u32(&l);
+        ref_logits.push(l);
+        ref_tokens.push(tok);
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(8);
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    let prompt_v = prompt.to_vec();
+    let cfg_c = cfg.clone();
+    let expected_hc_dim = cfg.hc_dim();
+    let outs = run_local_ranks(2, move |tp| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
+        tp.set_shares(&[0.55, 0.45])?;
+        let _scope = TpScope::enter(&tp);
+        let mut wm = target_weights(&cfg_c);
+        let mut opts = RunnerOptions::new(Device::Cpu)
+            .prefill_chunk(1)
+            .skip_lm_head(tp.rank() > 0);
+        opts.scan = Some(ScanState::Portable);
+        opts.cap = 64;
+        let mut runner =
+            Qwen4ExpRunner::from_source(cfg_c.clone(), &mut WeightMapSource(&mut wm), opts)?
+                .with_ple_rows(Box::new(ple_table(&cfg_c)));
+        let mut logs = Vec::with_capacity(1 + decode_steps);
+        let mut toks = Vec::with_capacity(1 + decode_steps);
+        let pre = runner.prefill_logits(&prompt_v)?;
+        let mut step_tok = if tp.rank() == 0 {
+            let t = argmax_u32(&pre);
+            tx.send(t).expect("send prefill tok");
+            t
+        } else {
+            assert_eq!(pre.len(), expected_hc_dim, "rank 1 prefill skips lm_head");
+            rx.lock().unwrap().recv().expect("recv prefill tok")
+        };
+        logs.push(pre);
+        toks.push(step_tok);
+        for _ in 0..decode_steps {
+            let out = runner.decode_logits(step_tok)?;
+            step_tok = if tp.rank() == 0 {
+                let t = argmax_u32(&out);
+                tx.send(t).expect("send decode tok");
+                t
+            } else {
+                assert_eq!(out.len(), expected_hc_dim, "rank 1 decode skips lm_head");
+                rx.lock().unwrap().recv().expect("recv decode tok")
+            };
+            logs.push(out);
+            toks.push(step_tok);
+        }
+        Ok((logs, toks))
+    });
+
+    let (r0_logs, r0_toks) = outs[0].as_ref().expect("rank 0");
+    let (r1_logs, r1_toks) = outs[1].as_ref().expect("rank 1");
+    assert_eq!(r0_toks, &ref_tokens, "TP2 rank 0 tokens mismatch single");
+    assert_eq!(r1_toks, &ref_tokens, "TP2 rank 1 tokens mismatch single");
+    for (step, (got, exp)) in r0_logs.iter().zip(&ref_logits).enumerate() {
+        assert_eq!(r1_logs[step].len(), expected_hc_dim);
+        let d = max_abs_diff(got, exp);
+        assert!(d < 1e-4, "step {step} max_abs_diff={d:.6e} >= 1e-4");
+    }
+}

@@ -210,6 +210,9 @@ pub struct RunnerOptions {
     /// Build ONLY the prefill graph (skipping the `chunk = 1` decode graph and
     /// `SharedPackedLoader` weight duplication) for prefill-only P/D workers.
     pub prefill_only: bool,
+    /// Skip building/evaluating the final LM-head projection (returning `hc_residual`),
+    /// used on TP worker ranks (`tp_rank > 0`) whose logits are discarded.
+    pub skip_lm_head: bool,
 }
 
 impl RunnerOptions {
@@ -234,6 +237,7 @@ impl RunnerOptions {
             tap_window: 64,
             short_prefill_max: 0,
             prefill_only: false,
+            skip_lm_head: false,
         }
     }
 
@@ -348,6 +352,12 @@ impl RunnerOptions {
         self.prefill_only = yes;
         self
     }
+
+    /// Skip building/evaluating the final LM-head projection (returning `hc_residual`).
+    pub fn skip_lm_head(mut self, yes: bool) -> Self {
+        self.skip_lm_head = yes;
+        self
+    }
 }
 
 struct Graph {
@@ -382,6 +392,7 @@ pub struct Qwen4ExpRunner {
     decode: Option<Graph>,
     prefill: Option<Graph>,
     prefill_only: bool,
+    skip_lm_head: bool,
     ple: Option<Box<dyn PleRowSource + Send>>,
     /// `ple_layer_index` for each PLE module, in layer order.
     ple_modules: Vec<usize>,
@@ -660,7 +671,7 @@ impl Qwen4ExpRunner {
             bail!("qwen4exp: --prefill-only cannot be combined with speculative MTP");
         }
 
-        let trunk_output = if opts.mtp.is_some() {
+        let trunk_output = if opts.mtp.is_some() || opts.skip_lm_head {
             OutputKind::HcResidual
         } else {
             OutputKind::Logits
@@ -670,6 +681,7 @@ impl Qwen4ExpRunner {
         let gpu_qsa_kv_ops = crate::common::qwen4_gpu_qsa_kv_for(opts.device);
         let use_gpu_argmax = opts.argmax_decode
             && opts.mtp.is_none()
+            && !opts.skip_lm_head
             && (rocm_fused_ops || opts.device == rlx_runtime::Device::Metal)
             && !rlx_ir::env::flag("RLX_QWEN4_NO_GPU_ARGMAX");
         let gpu_lowered_qsa_kv =
@@ -692,7 +704,7 @@ impl Qwen4ExpRunner {
                 verify_resident: false,
                 lazy_gdn_ring: false,
                 argmax_logits: false,
-                last_row_logits: chunk > 1,
+                last_row_logits: chunk > 1 && !opts.skip_lm_head,
                 tap_layers: opts.tap_layers.clone(),
                 qsa_long_ctx: opts.qsa_long_ctx,
                 kv_quant: opts.kv_quant,
@@ -770,7 +782,7 @@ impl Qwen4ExpRunner {
             verify_resident: false,
             lazy_gdn_ring: false,
             argmax_logits: false,
-            last_row_logits: opts.mtp.is_none(),
+            last_row_logits: opts.mtp.is_none() && !opts.skip_lm_head,
             tap_layers: opts.tap_layers.clone(),
             qsa_long_ctx: opts.qsa_long_ctx,
             kv_quant: opts.kv_quant,
@@ -1098,12 +1110,17 @@ impl Qwen4ExpRunner {
         }
         let mut sharded = crate::tp::ShardedExpertWeightSource::new(weights, crate::tp::current());
         let mut split = SplitMergedSource::new(&cfg, &mut sharded);
+        let trunk_output = if opts.skip_lm_head {
+            OutputKind::HcResidual
+        } else {
+            OutputKind::Logits
+        };
         let built = build_qwen4exp_step_flow_with_gpu_ops(
             &cfg,
             &mut split,
             cap,
             chunk,
-            OutputKind::Logits,
+            trunk_output,
             scan,
             DecodeStepOpts {
                 host_embed: opts.host_embed,
@@ -1112,7 +1129,7 @@ impl Qwen4ExpRunner {
                 verify_resident: false,
                 lazy_gdn_ring: false,
                 argmax_logits: false,
-                last_row_logits: opts.prefill_only && chunk > 1,
+                last_row_logits: opts.prefill_only && chunk > 1 && !opts.skip_lm_head,
                 tap_layers: opts.tap_layers.clone(),
                 qsa_long_ctx: opts.qsa_long_ctx,
                 kv_quant: opts.kv_quant,
@@ -1190,12 +1207,17 @@ impl Qwen4ExpRunner {
         let mut split_dec = SplitMergedSource::new(&cfg, &mut sharded_dec);
         let fused_gpu_ops = crate::common::qwen4_fused_ops_for(opts.device);
         let rocm_fused_ops = crate::common::qwen4_rocm_fused_ops_for(opts.device);
+        let trunk_output = if opts.skip_lm_head {
+            OutputKind::HcResidual
+        } else {
+            OutputKind::Logits
+        };
         let decode = build_qwen4exp_step_flow_with_gpu_ops(
             &cfg,
             &mut split_dec,
             cap,
             1,
-            OutputKind::Logits,
+            trunk_output,
             scan,
             DecodeStepOpts {
                 host_embed: opts.host_embed,
@@ -1221,7 +1243,7 @@ impl Qwen4ExpRunner {
             &mut split_pre,
             cap,
             chunk,
-            OutputKind::Logits,
+            trunk_output,
             ScanState::Portable,
             DecodeStepOpts {
                 host_embed: opts.host_embed,
@@ -1230,7 +1252,7 @@ impl Qwen4ExpRunner {
                 verify_resident: false,
                 lazy_gdn_ring: false,
                 argmax_logits: false,
-                last_row_logits: true,
+                last_row_logits: !opts.skip_lm_head,
                 tap_layers: opts.tap_layers.clone(),
                 qsa_long_ctx: opts.qsa_long_ctx,
                 kv_quant: opts.kv_quant,
@@ -2129,6 +2151,9 @@ impl Qwen4ExpRunner {
     }
 
     fn record_prediction(&mut self, logits_or_argmax: &[f32]) {
+        if self.skip_lm_head {
+            return;
+        }
         if self.layout.argmax_logits && logits_or_argmax.len() == 1 {
             self.last_argmax_token = Some(logits_or_argmax[0] as u32);
             self.last_logits = None;
@@ -2162,7 +2187,7 @@ impl Qwen4ExpRunner {
                 .prefill_layout
                 .as_ref()
                 .is_some_and(|l| l.last_row_logits);
-        let row_width = if self.mtp.is_some() {
+        let row_width = if self.mtp.is_some() || self.skip_lm_head {
             self.cfg.hc_dim()
         } else if which == StepGraph::Decode && self.layout.argmax_logits {
             1
@@ -2612,6 +2637,7 @@ impl Qwen4ExpRunner {
             decode,
             prefill,
             prefill_only,
+            skip_lm_head: opts.skip_lm_head,
             ple: None,
             ple_modules,
             ple_bytes_transferred: 0,
