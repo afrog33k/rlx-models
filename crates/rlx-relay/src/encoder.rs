@@ -73,9 +73,9 @@ impl TrainedBankEncoder {
 
         let mut g = Graph::new("relay_bank_encoder");
         let hidden = g.input("chunk_hidden", Shape::new(&[chunk_len, h], DType::F32));
-        let k_proj_w = g.param(&retrieval_k_proj_name(self.layer_idx), Shape::new(&[kv_dim, h], DType::F32));
-        let k_norm_w = g.param(&retrieval_k_norm_name(self.layer_idx), Shape::new(&[dh], DType::F32));
-        let v_proj_w = g.param(&retrieval_v_proj_name(self.layer_idx), Shape::new(&[kv_dim, h], DType::F32));
+        let k_proj_w = g.param(retrieval_k_proj_name(self.layer_idx), Shape::new(&[kv_dim, h], DType::F32));
+        let k_norm_w = g.param(retrieval_k_norm_name(self.layer_idx), Shape::new(&[dh], DType::F32));
+        let v_proj_w = g.param(retrieval_v_proj_name(self.layer_idx), Shape::new(&[kv_dim, h], DType::F32));
 
         // Bidirectional self-mixing across chunk tokens (`mask` = all 1s, no causal triangle).
         let ones_mask = g.full(&[chunk_len, chunk_len], 1.0, DType::F32);
@@ -110,7 +110,7 @@ impl TrainedBankEncoder {
         token_hidden: &[f32],
         acl: DocAcl,
     ) -> Result<usize> {
-        if token_hidden.is_empty() || token_hidden.len() % self.hidden_size != 0 {
+        if token_hidden.is_empty() || !token_hidden.len().is_multiple_of(self.hidden_size) {
             bail!(
                 "token_hidden length {} must be non-zero multiple of hidden_size {}",
                 token_hidden.len(),

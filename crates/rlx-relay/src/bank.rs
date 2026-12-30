@@ -279,7 +279,7 @@ impl RetrievalBank {
         if stride == 0 {
             bail!("RetrievalBank stride must be non-zero");
         }
-        if keys.len() != values.len() || keys.len() % stride != 0 {
+        if keys.len() != values.len() || !keys.len().is_multiple_of(stride) {
             bail!(
                 "keys/values length mismatch: keys={}, values={}, expected multiple of stride={}",
                 keys.len(),
