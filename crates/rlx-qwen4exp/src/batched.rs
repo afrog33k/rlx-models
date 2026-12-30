@@ -761,6 +761,8 @@ pub struct Qwen4BatchedRunner {
     host_embed: bool,
     resident_handles: bool,
     prefill: Qwen4ExpRunner,
+    short_prefill: Option<Qwen4ExpRunner>,
+    short_prefill_chunk: usize,
     decode: CompiledGraph,
     layout: BatchedDecodeLayout,
     names: DecodeNames,
@@ -768,6 +770,7 @@ pub struct Qwen4BatchedRunner {
     ple_hashes: Vec<PleHash>,
     max_ngram: usize,
     slots: Vec<Option<SlotState>>,
+    snap_recycle: Vec<Vec<f32>>,
     // Host-side state backing when `!resident_handles` (or `scan == Portable`).
     attn_k: Vec<Vec<f32>>,
     attn_v: Vec<Vec<f32>>,
@@ -847,6 +850,21 @@ impl Qwen4BatchedRunner {
         prefill.set_embed_host(embed_host);
         Qwen4ExpRunner::attach_ple_rows(&mut prefill, path, &opts)?;
 
+        let short_prefill_chunk = if opts.prefill_chunk > 128 { 128 } else { 0 };
+        let short_prefill = if short_prefill_chunk > 0 {
+            let mut short_opts = opts.clone();
+            short_opts.prefill_chunk = short_prefill_chunk;
+            Some(Qwen4ExpRunner::open_prefill_shared(
+                cfg.clone(),
+                &short_opts,
+                cap,
+                &mut shared_loader,
+                &scope,
+            )?)
+        } else {
+            None
+        };
+
         let (decode_built, layout) = with_weight_source(&cfg, &mut shared_loader, opts.packed, |src| {
             build_qwen4exp_batched_decode_flow(&cfg, src, max_batch, cap, opts.host_embed, scan)
         })?;
@@ -854,7 +872,19 @@ impl Qwen4BatchedRunner {
             compile_built(decode_built, opts.device)
         })?;
 
-        Ok(Self::finish(cfg, opts.device, max_batch, cap, scan, opts.host_embed, prefill, decode, layout))
+        Ok(Self::finish(
+            cfg,
+            opts.device,
+            max_batch,
+            cap,
+            scan,
+            opts.host_embed,
+            prefill,
+            short_prefill,
+            short_prefill_chunk,
+            decode,
+            layout,
+        ))
     }
 
     /// Build from caller-supplied synthetic [`WeightSource`]s (for unit tests).
@@ -897,7 +927,19 @@ impl Qwen4BatchedRunner {
             scan,
         )?;
         let decode = compile_built(decode_built, opts.device)?;
-        Ok(Self::finish(cfg, opts.device, max_batch, cap, scan, opts.host_embed, prefill, decode, layout))
+        Ok(Self::finish(
+            cfg,
+            opts.device,
+            max_batch,
+            cap,
+            scan,
+            opts.host_embed,
+            prefill,
+            None,
+            0,
+            decode,
+            layout,
+        ))
     }
 
     pub fn with_ple_rows(mut self, rows: Box<dyn PleRowSource + Send>) -> Self {
@@ -914,6 +956,8 @@ impl Qwen4BatchedRunner {
         scan: ScanState,
         host_embed: bool,
         prefill: Qwen4ExpRunner,
+        short_prefill: Option<Qwen4ExpRunner>,
+        short_prefill_chunk: usize,
         mut decode: CompiledGraph,
         layout: BatchedDecodeLayout,
     ) -> Self {
@@ -992,6 +1036,8 @@ impl Qwen4BatchedRunner {
             host_embed,
             resident_handles,
             prefill,
+            short_prefill,
+            short_prefill_chunk,
             decode,
             layout,
             names,
@@ -999,6 +1045,7 @@ impl Qwen4BatchedRunner {
             ple_hashes,
             max_ngram,
             slots: vec![None; max_batch],
+            snap_recycle: Vec::new(),
             attn_k,
             attn_v,
             gdn_conv,
@@ -1067,12 +1114,35 @@ impl Qwen4BatchedRunner {
             );
         }
         let b = self.alloc_slot(seq_id)?;
-        self.prefill.reset()?;
-        let logits = self.prefill.prefill_logits(tokens)?;
-        let snap = self
-            .prefill
-            .export_session()
-            .ok_or_else(|| anyhow!("qwen4exp batched: prefill export_session returned None"))?;
+        let use_short = self.short_prefill.is_some() && tokens.len() <= self.short_prefill_chunk;
+        let (logits, snap) = if use_short {
+            let ple = self.prefill.take_ple();
+            let emb = self.prefill.take_embed_host();
+            let short = self.short_prefill.as_mut().expect("checked is_some");
+            short.set_ple(ple);
+            short.set_embed_host(emb);
+            let res = (|| -> Result<_> {
+                short.reset()?;
+                let logits = short.prefill_logits(tokens)?;
+                let snap = short.export_session_into(&mut self.snap_recycle).ok_or_else(|| {
+                    anyhow!("qwen4exp batched: short_prefill export_session returned None")
+                })?;
+                Ok((logits, snap))
+            })();
+            let ple_back = short.take_ple();
+            let emb_back = short.take_embed_host();
+            self.prefill.set_ple(ple_back);
+            self.prefill.set_embed_host(emb_back);
+            res?
+        } else {
+            self.prefill.reset()?;
+            let logits = self.prefill.prefill_logits(tokens)?;
+            let snap = self
+                .prefill
+                .export_session_into(&mut self.snap_recycle)
+                .ok_or_else(|| anyhow!("qwen4exp batched: prefill export_session returned None"))?;
+            (logits, snap)
+        };
 
         let pos = snap.kv.past_len;
         let kv_w = self.layout.kv_w;
@@ -1240,6 +1310,26 @@ impl Qwen4BatchedRunner {
             mrope_pos,
             ngram_history,
         });
+        drop(tensor_map);
+        drop(gdn_conv_srcs);
+        drop(ple_conv_srcs);
+        const MAX_RECYCLE_BUFS: usize = 256;
+        let mut recycle_buf = |v: Vec<f32>| {
+            if self.snap_recycle.len() < MAX_RECYCLE_BUFS && v.capacity() > 0 {
+                self.snap_recycle.push(v);
+            }
+        };
+        for v in snap.kv.layers_k {
+            recycle_buf(v);
+        }
+        for v in snap.kv.layers_v {
+            recycle_buf(v);
+        }
+        if let Some(ex) = snap.extra {
+            for (_, v) in ex.tensors {
+                recycle_buf(v);
+            }
+        }
         Ok(logits)
     }
 
@@ -1375,6 +1465,7 @@ impl Qwen4BatchedRunner {
             if outs.is_empty() {
                 bail!("qwen4exp batched: decode returned no logits");
             }
+            let full_batch = active.len() == b_max;
             for &(b, _, _, pos) in &active {
                 for (ai, &(k_out, v_out)) in self.layout.kv_out_indices.iter().enumerate() {
                     let src_off = b * kv_w;
@@ -1391,32 +1482,59 @@ impl Qwen4BatchedRunner {
                         );
                     }
                 }
+            }
+            if full_batch {
+                let gdn_all = b_max * gdn_conv_slot;
                 for (gi, &conv_out) in self.layout.gdn_conv_out_indices.iter().enumerate() {
-                    let off = b * gdn_conv_slot;
-                    if !self.decode.copy_output_to_handle(
-                        &self.names.gdn[gi][0],
-                        conv_out,
-                        off,
-                        off,
-                        gdn_conv_slot,
-                    ) {
+                    if !self
+                        .decode
+                        .copy_output_to_handle(&self.names.gdn[gi][0], conv_out, 0, 0, gdn_all)
+                    {
                         bail!(
-                            "qwen4exp batched: copy_output_to_handle failed on gdn layer {gi} slot {b}"
+                            "qwen4exp batched: copy_output_to_handle failed on gdn layer {gi} full batch"
                         );
                     }
                 }
+                let ple_all = b_max * ple_conv_slot;
                 for (pi, &ple_out) in self.layout.ple_conv_out_indices.iter().enumerate() {
-                    let off = b * ple_conv_slot;
-                    if !self.decode.copy_output_to_handle(
-                        &self.names.ple[pi],
-                        ple_out,
-                        off,
-                        off,
-                        ple_conv_slot,
-                    ) {
+                    if !self
+                        .decode
+                        .copy_output_to_handle(&self.names.ple[pi], ple_out, 0, 0, ple_all)
+                    {
                         bail!(
-                            "qwen4exp batched: copy_output_to_handle failed on ple layer {pi} slot {b}"
+                            "qwen4exp batched: copy_output_to_handle failed on ple layer {pi} full batch"
                         );
+                    }
+                }
+            } else {
+                for &(b, _, _, _) in &active {
+                    for (gi, &conv_out) in self.layout.gdn_conv_out_indices.iter().enumerate() {
+                        let off = b * gdn_conv_slot;
+                        if !self.decode.copy_output_to_handle(
+                            &self.names.gdn[gi][0],
+                            conv_out,
+                            off,
+                            off,
+                            gdn_conv_slot,
+                        ) {
+                            bail!(
+                                "qwen4exp batched: copy_output_to_handle failed on gdn layer {gi} slot {b}"
+                            );
+                        }
+                    }
+                    for (pi, &ple_out) in self.layout.ple_conv_out_indices.iter().enumerate() {
+                        let off = b * ple_conv_slot;
+                        if !self.decode.copy_output_to_handle(
+                            &self.names.ple[pi],
+                            ple_out,
+                            off,
+                            off,
+                            ple_conv_slot,
+                        ) {
+                            bail!(
+                                "qwen4exp batched: copy_output_to_handle failed on ple layer {pi} slot {b}"
+                            );
+                        }
                     }
                 }
             }

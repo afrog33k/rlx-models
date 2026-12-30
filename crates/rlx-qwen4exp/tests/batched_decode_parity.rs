@@ -184,3 +184,77 @@ fn test_batched_decode_parity_metal() {
 fn test_batched_decode_parity_metal_host_embed() {
     run_parity(Device::Metal, true, 1e-4);
 }
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn test_batched_decode_hd256_icb_parity_metal() {
+    let mut c = cfg();
+    c.head_dim = 256;
+    c.rope_dim_count = 64;
+    c.rope_dim_sections = vec![16, 16, 0, 0];
+    c.indexer_head_dim = 256;
+    c.indexer_budget = 2048;
+    let cap = 96; // kv_seq = 97 > 64 -> engages sdpa_decode_m1_partial_hd_256 inside ICB
+    let max_batch = 8;
+
+    let mut w_pre = weights(&c);
+    let mut w_dec = weights(&c);
+    let mut opts = RunnerOptions::new(Device::Metal);
+    opts.cap = cap;
+    let mut batched = Qwen4BatchedRunner::from_sources(
+        c.clone(),
+        &mut WeightMapSource(&mut w_pre),
+        &mut WeightMapSource(&mut w_dec),
+        opts,
+        max_batch,
+    )
+    .expect("build hd256 Qwen4BatchedRunner")
+    .with_ple_rows(Box::new(table(&c)));
+
+    let make_ref = || {
+        let mut wr = weights(&c);
+        let mut ropts = RunnerOptions::new(Device::Cpu);
+        ropts.cap = cap;
+        Qwen4ExpRunner::from_source(c.clone(), &mut WeightMapSource(&mut wr), ropts)
+            .expect("build hd256 CPU reference")
+            .with_ple_rows(Box::new(table(&c)))
+    };
+
+    let prompts: Vec<(u64, Vec<u32>)> = (0..8u64)
+        .map(|i| {
+            let len = 65 + (i as usize % 6);
+            let toks: Vec<u32> = (0..len).map(|j| ((i as usize * 7 + j * 3) % 30) as u32).collect();
+            (i + 1, toks)
+        })
+        .collect();
+
+    let mut refs: HashMap<u64, Qwen4ExpRunner> = HashMap::new();
+    let mut next_tok: HashMap<u64, u32> = HashMap::new();
+    for (id, p) in &prompts {
+        let mut r = make_ref();
+        let ref_logits = r.prefill_logits(p).expect("ref prefill");
+        let bat_logits = batched.prefill_slot(*id, p).expect("batched prefill");
+        assert_logits_close(&format!("hd256 prefill seq={id}"), &bat_logits, &ref_logits, 1e-3);
+        next_tok.insert(*id, argmax(&ref_logits));
+        refs.insert(*id, r);
+    }
+
+    for step in 0..3usize {
+        let items: Vec<(u64, u32)> = prompts.iter().map(|(id, _)| (*id, next_tok[id])).collect();
+        let got_rows: HashMap<u64, Vec<f32>> = batched
+            .decode_step_slots(&items)
+            .expect("hd256 batched decode")
+            .into_iter()
+            .collect();
+        for &(id, tok) in &items {
+            let ref_logits = refs.get_mut(&id).unwrap().decode_logits(tok).unwrap();
+            assert_logits_close(
+                &format!("hd256 step={step} seq={id}"),
+                &got_rows[&id],
+                &ref_logits,
+                1e-3,
+            );
+            next_tok.insert(id, argmax(&ref_logits));
+        }
+    }
+}

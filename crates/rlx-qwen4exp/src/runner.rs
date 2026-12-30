@@ -1285,8 +1285,20 @@ impl Qwen4ExpRunner {
         }
     }
 
+    pub(crate) fn take_ple(&mut self) -> Option<Box<dyn PleRowSource + Send>> {
+        self.ple.take()
+    }
+
+    pub(crate) fn set_ple(&mut self, ple: Option<Box<dyn PleRowSource + Send>>) {
+        self.ple = ple;
+    }
+
     pub(crate) fn embed_host(&self) -> Option<&[f32]> {
         self.embed_host.as_deref()
+    }
+
+    pub(crate) fn take_embed_host(&mut self) -> Option<Vec<f32>> {
+        self.embed_host.take()
     }
 
     pub(crate) fn set_embed_host(&mut self, emb: Option<Vec<f32>>) {
