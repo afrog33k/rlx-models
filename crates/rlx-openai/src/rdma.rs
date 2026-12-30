@@ -3660,10 +3660,17 @@ impl PersistentRdmaServerSession {
         }
         let model = hdr.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
         let meta_json = hdr.get("meta_json").and_then(Value::as_str).unwrap_or("{}").to_owned();
-        let total_bytes = hdr
+const MAX_PERSISTENT_RDMA_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+        let total_bytes_u64 = hdr
             .get("total_bytes")
             .and_then(Value::as_u64)
-            .context("persistent push header missing total_bytes")? as usize;
+            .context("persistent push header missing total_bytes")?;
+        anyhow::ensure!(
+            total_bytes_u64 <= MAX_PERSISTENT_RDMA_BYTES as u64,
+            "persistent push total_bytes {total_bytes_u64} exceeds 2 GiB cap ({MAX_PERSISTENT_RDMA_BYTES})"
+        );
+        let total_bytes = total_bytes_u64 as usize;
         Ok(Some((model, meta_json, total_bytes)))
     }
 
@@ -3677,6 +3684,11 @@ impl PersistentRdmaServerSession {
     }
 
     pub fn recv_rdma_payload(&mut self, total_bytes: usize) -> Result<(&[u8], f64)> {
+        const MAX_PERSISTENT_RDMA_BYTES: usize = 2 * 1024 * 1024 * 1024;
+        anyhow::ensure!(
+            total_bytes <= MAX_PERSISTENT_RDMA_BYTES,
+            "persistent RDMA payload {total_bytes} exceeds 2 GiB cap ({MAX_PERSISTENT_RDMA_BYTES})"
+        );
         if total_bytes > self.recv_buf.len() {
             self.recv_buf.resize(total_bytes, 0);
         }

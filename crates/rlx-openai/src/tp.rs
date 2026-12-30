@@ -446,6 +446,16 @@ pub mod qwen4exp_lockstep {
         }
 
         fn prefill_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+            ensure!(
+                !prompt_ids.is_empty(),
+                "tp prefill requires at least one prompt token"
+            );
+            ensure!(
+                prompt_ids.len() <= self.inner.capacity(),
+                "tp prefill length {} exceeds capacity {}",
+                prompt_ids.len(),
+                self.inner.capacity()
+            );
             if self.used_once || self.inner.position() > 0 {
                 broadcast_cmd(&*self.transport, &[CMD_RESET])?;
                 self.inner.reset()?;
@@ -457,6 +467,12 @@ pub mod qwen4exp_lockstep {
         }
 
         fn decode_logits(&mut self, token: u32) -> Result<Vec<f32>> {
+            ensure!(
+                self.inner.position() < self.inner.capacity(),
+                "tp decode position {} reached capacity {}",
+                self.inner.position(),
+                self.inner.capacity()
+            );
             let cmd = encode_decode(token);
             broadcast_cmd(&*self.transport, &cmd)?;
             self.inner.decode_logits(token)
@@ -746,6 +762,14 @@ mod tests {
             r1_toks.push(rlx_runtime::search::argmax_u32(&l));
             r1_steps.push(l);
         }
+
+        // Validation errors on rank 0 must not abort worker rank 1 or break subsequent requests.
+        assert!(coord.prefill_logits(&[]).is_err(), "empty prompt should err");
+        let over_cap = vec![1u32; 65];
+        assert!(
+            coord.prefill_logits(&over_cap).is_err(),
+            "over-capacity prompt should err"
+        );
 
         // Back-to-back request 2 triggers CMD_RESET automatically.
         let r2_pre = coord.prefill_logits(&req2).unwrap();

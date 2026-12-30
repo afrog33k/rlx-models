@@ -1345,7 +1345,7 @@ pub mod qwen4exp {
         ) -> Result<(SessionImportInfo, f64)> {
             let cache_imports = std::env::var("RLX_DFLASH_CACHE_IMPORTS")
                 .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
-            if !cache_imports {
+            if !cache_imports || !taps_wire.is_empty() {
                 let mut runner = self.runner.lock().expect("dflash runner mutex poisoned");
                 let (tokens_len, past_len, main_bytes, after_xfer_ms) =
                     runner.restore_session_wire_pipelined(taps_wire, recv_main)?;

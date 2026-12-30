@@ -1515,10 +1515,12 @@ impl PushServerState {
         let (_, t2_ms) =
             client.send_push_only(model, r#"{"stage":"main_after_taps"}"#, main_wire)?;
         let rcp = client.recv_push_receipt(stage1_reused, t1_ms + t2_ms)?;
-        self.rdma_pool
-            .lock()
-            .unwrap()
-            .insert(host_port.to_owned(), client);
+        if rcp.ok {
+            self.rdma_pool
+                .lock()
+                .unwrap()
+                .insert(host_port.to_owned(), client);
+        }
         Ok((rcp, main_len, exp2_ms, csum))
     }
 
@@ -1912,10 +1914,12 @@ struct PersistentRdmaMainReceiver<'a> {
     sess: &'a mut crate::rdma::PersistentRdmaServerSession,
     stream: &'a mut TcpStream,
     main_xfer_ms: &'a mut f64,
+    drained: bool,
 }
 
 impl WirePayloadSource for PersistentRdmaMainReceiver<'_> {
     fn recv_payload(&mut self) -> std::result::Result<(&[u8], f64), String> {
+        self.drained = true;
         let (_m2, _meta2, main_bytes) = self
             .sess
             .recv_push_header(self.stream)
@@ -1964,6 +1968,7 @@ pub fn serve_rlxrdma2_stream(
                         sess: &mut sess,
                         stream,
                         main_xfer_ms: &mut main_xfer_ms,
+                        drained: false,
                     };
                     match eng.import_session_wire_pipelined(&taps_stage_buf[..taps_len], &mut rx) {
                         Ok((info, after_xfer_ms)) => crate::rdma::RdmaPushReceipt {
@@ -1979,19 +1984,24 @@ pub fn serve_rlxrdma2_stream(
                             persistent_qp: true,
                             qp_reused: reused,
                         },
-                        Err(e) => crate::rdma::RdmaPushReceipt {
-                            ok: false,
-                            session_id: String::new(),
-                            error: format!("import_session_wire_pipelined failed: {e}"),
-                            transport: "rdma".to_owned(),
-                            fallback_count: 0,
-                            rails,
-                            bytes: taps_len,
-                            transfer_ms: ((taps_xfer_ms + main_xfer_ms) * 100.0).round() / 100.0,
-                            import_ms: 0.0,
-                            persistent_qp: true,
-                            qp_reused: reused,
-                        },
+                        Err(e) => {
+                            if !rx.drained {
+                                let _ = rx.recv_payload();
+                            }
+                            crate::rdma::RdmaPushReceipt {
+                                ok: false,
+                                session_id: String::new(),
+                                error: format!("import_session_wire_pipelined failed: {e}"),
+                                transport: "rdma".to_owned(),
+                                fallback_count: 0,
+                                rails,
+                                bytes: taps_len,
+                                transfer_ms: ((taps_xfer_ms + main_xfer_ms) * 100.0).round() / 100.0,
+                                import_ms: 0.0,
+                                persistent_qp: true,
+                                qp_reused: reused,
+                            }
+                        }
                     }
                 }
                 Err(e) => {
@@ -1999,6 +2009,7 @@ pub fn serve_rlxrdma2_stream(
                         sess: &mut sess,
                         stream,
                         main_xfer_ms: &mut main_xfer_ms,
+                        drained: false,
                     };
                     let _ = rx.recv_payload();
                     crate::rdma::RdmaPushReceipt {
