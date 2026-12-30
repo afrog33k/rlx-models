@@ -304,9 +304,6 @@ pub fn emit_moe_with(
 
     let routed = if !d.paged && (prepared.is_packed() || fused_gpu_ops) {
         let total = rows * d.top_k;
-        let h3 = gb.reshape_(h2d, vec![rows as i64, 1, d.hidden as i64]);
-        let h_exp = gb.expand_(h3, vec![rows as i64, d.top_k as i64, d.hidden as i64]);
-        let h_flat = gb.reshape_(h_exp, vec![total as i64, d.hidden as i64]);
         let eidx_flat = gb.reshape_(top_idx, vec![total as i64]);
         let (local_eidx_flat, in_slice) = match shard_range {
             Some((lo, hi)) => {
@@ -315,6 +312,9 @@ pub fn emit_moe_with(
             }
             None => (eidx_flat, None),
         };
+        let h3 = gb.reshape_(h2d, vec![rows as i64, 1, d.hidden as i64]);
+        let h_exp = gb.expand_(h3, vec![rows as i64, d.top_k as i64, d.hidden as i64]);
+        let h_flat = gb.reshape_(h_exp, vec![total as i64, d.hidden as i64]);
 
         let g = prepared.gate(&mut gb, h_flat, local_eidx_flat, total, d.expert_ffn);
         let u = prepared.up(&mut gb, h_flat, local_eidx_flat, total, d.expert_ffn);
