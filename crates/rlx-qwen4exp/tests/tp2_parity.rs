@@ -17,11 +17,13 @@
 //! in `rlx-qwen4exp`.
 
 use anyhow::Result;
-use rlx_core::flow_util::WeightMapSource;
+use rlx_core::flow_util::{WeightMapSource, compile_built};
 use rlx_core::weight_map::WeightMap;
-use rlx_flow::{GgufPackedBank, WeightSource};
+use rlx_flow::{CompileProfile, GgufPackedBank, ModelFlow, WeightSource};
 use rlx_ir::quant::QuantScheme;
+use rlx_ir::{DType, Shape};
 use rlx_qwen4exp::decode::ScanState;
+use rlx_qwen4exp::moe::{MoeDims, emit_moe_with};
 use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
 use rlx_qwen4exp::tp::{
     ShardedExpertWeightSource, TpGroup, TpScope, expert_range, run_local_ranks,
@@ -267,9 +269,173 @@ fn tp2_asymmetric_shares_parity_cpu() {
 
     for (step, (got, exp)) in tp_outs[0].0.iter().zip(&ref_logits).enumerate() {
         let diff = max_abs_diff(got, exp);
+        eprintln!("[diag] chunk=4 CPU step {step} max_abs_diff={diff:.6e}");
+    }
+    for (step, (got, exp)) in tp_outs[0].0.iter().zip(&ref_logits).enumerate() {
+        let diff = max_abs_diff(got, exp);
         assert!(
             diff < 1e-4,
             "CPU TP2 step {step} max_abs_diff={diff:.6e} >= 1e-4"
+        );
+    }
+}
+
+fn synth_moe_weights(
+    hidden: usize,
+    expert_ffn: usize,
+    shared_ffn: usize,
+    num_experts: usize,
+    seed: u64,
+) -> WeightMap {
+    let specs: [(&str, Vec<usize>); 8] = [
+        ("blk.0.ffn_gate_inp.weight", vec![num_experts, hidden]),
+        (
+            "blk.0.ffn_gate_exps.weight",
+            vec![num_experts, expert_ffn, hidden],
+        ),
+        (
+            "blk.0.ffn_up_exps.weight",
+            vec![num_experts, expert_ffn, hidden],
+        ),
+        (
+            "blk.0.ffn_down_exps.weight",
+            vec![num_experts, hidden, expert_ffn],
+        ),
+        ("blk.0.ffn_gate_inp_shexp.weight", vec![hidden]),
+        ("blk.0.ffn_gate_shexp.weight", vec![shared_ffn, hidden]),
+        ("blk.0.ffn_up_shexp.weight", vec![shared_ffn, hidden]),
+        ("blk.0.ffn_down_shexp.weight", vec![hidden, shared_ffn]),
+    ];
+    let mut map = HashMap::new();
+    let mut s = seed;
+    for (name, shape) in specs {
+        let n: usize = shape.iter().product();
+        s = s.wrapping_add(7);
+        let data: Vec<f32> = (0..n)
+            .map(|i| {
+                let x = s.wrapping_add((i as u64).wrapping_mul(1315423911));
+                (((x % 199) as f32) - 99.0) * 0.005
+            })
+            .collect();
+        map.insert(name.to_string(), (data, shape));
+    }
+    WeightMap::from_tensors(map)
+}
+
+fn eval_moe_block_once(rows: usize, tp: &TpGroup) -> Result<Vec<f32>> {
+    let hidden = 16usize;
+    let expert_ffn = 12usize;
+    let shared_ffn = 12usize;
+    let num_experts = 6usize;
+    let top_k = 2usize;
+
+    let _scope = TpScope::enter(tp);
+    let mut wm = synth_moe_weights(hidden, expert_ffn, shared_ffn, num_experts, 99);
+    let mut inner = WeightMapSource(&mut wm);
+    let mut sharded = ShardedExpertWeightSource::new(&mut inner, tp.clone());
+    let shape = Shape::new(&[1, rows, hidden], DType::F32);
+    let dims = MoeDims {
+        hidden,
+        expert_ffn,
+        shared_ffn,
+        num_experts,
+        top_k,
+        seq: rows,
+        paged: false,
+    };
+    let s = shape.clone();
+    let built = ModelFlow::new("moe_diag")
+        .with_profile(CompileProfile::llama32_prefill())
+        .input("x", shape)
+        .plugin_named("moe", move |emit, _prev| {
+            let x = emit.flow_input("x")?.hir_id();
+            let out = emit_moe_with(emit, "blk.0", x, dims, false)?;
+            Ok(Some(emit.wrap(out, s.clone())))
+        })
+        .output("y")
+        .build_with(&mut sharded, None)?;
+    let mut compiled = compile_built(built, Device::Cpu)?;
+    let inp: Vec<f32> = (0..rows * hidden)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.5)
+        .collect();
+    let mut outs = compiled.run(&[("x", inp.as_slice())]);
+    Ok(outs.pop().expect("moe output"))
+}
+
+#[test]
+fn diag_moe_block_tp2_cpu() {
+    for rows in [1usize, 4usize] {
+        let single = eval_moe_block_once(rows, &TpGroup::single()).expect("single moe");
+        let outs = run_local_ranks(2, move |tp| -> Result<_> {
+            tp.set_shares(&[0.6, 0.4])?;
+            eval_moe_block_once(rows, &tp)
+        });
+        let r0 = outs[0].as_ref().expect("r0 moe");
+        let r1 = outs[1].as_ref().expect("r1 moe");
+        let d_ranks = max_abs_diff(r0, r1);
+        let d_single = max_abs_diff(r0, &single);
+        println!(
+            "[diag_moe_block_tp2_cpu] rows={rows} diff(r0,r1)={d_ranks:.6e} diff(r0,single)={d_single:.6e} single[..4]={:?} r0[..4]={:?}",
+            &single[..4],
+            &r0[..4]
+        );
+    }
+}
+
+#[test]
+fn diag_tp2_cpu_chunk1() {
+    let cfg = synth::tiny_config(128);
+    let prompt = [3u32, 17, 9, 25, 11];
+    let decode_steps = 3;
+
+    let mut wm_single = target_weights(&cfg);
+    let mut opts_s = RunnerOptions::new(Device::Cpu).prefill_chunk(1);
+    opts_s.scan = Some(ScanState::Portable);
+    opts_s.cap = 64;
+    let mut r_single =
+        Qwen4ExpRunner::from_source(cfg.clone(), &mut WeightMapSource(&mut wm_single), opts_s)
+            .expect("single chunk1")
+            .with_ple_rows(Box::new(ple_table(&cfg)));
+    let mut ref_logits = Vec::with_capacity(1 + decode_steps);
+    let pre = r_single.prefill_logits(&prompt).expect("pre");
+    let mut tok = argmax_u32(&pre);
+    ref_logits.push(pre);
+    for _ in 0..decode_steps {
+        let l = r_single.decode_logits(tok).expect("dec");
+        tok = argmax_u32(&l);
+        ref_logits.push(l);
+    }
+
+    let prompt_v = prompt.to_vec();
+    let cfg_c = cfg.clone();
+    let outs = run_local_ranks(2, move |tp| -> Result<_> {
+        tp.set_shares(&[0.6, 0.4])?;
+        let _scope = TpScope::enter(&tp);
+        let mut wm = target_weights(&cfg_c);
+        let mut opts = RunnerOptions::new(Device::Cpu).prefill_chunk(1);
+        opts.scan = Some(ScanState::Portable);
+        opts.cap = 64;
+        let mut runner =
+            Qwen4ExpRunner::from_source(cfg_c.clone(), &mut WeightMapSource(&mut wm), opts)?
+                .with_ple_rows(Box::new(ple_table(&cfg_c)));
+        let mut logs = Vec::with_capacity(1 + decode_steps);
+        let pre = runner.prefill_logits(&prompt_v)?;
+        let mut tok = argmax_u32(&pre);
+        logs.push(pre);
+        for _ in 0..decode_steps {
+            let l = runner.decode_logits(tok)?;
+            tok = argmax_u32(&l);
+            logs.push(l);
+        }
+        Ok(logs)
+    });
+    let r0 = outs[0].as_ref().expect("r0 chunk1");
+    let r1 = outs[1].as_ref().expect("r1 chunk1");
+    for step in 0..ref_logits.len() {
+        let d_ranks = max_abs_diff(&r0[step], &r1[step]);
+        let d_single = max_abs_diff(&r0[step], &ref_logits[step]);
+        println!(
+            "[diag_tp2_cpu_chunk1] step={step} diff(r0,r1)={d_ranks:.6e} diff(r0,single)={d_single:.6e}"
         );
     }
 }
