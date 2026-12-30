@@ -2682,6 +2682,7 @@ impl Qwen4DflashRunner {
             qsa_long_ctx,
             kv_quant: opts.kv_quant,
         };
+        let gpu_qsa_kv = crate::common::qwen4_gpu_qsa_kv_for(opts.device);
         let (verify_built, verify_layout) = build_qwen4exp_step_flow_with_gpu_ops(
             &cfg,
             target_src,
@@ -2692,7 +2693,7 @@ impl Qwen4DflashRunner {
             verify_opts,
             false,
             false,
-            false,
+            gpu_qsa_kv,
         )?;
         let verify_compiled = compile_built(verify_built, opts.device)?;
         let drafter = DrafterImpl::Local(DflashDrafter::new(dflash_cfg, dflash_weights, drafter_opts)?);
