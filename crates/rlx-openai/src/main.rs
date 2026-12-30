@@ -101,6 +101,7 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --tp-peers CSV      Comma-separated HOST:PORT OOB addresses, one per rank.
   --tp-shares CSV     Comma-separated work shares per rank (e.g. 0.62,0.38).
   --tp-transport KIND Collective transport: rdma (default) or tcp.
+  --tp-wire-dtype DT  Collective wire dtype: f32 (default, lossless) or f16.
   --tp-allreduce-bench
                       Run standalone multi-node AllReduce latency bench and print JSON.
 
@@ -608,6 +609,13 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                     .get(i)
                     .ok_or_else(|| anyhow::anyhow!("--tp-transport requires tcp|rdma"))?;
                 tp_cfg.transport = tp::TpTransportKind::parse(raw)?;
+            }
+            "--tp-wire-dtype" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--tp-wire-dtype requires f32|f16"))?;
+                tp_cfg.wire_dtype = tp::TpWireDtype::parse(raw)?;
             }
             "--tp-allreduce-bench" => {
                 tp_allreduce_bench = true;

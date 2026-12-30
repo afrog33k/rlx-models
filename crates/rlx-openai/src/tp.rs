@@ -56,6 +56,30 @@ impl TpTransportKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TpWireDtype {
+    #[default]
+    F32,
+    F16,
+}
+
+impl TpWireDtype {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "f32" => Ok(Self::F32),
+            "f16" => Ok(Self::F16),
+            other => bail!("invalid --tp-wire-dtype {other:?} (expected f32|f16)"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TpConfig {
     pub world: u32,
@@ -63,6 +87,7 @@ pub struct TpConfig {
     pub peers: Vec<SocketAddr>,
     pub shares: Option<Vec<f64>>,
     pub transport: TpTransportKind,
+    pub wire_dtype: TpWireDtype,
     pub rdma_device: Option<String>,
     pub rdma_gid_index: u32,
     pub rdma_qp_type: String,
@@ -79,6 +104,7 @@ impl Default for TpConfig {
             peers: Vec::new(),
             shares: None,
             transport: TpTransportKind::Rdma,
+            wire_dtype: TpWireDtype::F32,
             rdma_device: None,
             rdma_gid_index: if cfg!(target_os = "macos") { 1 } else { 2 },
             rdma_qp_type: if cfg!(target_os = "macos") {
@@ -87,8 +113,8 @@ impl Default for TpConfig {
                 "rc".to_string()
             },
             rdma_mtu: 4096,
-            rdma_slot_bytes: 65_536,
-            rdma_num_slots: 32,
+            rdma_slot_bytes: if cfg!(target_os = "macos") { 4096 } else { 65_536 },
+            rdma_num_slots: if cfg!(target_os = "macos") { 256 } else { 32 },
         }
     }
 }
@@ -214,12 +240,16 @@ pub fn build_tp_group(cfg: &TpConfig) -> Result<(TpGroup, Arc<dyn Transport>)> {
     if let Some(ref shares) = cfg.shares {
         tp.set_shares(shares)?;
     }
+    if cfg.wire_dtype == TpWireDtype::F16 {
+        tp.set_wire(rlx_ir::DType::F16);
+    }
     eprintln!(
-        "[rlx-tp] rank={}/{} group_id={} transport={} shares={:?} dev={:?}",
+        "[rlx-tp] rank={}/{} group_id={} transport={} wire={} shares={:?} dev={:?}",
         tp.rank(),
         tp.world(),
         tp.group_id(),
         cfg.transport.as_str(),
+        cfg.wire_dtype.as_str(),
         cfg.shares,
         cfg.rdma_device
     );
@@ -230,6 +260,21 @@ pub fn run_tp_allreduce_bench(cfg: &TpConfig) -> Result<()> {
     const SIZES: [usize; 4] = [2048, 8192, 16384, 131072];
     const WARMUP: usize = 50;
     const ITERS: usize = 500;
+
+    let (resolved_slot_bytes, resolved_num_slots) = match cfg.transport {
+        TpTransportKind::Rdma => {
+            #[cfg(feature = "rdma")]
+            {
+                let rcfg = build_rdma_config(cfg)?;
+                (rcfg.slot_bytes, rcfg.num_slots)
+            }
+            #[cfg(not(feature = "rdma"))]
+            {
+                (cfg.rdma_slot_bytes, cfg.rdma_num_slots)
+            }
+        }
+        TpTransportKind::Tcp => (cfg.rdma_slot_bytes, cfg.rdma_num_slots),
+    };
 
     let transport = build_tp_transport(cfg)?;
     let pg = ProcessGroup::new(Arc::clone(&transport));
@@ -313,8 +358,8 @@ pub fn run_tp_allreduce_bench(cfg: &TpConfig) -> Result<()> {
             "device": cfg.rdma_device,
             "gid_index": cfg.rdma_gid_index,
             "qp_type": cfg.rdma_qp_type,
-            "slot_bytes": cfg.rdma_slot_bytes,
-            "num_slots": cfg.rdma_num_slots,
+            "slot_bytes": resolved_slot_bytes,
+            "num_slots": resolved_num_slots,
             "results": rows,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -726,5 +771,12 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(diff < 1e-4, "step {step} max_abs_diff={diff:.6e} >= 1e-4");
         }
+    }
+
+    #[test]
+    fn tp_wire_dtype_parses_f32_and_f16() {
+        assert_eq!(TpWireDtype::parse("f32").unwrap(), TpWireDtype::F32);
+        assert_eq!(TpWireDtype::parse("F16").unwrap(), TpWireDtype::F16);
+        assert!(TpWireDtype::parse("bf16").is_err());
     }
 }

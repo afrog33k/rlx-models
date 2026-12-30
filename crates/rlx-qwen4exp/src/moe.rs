@@ -72,6 +72,11 @@ fn const_f32_fill(gb: &mut HirMut<'_>, dims: &[usize], v: f32) -> HirNodeId {
     )
 }
 
+fn const_f32_broadcast_1d(gb: &mut HirMut<'_>, n: usize, v: f32) -> HirNodeId {
+    let s = const_f32_fill(gb, &[1], v);
+    gb.expand_(s, vec![n as i64])
+}
+
 /// Maps global expert indices `eidx` (`[n]`) into rank-local indices in
 /// `0..local_e` for owned experts `[lo, hi)`, and sentinel `local_e` for
 /// non-owned experts, returning `(local_eidx, in_slice)` (both `[n]` F32).
@@ -84,12 +89,12 @@ fn shard_expert_indices(
 ) -> (HirNodeId, HirNodeId) {
     let f = DType::F32;
     let local_e = hi - lo;
-    let lo_c = const_f32_fill(gb, &[n], (lo as f32) - 0.5);
-    let hi_c = const_f32_fill(gb, &[n], (hi as f32) - 0.5);
+    let lo_c = const_f32_broadcast_1d(gb, n, (lo as f32) - 0.5);
+    let hi_c = const_f32_broadcast_1d(gb, n, (hi as f32) - 0.5);
     let ge_lo = gb.lt(lo_c, eidx);
     let lt_hi = gb.lt(eidx, hi_c);
-    let ones = const_f32_fill(gb, &[n], 1.0);
-    let zeros = const_f32_fill(gb, &[n], 0.0);
+    let ones = const_f32_broadcast_1d(gb, n, 1.0);
+    let zeros = const_f32_broadcast_1d(gb, n, 0.0);
     let ge_lo_f = gb.add_node(
         rlx_ir::op::Op::Where,
         vec![ge_lo, ones, zeros],
@@ -101,9 +106,9 @@ fn shard_expert_indices(
         Shape::new(&[n], f),
     );
 
-    let lo_off = const_f32_fill(gb, &[n], lo as f32);
+    let lo_off = const_f32_broadcast_1d(gb, n, lo as f32);
     let shifted = gb.sub(eidx, lo_off);
-    let junk_idx = const_f32_fill(gb, &[n], local_e as f32);
+    let junk_idx = const_f32_broadcast_1d(gb, n, local_e as f32);
     let local_eidx = gb.add_node(
         rlx_ir::op::Op::Where,
         vec![in_slice, shifted, junk_idx],
@@ -124,7 +129,8 @@ fn mask_routed_output(
     let f = DType::F32;
     let cond_2d = gb.reshape_(in_slice, vec![n as i64, 1]);
     let cond = gb.expand_(cond_2d, vec![n as i64, hidden as i64]);
-    let zeros = const_f32_fill(gb, &[n, hidden], 0.0);
+    let zero_scalar = const_f32_fill(gb, &[1, 1], 0.0);
+    let zeros = gb.expand_(zero_scalar, vec![n as i64, hidden as i64]);
     gb.add_node(
         rlx_ir::op::Op::Where,
         vec![cond, out, zeros],
@@ -330,11 +336,6 @@ pub fn emit_moe_with(
                 gb.expand_(probs_3d, vec![rows as i64, d.top_k as i64, d.hidden as i64]);
             let weighted = gb.mul(down_3d, probs_exp);
             let summed = gb.sum(weighted, vec![1], false);
-            let summed = if tp.world() > 1 {
-                gb.tp_all_reduce(summed, &tp)
-            } else {
-                summed
-            };
             RoutedOut::Summed(summed)
         }
     } else {
@@ -372,11 +373,6 @@ pub fn emit_moe_with(
             });
         }
         let summed = acc.expect("top_k >= 1");
-        let summed = if tp.world() > 1 {
-            gb.tp_all_reduce(summed, &tp)
-        } else {
-            summed
-        };
         RoutedOut::Summed(summed)
     };
 
@@ -411,6 +407,11 @@ pub fn emit_moe_with(
         }
         (RoutedOut::Summed(routed), Some(sgate)) => {
             let shared = gb.mul(shared, sgate);
+            let routed = if tp.world() > 1 {
+                gb.tp_all_reduce(routed, &tp)
+            } else {
+                routed
+            };
             gb.add(routed, shared)
         }
         _ => unreachable!(),
