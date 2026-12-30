@@ -2486,6 +2486,17 @@ impl Qwen4DflashRunner {
                 })?;
                 if let Some(emb) = embed_host.as_ref() {
                     local.set_host_embed(Arc::clone(emb));
+                } else if !local.missing_shared().is_empty() {
+                    let missing: Vec<String> = local.missing_shared().to_vec();
+                    let mut shared_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+                    for name in missing {
+                        let transpose = name == "output.weight";
+                        let (tensor, _) =
+                            with_weight_source(&cfg, shared_loader.as_mut(), true, |src| {
+                                src.take(&name, transpose)
+                            })?;
+                        local.set_shared_param(&name, &tensor)?;
+                    }
                 }
                 DrafterImpl::Local(local)
             }
