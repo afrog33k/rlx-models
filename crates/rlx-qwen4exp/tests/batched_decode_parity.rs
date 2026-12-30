@@ -1,0 +1,175 @@
+// RLX — versatile ML compiler + runtime.
+// SPDX-License-Identifier: GPL-3.0-only
+//
+//! Parity test for `Qwen4BatchedRunner`: staggered prompt lengths, idle slots
+//! (`pad_mask == 0`, `attn_mask[b, cap] == 1`), and slot release + reuse must
+//! match independent single-sequence `Qwen4ExpRunner` logits on both CPU and Metal.
+
+use std::collections::HashMap;
+
+use rlx_core::flow_util::WeightMapSource;
+use rlx_core::weight_map::WeightMap;
+use rlx_qwen4exp::batched::Qwen4BatchedRunner;
+use rlx_qwen4exp::config::{PleHash, Qwen4ExpConfig};
+use rlx_qwen4exp::ple::DensePleTable;
+use rlx_qwen4exp::runner::{Qwen4ExpRunner, RunnerOptions};
+use rlx_qwen4exp::synth;
+use rlx_runtime::Device;
+
+fn cfg() -> Qwen4ExpConfig {
+    synth::tiny_config(2048)
+}
+
+fn weights(cfg: &Qwen4ExpConfig) -> WeightMap {
+    let mut t = synth::synth_tensors(cfg, 17);
+    t.remove("per_layer_token_embd.weight");
+    WeightMap::from_tensors(t)
+}
+
+fn table(cfg: &Qwen4ExpConfig) -> DensePleTable {
+    let rows = PleHash::derive(cfg, 0).padded_rows as usize;
+    let hd = cfg.ple_head_dim;
+    DensePleTable {
+        data: (0..rows * hd)
+            .map(|i| ((i % 89) as f32 - 44.0) * 0.003)
+            .collect(),
+        rows,
+        head_dim: hd,
+    }
+}
+
+fn argmax(v: &[f32]) -> u32 {
+    v.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .map(|(i, _)| i as u32)
+        .unwrap()
+}
+
+fn assert_logits_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
+    assert_eq!(got.len(), want.len(), "{label}: len mismatch");
+    let mut max_diff = 0.0f32;
+    let mut max_idx = 0usize;
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        assert!(g.is_finite(), "{label}[{i}]: got non-finite {g}");
+        let d = (g - w).abs();
+        if d > max_diff {
+            max_diff = d;
+            max_idx = i;
+        }
+    }
+    assert!(
+        max_diff <= tol,
+        "{label}: max_diff={max_diff:.6e} at idx={max_idx} (got={}, want={}) > tol={tol:.1e}",
+        got[max_idx],
+        want[max_idx]
+    );
+    assert_eq!(
+        argmax(got),
+        argmax(want),
+        "{label}: argmax mismatch got={} want={} (max_diff={max_diff:.6e})",
+        argmax(got),
+        argmax(want)
+    );
+}
+
+fn run_parity(device: Device, tol: f32) {
+    let c = cfg();
+    let cap = 32;
+    let max_batch = 6; // 4 active sequences -> 2 slots stay idle
+
+    let mut w_pre = weights(&c);
+    let mut w_dec = weights(&c);
+    let mut opts = RunnerOptions::new(device);
+    opts.cap = cap;
+    let mut batched = Qwen4BatchedRunner::from_sources(
+        c.clone(),
+        &mut WeightMapSource(&mut w_pre),
+        &mut WeightMapSource(&mut w_dec),
+        opts,
+        max_batch,
+    )
+    .expect("build Qwen4BatchedRunner")
+    .with_ple_rows(Box::new(table(&c)));
+
+    let make_ref = || {
+        let mut wr = weights(&c);
+        let mut ropts = RunnerOptions::new(device);
+        ropts.cap = cap;
+        Qwen4ExpRunner::from_source(c.clone(), &mut WeightMapSource(&mut wr), ropts)
+            .expect("build reference Qwen4ExpRunner")
+            .with_ple_rows(Box::new(table(&c)))
+    };
+
+    let prompts: Vec<(u64, Vec<u32>)> = vec![
+        (1, vec![1, 2, 3]),
+        (2, vec![4, 5, 6, 7, 8]),
+        (3, vec![9, 10]),
+        (4, vec![11, 12, 13, 14, 15, 16, 17]),
+    ];
+
+    let mut refs: HashMap<u64, Qwen4ExpRunner> = HashMap::new();
+    let mut next_tok: HashMap<u64, u32> = HashMap::new();
+    for (id, p) in &prompts {
+        let mut r = make_ref();
+        let ref_logits = r.prefill_logits(p).expect("ref prefill");
+        let bat_logits = batched.prefill_slot(*id, p).expect("batched prefill");
+        assert_logits_close(&format!("{device:?} prefill seq={id}"), &bat_logits, &ref_logits, tol);
+        next_tok.insert(*id, argmax(&ref_logits));
+        refs.insert(*id, r);
+    }
+
+    // 6 decode steps; at step 3 release seq 2 and admit seq 5 into the freed slot.
+    let mut active_ids = vec![1u64, 2, 3, 4];
+    for step in 0..6usize {
+        if step == 3 {
+            batched.release_slot(2);
+            refs.remove(&2);
+            next_tok.remove(&2);
+            active_ids.retain(|&id| id != 2);
+
+            let p5 = vec![20u32, 21, 22, 23];
+            let mut r5 = make_ref();
+            let ref5 = r5.prefill_logits(&p5).expect("ref5 prefill");
+            let bat5 = batched.prefill_slot(5, &p5).expect("bat5 prefill");
+            assert_logits_close(&format!("{device:?} prefill seq=5"), &bat5, &ref5, tol);
+            next_tok.insert(5, argmax(&ref5));
+            refs.insert(5, r5);
+            active_ids.push(5);
+        }
+
+        let items: Vec<(u64, u32)> = active_ids.iter().map(|&id| (id, next_tok[&id])).collect();
+        let got_rows: HashMap<u64, Vec<f32>> = batched
+            .decode_step_slots(&items)
+            .expect("batched decode step")
+            .into_iter()
+            .collect();
+        assert_eq!(got_rows.len(), items.len());
+
+        for &(id, tok) in &items {
+            let ref_logits = refs
+                .get_mut(&id)
+                .expect("ref exists")
+                .decode_logits(tok)
+                .expect("ref decode");
+            assert_logits_close(
+                &format!("{device:?} step={step} seq={id}"),
+                &got_rows[&id],
+                &ref_logits,
+                tol,
+            );
+            next_tok.insert(id, argmax(&ref_logits));
+        }
+    }
+}
+
+#[test]
+fn test_batched_decode_parity_cpu() {
+    run_parity(Device::Cpu, 1e-4);
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn test_batched_decode_parity_metal() {
+    run_parity(Device::Metal, 1e-4);
+}

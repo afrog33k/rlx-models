@@ -646,6 +646,57 @@ pub mod qwen4exp {
         }
     }
 
+    /// Wraps [`rlx_qwen4exp::batched::Qwen4BatchedRunner`] behind
+    /// [`rlx_serve::BatchRunner`] so concurrent requests share one fused
+    /// `m = max_batch` decode graph step.
+    pub struct Qwen4FusedBatchRunner {
+        inner: rlx_qwen4exp::batched::Qwen4BatchedRunner,
+    }
+
+    impl Qwen4FusedBatchRunner {
+        pub fn new(inner: rlx_qwen4exp::batched::Qwen4BatchedRunner) -> Self {
+            Self { inner }
+        }
+    }
+
+    impl rlx_serve::BatchRunner for Qwen4FusedBatchRunner {
+        fn forward_batch(
+            &mut self,
+            batch: &[rlx_runtime::paged_kv::BatchEntry],
+        ) -> Result<Vec<(rlx_serve::batch::SeqId, Vec<f32>)>> {
+            use rlx_runtime::paged_kv::BatchKind;
+
+            let mut out = Vec::with_capacity(batch.len());
+            for e in batch.iter().filter(|e| e.kind == BatchKind::Prefill) {
+                if e.cached_len != 0 {
+                    anyhow::bail!(
+                        "Qwen4FusedBatchRunner: chunked prefill unsupported (seq {}); raise --batch-tokens",
+                        e.seq_id
+                    );
+                }
+                let logits = self.inner.prefill_slot(e.seq_id, &e.input_tokens)?;
+                out.push((e.seq_id, logits));
+            }
+            let items: Vec<(u64, u32)> = batch
+                .iter()
+                .filter(|e| e.kind == BatchKind::Decode)
+                .map(|e| (e.seq_id, e.input_tokens[0]))
+                .collect();
+            if !items.is_empty() {
+                out.extend(self.inner.decode_step_slots(&items)?);
+            }
+            Ok(out)
+        }
+
+        fn release(&mut self, seq: rlx_serve::batch::SeqId) {
+            self.inner.release_slot(seq);
+        }
+
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+    }
+
     fn merge_recycle_pool(dst: &mut Vec<Vec<f32>>, src: Vec<Vec<f32>>) {
         const MAX_RECYCLE_BUFS: usize = 128;
         for v in src {

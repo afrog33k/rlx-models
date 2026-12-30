@@ -1019,7 +1019,7 @@ impl Qwen4ExpRunner {
         Ok(me)
     }
 
-    fn attach_ple_rows(me: &mut Self, path: &Path, opts: &RunnerOptions) -> Result<()> {
+    pub(crate) fn attach_ple_rows(me: &mut Self, path: &Path, opts: &RunnerOptions) -> Result<()> {
         // The table is 11.5–28 GB and only n_heads rows are wanted per step,
         // so it is never a graph parameter — attach a lazy or RAM-resident
         // reader over it instead.
@@ -1276,6 +1276,63 @@ impl Qwen4ExpRunner {
     pub fn with_ple_rows(mut self, rows: Box<dyn PleRowSource + Send>) -> Self {
         self.ple = Some(rows);
         self
+    }
+
+    pub(crate) fn ple_mut(&mut self) -> Option<&mut (dyn PleRowSource + Send)> {
+        match self.ple.as_deref_mut() {
+            Some(r) => Some(r),
+            None => None,
+        }
+    }
+
+    pub(crate) fn embed_host(&self) -> Option<&[f32]> {
+        self.embed_host.as_deref()
+    }
+
+    pub(crate) fn set_embed_host(&mut self, emb: Option<Vec<f32>>) {
+        self.embed_host = emb;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_prefill_shared(
+        cfg: Qwen4ExpConfig,
+        opts: &RunnerOptions,
+        cap: usize,
+        loader: &mut dyn rlx_core::weight_loader::WeightLoader,
+        scope: &str,
+    ) -> Result<Self> {
+        let chunk = opts.prefill_chunk.max(1);
+        let pre_opts = DecodeStepOpts {
+            host_embed: opts.host_embed,
+            resident_kv: false,
+            resident_conv: false,
+            verify_resident: false,
+            lazy_gdn_ring: false,
+            argmax_logits: false,
+            last_row_logits: chunk > 1 && !opts.skip_lm_head,
+            tap_layers: Vec::new(),
+            qsa_long_ctx: false,
+            kv_quant: KvQuantMode::F32,
+        };
+        let built = Self::build(
+            &cfg,
+            loader,
+            opts.packed,
+            cap,
+            chunk,
+            OutputKind::Logits,
+            ScanState::Portable,
+            pre_opts,
+            crate::common::qwen4_fused_ops_for(opts.device),
+            crate::common::qwen4_rocm_fused_ops_for(opts.device),
+            false,
+        )?;
+        let mut pre_runner_opts = opts.clone();
+        pre_runner_opts.scan = Some(ScanState::Portable);
+        pre_runner_opts.prefill_only = true;
+        pre_runner_opts.qsa_long_ctx = false;
+        pre_runner_opts.kv_quant = KvQuantMode::F32;
+        Self::assemble_with_graph(cfg, &pre_runner_opts, cap, built, chunk, scope, true)
     }
 
     pub fn config(&self) -> &Qwen4ExpConfig {

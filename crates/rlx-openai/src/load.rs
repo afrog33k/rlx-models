@@ -956,10 +956,78 @@ pub fn load_qwen4exp_with_tp(
             return Ok(Arc::new(engine));
         }
 
+        if spec.continuous && spec.fused {
+            if spec.dflash.is_some()
+                || spec.dflash_remote.is_some()
+                || spec.mmproj.is_some()
+                || spec.prefill_only
+            {
+                bail!(
+                    "--engine qwen4exp --continuous-batching --fused supports text-only without --dflash/--mmproj/--prefill-only"
+                );
+            }
+            let device = parse_device(&spec.device)?;
+            let kv_quant = parse_qwen4_kv_quant(spec.kv_bits)?;
+            let mut opts = RunnerOptions::new(device).kv_quant(kv_quant);
+            if let Some(ref table) = spec.ple_table {
+                opts = opts.ple_table(table);
+            }
+            if spec.ple_ram {
+                opts = opts.ple_ram_resident(true);
+            }
+            if spec.host_embed {
+                opts = opts.host_embed(true);
+            }
+            if let Some(chunk) = spec.prefill_chunk {
+                opts = opts.prefill_chunk(chunk);
+            }
+            if let Some(cap) = spec.cap {
+                opts.cap = cap;
+            }
+            let max_batch = spec.max_batch.max(1);
+            let (tokenizer, mut chat_template) = load_tokenizer_and_template(spec)?;
+            if chat_template.is_none() {
+                chat_template = fallback_chat_template();
+                if chat_template.is_some() {
+                    eprintln!(
+                        "[rlx-openai] {}: using built-in Qwen4 chat template",
+                        spec.model_id
+                    );
+                }
+            }
+            eprintln!(
+                "[rlx-openai] loading qwen4exp+fused {} on {device:?} (max_batch={max_batch}, cap={}, prefill_chunk={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}) as {}",
+                spec.weights.display(),
+                opts.cap,
+                opts.prefill_chunk,
+                opts.ple_ram_resident,
+                opts.host_embed,
+                spec.model_id
+            );
+            let runner =
+                rlx_qwen4exp::batched::Qwen4BatchedRunner::open(&spec.weights, opts, max_batch)
+                    .context("opening Qwen4BatchedRunner")?;
+            let mut eos_ids = spec.eos_ids();
+            if eos_ids.is_empty() {
+                eos_ids = default_eos_ids_for_cfg(runner.config());
+            }
+            let batch_tokens = spec.batch_tokens.max(runner.cap());
+            let engine = rlx_serve::BatchedEngine::new(
+                Box::new(crate::adapters::qwen4exp::Qwen4FusedBatchRunner::new(runner)),
+                tokenizer,
+                chat_template,
+                eos_ids,
+                spec.model_id.clone(),
+                batch_tokens,
+                max_batch,
+            )
+            .with_default_thinking_none(true);
+            return Ok(Arc::new(engine));
+        }
+
         if spec.continuous || spec.fused {
             bail!(
-                "--engine qwen4exp does not support --continuous-batching or --fused \
-                 (Qwen4ExpRunner has no session export/restore)"
+                "--engine qwen4exp requires both --continuous-batching and --fused together"
             );
         }
         let device = parse_device(&spec.device)?;

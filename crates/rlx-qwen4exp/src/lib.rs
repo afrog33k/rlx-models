@@ -143,6 +143,7 @@
 //!   kernels fed *different* frames instead of the same one.
 
 pub mod attention;
+pub mod batched;
 pub mod common;
 pub mod config;
 pub mod decode;

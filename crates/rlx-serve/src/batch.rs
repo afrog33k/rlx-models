@@ -15,7 +15,8 @@
 //! batches into one graph step, a mock drives the tests.
 
 use crate::engine::{
-    ChatTurn, Engine, FinishReason, GenRequest, ModelCard, StreamItem, top_logprobs,
+    ChatTemplateOptions, ChatTurn, Engine, FinishReason, GenRequest, ModelCard, StreamItem,
+    render_chat_template, top_logprobs,
 };
 use rlx_qwen3::Qwen3Generator;
 use rlx_qwen3::sampling::{apply_logit_bias, sample_token_with_history};
@@ -571,6 +572,7 @@ pub struct BatchedEngine {
     chat_template: Option<Arc<ChatTemplate>>,
     eos_ids: Vec<u32>,
     model_id: String,
+    default_thinking_none: bool,
 }
 
 impl BatchedEngine {
@@ -598,7 +600,13 @@ impl BatchedEngine {
             chat_template: chat_template.map(Arc::new),
             eos_ids,
             model_id,
+            default_thinking_none: false,
         }
+    }
+
+    pub fn with_default_thinking_none(mut self, yes: bool) -> Self {
+        self.default_thinking_none = yes;
+        self
     }
 }
 
@@ -630,23 +638,67 @@ impl Engine for BatchedEngine {
         }]
     }
     fn encode_chat(&self, turns: &[ChatTurn]) -> anyhow::Result<Vec<u32>> {
-        let text = match &self.chat_template {
-            Some(t) => {
-                let msgs: Vec<rlx_text::ChatMessage> = turns
-                    .iter()
-                    .map(|m| rlx_text::ChatMessage {
-                        role: m.role.clone(),
-                        content: m.content.clone(),
-                    })
-                    .collect();
-                t.render(&msgs, true)?
-            }
-            None => turns
-                .iter()
-                .map(|m| format!("{}: {}\n", m.role, m.content))
-                .collect(),
+        self.encode_chat_with_options(turns, &[], &ChatTemplateOptions::default())
+    }
+    fn encode_chat_with_tools(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+    ) -> anyhow::Result<Vec<u32>> {
+        self.encode_chat_with_options(turns, tools, &ChatTemplateOptions::default())
+    }
+    fn encode_chat_full(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+        think: Option<bool>,
+    ) -> anyhow::Result<Vec<u32>> {
+        let opts = ChatTemplateOptions {
+            enable_thinking: think,
+            ..Default::default()
         };
+        self.encode_chat_with_options(turns, tools, &opts)
+    }
+    fn encode_chat_with_options(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+        opts: &ChatTemplateOptions,
+    ) -> anyhow::Result<Vec<u32>> {
+        let text = self.render_chat_with_options(turns, tools, opts)?;
         self.encode_text(&text)
+    }
+    fn supports_tools(&self) -> bool {
+        self.chat_template.is_some()
+    }
+    fn supports_thinking(&self) -> bool {
+        self.chat_template.is_some()
+    }
+    fn render_chat(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+        think: Option<bool>,
+    ) -> anyhow::Result<String> {
+        let opts = ChatTemplateOptions {
+            enable_thinking: think,
+            ..Default::default()
+        };
+        self.render_chat_with_options(turns, tools, &opts)
+    }
+    fn render_chat_with_options(
+        &self,
+        turns: &[ChatTurn],
+        tools: &[serde_json::Value],
+        opts: &ChatTemplateOptions,
+    ) -> anyhow::Result<String> {
+        render_chat_template(
+            self.chat_template.as_deref(),
+            turns,
+            tools,
+            opts,
+            self.default_thinking_none,
+        )
     }
     fn encode_text(&self, text: &str) -> anyhow::Result<Vec<u32>> {
         self.tokenizer.encode(text, true)
