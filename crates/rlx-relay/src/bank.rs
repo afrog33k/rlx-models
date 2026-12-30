@@ -107,9 +107,9 @@ pub struct BankEntry {
     pub token_start: usize,
     pub token_end: usize,
     pub acl: DocAcl,
-    /// Flat per-KV-head keys: `[num_kv_heads * head_dim]`. Empty when `int8_only`.
+    /// Flat per-KV-head keys: `[num_kv_heads * head_dim]`. Empty when `use_int8`.
     pub keys_f32: Vec<f32>,
-    /// Flat per-KV-head values: `[num_kv_heads * head_dim]`. Empty when `int8_only`.
+    /// Flat per-KV-head values: `[num_kv_heads * head_dim]`. Empty when `use_int8`.
     pub values_f32: Vec<f32>,
     pub keys_i8: Vec<QuantizedVec>,
     pub values_i8: Vec<QuantizedVec>,
@@ -169,7 +169,6 @@ impl PartialOrd for ScoredIdx {
 }
 
 impl Ord for ScoredIdx {
-    // Min-heap order by score (Reverse wrapper isn't needed when Ord is inverted).
     fn cmp(&self, other: &Self) -> Ordering {
         other
             .score
@@ -203,7 +202,9 @@ pub struct RetrievalBank {
     pub active_principal: Option<String>,
     pub entries: Vec<BankEntry>,
     pub doc_entries: HashMap<String, Vec<usize>>,
+    pub doc_token_cursors: HashMap<String, usize>,
     pub ivf: Option<IvfIndex>,
+    pub active_count: usize,
     pub version: u64,
 }
 
@@ -218,7 +219,9 @@ impl RetrievalBank {
             active_principal: None,
             entries: Vec::new(),
             doc_entries: HashMap::new(),
+            doc_token_cursors: HashMap::new(),
             ivf: None,
+            active_count: 0,
             version: 0,
         }
     }
@@ -240,7 +243,7 @@ impl RetrievalBank {
     }
 
     pub fn active_len(&self) -> usize {
-        self.entries.iter().filter(|e| e.active).count()
+        self.active_count
     }
 
     /// Estimate bytes retained in keys+values for active entries.
@@ -265,11 +268,38 @@ impl RetrievalBank {
         total
     }
 
-    /// Append one document split across `n_chunks` soft KV entries (`[n_chunks, num_kv_heads * head_dim]`).
+    /// Append one document split across `n_chunks` soft KV entries (`[n_chunks, num_kv_heads * head_dim]`),
+    /// assuming each full chunk spans `chunk_tokens` tokens (`total_tokens = n_chunks * chunk_tokens`).
     pub fn append_doc(
         &mut self,
         doc_id: impl Into<String>,
         chunk_tokens: usize,
+        keys: &[f32],
+        values: &[f32],
+        acl: DocAcl,
+    ) -> Result<usize> {
+        let stride = self.num_kv_heads * self.head_dim;
+        if stride == 0 {
+            bail!("RetrievalBank stride must be non-zero");
+        }
+        let n_chunks = keys.len() / stride;
+        self.append_doc_with_total_tokens(
+            doc_id,
+            chunk_tokens,
+            n_chunks * chunk_tokens,
+            keys,
+            values,
+            acl,
+        )
+    }
+
+    /// Append `n_chunks` soft KV entries spanning `total_tokens` source tokens, so short
+    /// trailing chunks and incremental self-generation chunks record exact `[token_start, token_end)`.
+    pub fn append_doc_with_total_tokens(
+        &mut self,
+        doc_id: impl Into<String>,
+        chunk_tokens: usize,
+        total_tokens: usize,
         keys: &[f32],
         values: &[f32],
         acl: DocAcl,
@@ -288,7 +318,11 @@ impl RetrievalBank {
             );
         }
         let n_chunks = keys.len() / stride;
+        let base_cursor = *self.doc_token_cursors.get(&doc_id).unwrap_or(&0);
+        let existing_chunks = self.doc_entries.get(&doc_id).map_or(0, Vec::len);
         let mut appended = Vec::with_capacity(n_chunks);
+        let mut consumed = 0usize;
+
         for c in 0..n_chunks {
             let k_slice = &keys[c * stride..(c + 1) * stride];
             let v_slice = &values[c * stride..(c + 1) * stride];
@@ -308,12 +342,17 @@ impl RetrievalBank {
                 (k_slice.to_vec(), v_slice.to_vec(), Vec::new(), Vec::new())
             };
 
+            let span = total_tokens
+                .saturating_sub(consumed)
+                .min(chunk_tokens.max(1));
+            let token_start = base_cursor + consumed;
+            let token_end = token_start + span;
+            consumed += span;
+
             let idx = self.entries.len();
-            let token_start = c * chunk_tokens;
-            let token_end = token_start + chunk_tokens;
             let entry = BankEntry {
                 doc_id: doc_id.clone(),
-                chunk_idx: c,
+                chunk_idx: existing_chunks + c,
                 token_start,
                 token_end,
                 acl: acl.clone(),
@@ -324,6 +363,7 @@ impl RetrievalBank {
                 active: true,
             };
             self.entries.push(entry);
+            self.active_count += 1;
             appended.push(idx);
             if let Some(ref mut ivf) = self.ivf {
                 let entry_ref = &self.entries[idx];
@@ -339,13 +379,15 @@ impl RetrievalBank {
                 }
             }
         }
-        self.doc_entries.entry(doc_id).or_default().extend(appended);
+        self.doc_entries.entry(doc_id.clone()).or_default().extend(appended);
+        self.doc_token_cursors.insert(doc_id, base_cursor + consumed);
         self.version = self.version.wrapping_add(1);
         Ok(n_chunks)
     }
 
     /// Evict all chunks belonging to `doc_id` without disturbing remaining docs.
     pub fn evict_doc(&mut self, doc_id: &str) -> usize {
+        self.doc_token_cursors.remove(doc_id);
         let Some(indices) = self.doc_entries.remove(doc_id) else {
             return 0;
         };
@@ -359,14 +401,46 @@ impl RetrievalBank {
                 entry.values_f32.clear();
                 entry.keys_i8.clear();
                 entry.values_i8.clear();
+                self.active_count = self.active_count.saturating_sub(1);
                 removed += 1;
             }
+        }
+        if self.active_count < self.ivf_nlist {
+            self.ivf = None;
         }
         self.version = self.version.wrapping_add(1);
         removed
     }
 
-    /// Rebuild the IVF-Flat coarse centroids + posting lists using 4 rounds of spherical k-means.
+    /// Purge tombstones from `entries` and rebuild IVF-Flat when `ivf_nlist > 1`.
+    pub fn compact(&mut self) {
+        if self.active_count == self.entries.len() {
+            return;
+        }
+        let old = std::mem::take(&mut self.entries);
+        self.doc_entries.clear();
+        self.active_count = 0;
+        for entry in old {
+            if !entry.active {
+                continue;
+            }
+            let new_idx = self.entries.len();
+            self.doc_entries
+                .entry(entry.doc_id.clone())
+                .or_default()
+                .push(new_idx);
+            self.entries.push(entry);
+            self.active_count += 1;
+        }
+        if self.ivf_nlist > 1 {
+            self.rebuild_ivf_index();
+        } else {
+            self.ivf = None;
+        }
+    }
+
+    /// Rebuild the IVF-Flat coarse centroids + posting lists using 4 rounds of
+    /// spherical k-means (L2-normalized centroids for unbiased MIPS probing).
     pub fn rebuild_ivf_index(&mut self) {
         if self.ivf_nlist <= 1 {
             self.ivf = None;
@@ -397,6 +471,7 @@ impl RetrievalBank {
                     self.use_int8,
                     &mut scratch_k,
                 );
+                l2_normalize_in_place(&mut scratch_k);
                 centroids.push(scratch_k.clone());
             }
 
@@ -420,11 +495,10 @@ impl RetrievalBank {
                     }
                     counts[cid] += 1;
                 }
-                for (cid, sum) in sums.into_iter().enumerate() {
-                    let cnt = counts[cid];
-                    if cnt > 0 {
-                        let inv = 1.0 / (cnt as f32);
-                        centroids[cid] = sum.into_iter().map(|s| s * inv).collect();
+                for (cid, mut sum) in sums.into_iter().enumerate() {
+                    if counts[cid] > 0 {
+                        l2_normalize_in_place(&mut sum);
+                        centroids[cid] = sum;
                     }
                 }
             }
@@ -443,20 +517,33 @@ impl RetrievalBank {
         });
     }
 
-    /// Top-K entry retrieval for `kv_head`, honoring ACL and IVF coarse pruning when enabled.
-    pub fn query_head_topk(
+    /// Checked Top-K retrieval for `kv_head`, validating head and query vector geometry.
+    pub fn try_query_head_topk(
         &self,
         kv_head: usize,
         q_vec: &[f32],
         top_k: usize,
         principal: Option<&str>,
-    ) -> Vec<(usize, f32)> {
-        if top_k == 0 || self.entries.is_empty() {
-            return Vec::new();
+    ) -> Result<Vec<(usize, f32)>, String> {
+        if kv_head >= self.num_kv_heads {
+            return Err(format!(
+                "kv_head {kv_head} out of range for num_kv_heads {}",
+                self.num_kv_heads
+            ));
+        }
+        if q_vec.len() != self.head_dim {
+            return Err(format!(
+                "q_vec len {} != head_dim {}",
+                q_vec.len(),
+                self.head_dim
+            ));
+        }
+        if top_k == 0 || self.active_count == 0 {
+            return Ok(Vec::new());
         }
         let mut heap: BinaryHeap<ScoredIdx> = BinaryHeap::with_capacity(top_k + 1);
         if let Some(ref ivf) = self.ivf
-            && self.entries.len() >= ivf.nlist
+            && self.active_count >= ivf.nlist
         {
             let head_idx = &ivf.heads[kv_head];
             let mut cluster_heap: BinaryHeap<ScoredIdx> = BinaryHeap::with_capacity(ivf.nprobe + 1);
@@ -485,7 +572,18 @@ impl RetrievalBank {
         }
         let mut sorted: Vec<(usize, f32)> = heap.into_iter().map(|s| (s.idx, s.score)).collect();
         sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        sorted
+        Ok(sorted)
+    }
+
+    pub fn query_head_topk(
+        &self,
+        kv_head: usize,
+        q_vec: &[f32],
+        top_k: usize,
+        principal: Option<&str>,
+    ) -> Vec<(usize, f32)> {
+        self.try_query_head_topk(kv_head, q_vec, top_k, principal)
+            .unwrap_or_default()
     }
 
     pub fn query_provenance(
@@ -518,11 +616,18 @@ impl RetrievalBank {
         scale: f32,
         principal: Option<&str>,
         out: &mut [f32],
-    ) {
+    ) -> Result<(), String> {
+        if out.len() != self.head_dim {
+            return Err(format!(
+                "output head slice len {} != head_dim {}",
+                out.len(),
+                self.head_dim
+            ));
+        }
         out.fill(0.0);
-        let hits = self.query_head_topk(kv_head, q_vec, top_k, principal);
+        let hits = self.try_query_head_topk(kv_head, q_vec, top_k, principal)?;
         if hits.is_empty() {
-            return;
+            return Ok(());
         }
         let max_logit = hits[0].1 * scale;
         let mut weights = Vec::with_capacity(hits.len());
@@ -533,7 +638,7 @@ impl RetrievalBank {
             weights.push((idx, w));
         }
         if denom <= 0.0 {
-            return;
+            return Ok(());
         }
         let inv_denom = 1.0 / denom;
         for (idx, w) in weights {
@@ -545,6 +650,7 @@ impl RetrievalBank {
                 self.use_int8,
             );
         }
+        Ok(())
     }
 }
 
@@ -576,6 +682,7 @@ impl ShardedBank {
             let target = &mut shards[active_pos % num_shards];
             let new_idx = target.entries.len();
             target.entries.push(entry.clone());
+            target.active_count += 1;
             target
                 .doc_entries
                 .entry(entry.doc_id.clone())
@@ -594,19 +701,19 @@ impl ShardedBank {
         scale: f32,
         principal: Option<&str>,
         out: &mut [f32],
-    ) {
+    ) -> Result<(), String> {
         out.fill(0.0);
         if top_k == 0 || self.shards.is_empty() {
-            return;
+            return Ok(());
         }
         let mut candidates: Vec<(usize, usize, f32)> = Vec::new();
         for (sid, shard) in self.shards.iter().enumerate() {
-            for (local_idx, score) in shard.query_head_topk(kv_head, q_vec, top_k, principal) {
+            for (local_idx, score) in shard.try_query_head_topk(kv_head, q_vec, top_k, principal)? {
                 candidates.push((sid, local_idx, score));
             }
         }
         if candidates.is_empty() {
-            return;
+            return Ok(());
         }
         candidates.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         candidates.truncate(top_k);
@@ -619,7 +726,7 @@ impl ShardedBank {
             weights.push((sid, local_idx, w));
         }
         if denom <= 0.0 {
-            return;
+            return Ok(());
         }
         let inv_denom = 1.0 / denom;
         for (sid, local_idx, w) in weights {
@@ -632,6 +739,7 @@ impl ShardedBank {
                 shard.use_int8,
             );
         }
+        Ok(())
     }
 }
 
@@ -649,16 +757,19 @@ fn registry_map() -> &'static RwLock<HashMap<u64, Arc<RwLock<RetrievalBank>>>> {
 impl BankRegistry {
     pub fn register(bank: Arc<RwLock<RetrievalBank>>) -> u64 {
         let id = NEXT_BANK_ID.fetch_add(1, AtomicOrdering::Relaxed);
-        registry_map().write().unwrap().insert(id, bank);
+        let mut map = registry_map().write().unwrap_or_else(|e| e.into_inner());
+        map.insert(id, bank);
         id
     }
 
     pub fn get(id: u64) -> Option<Arc<RwLock<RetrievalBank>>> {
-        registry_map().read().unwrap().get(&id).cloned()
+        let map = registry_map().read().unwrap_or_else(|e| e.into_inner());
+        map.get(&id).cloned()
     }
 
     pub fn unregister(id: u64) -> bool {
-        registry_map().write().unwrap().remove(&id).is_some()
+        let mut map = registry_map().write().unwrap_or_else(|e| e.into_inner());
+        map.remove(&id).is_some()
     }
 }
 
@@ -669,6 +780,16 @@ pub(crate) fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
         acc += x * y;
     }
     acc
+}
+
+fn l2_normalize_in_place(v: &mut [f32]) {
+    let norm_sq = dot_slice(v, v);
+    if norm_sq > 0.0 {
+        let inv = 1.0 / norm_sq.sqrt();
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
 }
 
 fn push_bounded(heap: &mut BinaryHeap<ScoredIdx>, item: ScoredIdx, k: usize) {

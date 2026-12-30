@@ -4,13 +4,39 @@
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rlx_runtime::{CompiledGraph, Device, Session};
 
 use crate::bank::{BankRegistry, DocAcl, ProvenanceHit, RetrievalBank};
 use crate::config::ReLayConfig;
 use crate::encoder::TrainedBankEncoder;
-use crate::model::{build_relay_layer_graph, synthetic_relay_layer_params};
+use crate::model::{
+    build_relay_layer_graph, compute_rope_tables, synthetic_relay_layer_params,
+};
+
+struct BankRegGuard {
+    id: u64,
+    armed: bool,
+}
+
+impl BankRegGuard {
+    fn new(id: u64) -> Self {
+        Self { id, armed: true }
+    }
+
+    fn disarm(mut self) -> u64 {
+        self.armed = false;
+        self.id
+    }
+}
+
+impl Drop for BankRegGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            BankRegistry::unregister(self.id);
+        }
+    }
+}
 
 pub struct ReLayHarness {
     pub cfg: ReLayConfig,
@@ -21,8 +47,9 @@ pub struct ReLayHarness {
     pub bank: Arc<RwLock<RetrievalBank>>,
     pub encoder: TrainedBankEncoder,
     compiled: CompiledGraph,
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
     gen_buffer: Vec<f32>,
-    self_chunk_counter: usize,
 }
 
 impl Drop for ReLayHarness {
@@ -45,8 +72,8 @@ impl ReLayHarness {
             bank_inner = bank_inner.with_ivf(cfg.ivf_nlist, cfg.ivf_nprobe);
         }
         let bank = Arc::new(RwLock::new(bank_inner));
-        let bank_id = BankRegistry::register(bank.clone());
-        let (graph, param_names) = build_relay_layer_graph(&cfg, layer_idx, seq_len, bank_id);
+        let guard = BankRegGuard::new(BankRegistry::register(bank.clone()));
+        let (graph, param_names) = build_relay_layer_graph(&cfg, layer_idx, seq_len, guard.id);
         let mut compiled = Session::new(device).compile(graph);
         let params = synthetic_relay_layer_params(&cfg, layer_idx);
         for name in &param_names {
@@ -54,6 +81,8 @@ impl ReLayHarness {
                 compiled.set_param(name, data);
             }
         }
+        let bank_id = guard.disarm();
+        let (rope_cos, rope_sin) = compute_rope_tables(seq_len, cfg.head_dim, cfg.rope_theta);
         let encoder = TrainedBankEncoder::synthetic(&cfg, layer_idx, 777);
         Ok(Self {
             cfg,
@@ -64,21 +93,29 @@ impl ReLayHarness {
             bank,
             encoder,
             compiled,
+            rope_cos,
+            rope_sin,
             gen_buffer: Vec::new(),
-            self_chunk_counter: 0,
         })
     }
 
     pub fn ingest_document(
-        &self,
+        &mut self,
         doc_id: &str,
         token_hidden: &[f32],
         acl: DocAcl,
     ) -> Result<usize> {
-        let mut bank = self.bank.write().unwrap();
-        let added = self
-            .encoder
-            .encode_and_append(self.device, &mut bank, doc_id, token_hidden, acl)?;
+        // Encode outside the write lock to avoid blocking concurrent readers during compile/run.
+        let (total_tokens, keys, vals) = self.encoder.encode_chunks(self.device, token_hidden)?;
+        let mut bank = self.bank.write().unwrap_or_else(|e| e.into_inner());
+        let added = bank.append_doc_with_total_tokens(
+            doc_id,
+            self.cfg.retrieval_chunk_tokens,
+            total_tokens,
+            &keys,
+            &vals,
+            acl,
+        )?;
         if self.cfg.ivf_nlist > 1 && bank.ivf.is_none() && bank.active_len() >= self.cfg.ivf_nlist {
             bank.rebuild_ivf_index();
         }
@@ -86,36 +123,54 @@ impl ReLayHarness {
     }
 
     pub fn evict_document(&self, doc_id: &str) -> usize {
-        self.bank.write().unwrap().evict_doc(doc_id)
+        self.bank
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict_doc(doc_id)
     }
 
     pub fn set_active_principal(&self, principal: Option<String>) {
-        self.bank.write().unwrap().set_active_principal(principal);
+        self.bank
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_active_principal(principal);
     }
 
-    pub fn forward(&mut self, hidden_states: &[f32]) -> Vec<f32> {
-        let outs = self.compiled.run(&[("hidden_states", hidden_states)]);
-        outs.into_iter().next().unwrap_or_default()
+    pub fn forward(&mut self, hidden_states: &[f32]) -> Result<Vec<f32>> {
+        let expected = self.seq_len * self.cfg.hidden_size;
+        if hidden_states.len() != expected {
+            bail!(
+                "hidden_states len {} != expected {} (seq_len={} * hidden_size={})",
+                hidden_states.len(),
+                expected,
+                self.seq_len,
+                self.cfg.hidden_size
+            );
+        }
+        let outs = self.compiled.run(&[
+            ("hidden_states", hidden_states),
+            ("rope_cos", &self.rope_cos),
+            ("rope_sin", &self.rope_sin),
+        ]);
+        Ok(outs.into_iter().next().unwrap_or_default())
     }
 
-    /// Execute one layer pass while folding generated hidden tokens into the live
-    /// `RetrievalBank` every `self.cfg.retrieval_chunk_tokens` tokens (ReLay-LM self-generation).
-    /// Returns `(output_hidden, did_fold_chunk)`.
+    /// Execute one layer pass while folding generated hidden tokens into a continuous
+    /// `{doc_prefix}#self_gen` stream in `RetrievalBank` every `retrieval_chunk_tokens` tokens.
     pub fn step_with_self_folding(
         &mut self,
         step_hidden: &[f32],
         doc_prefix: &str,
         acl: DocAcl,
     ) -> Result<(Vec<f32>, bool)> {
-        let out = self.forward(step_hidden);
+        let out = self.forward(step_hidden)?;
         self.gen_buffer.extend_from_slice(&out);
         let chunk_elems = self.cfg.retrieval_chunk_tokens * self.cfg.hidden_size;
+        let stream_doc = format!("{doc_prefix}#self_gen");
         let mut folded = false;
         while self.gen_buffer.len() >= chunk_elems {
             let chunk: Vec<f32> = self.gen_buffer.drain(..chunk_elems).collect();
-            let cid = format!("{doc_prefix}#self_gen_{}", self.self_chunk_counter);
-            self.self_chunk_counter += 1;
-            self.ingest_document(&cid, &chunk, acl.clone())?;
+            self.ingest_document(&stream_doc, &chunk, acl.clone())?;
             folded = true;
         }
         Ok((out, folded))
@@ -126,9 +181,8 @@ impl ReLayHarness {
             return Ok(0);
         }
         let remainder: Vec<f32> = self.gen_buffer.drain(..).collect();
-        let cid = format!("{doc_prefix}#self_gen_{}", self.self_chunk_counter);
-        self.self_chunk_counter += 1;
-        self.ingest_document(&cid, &remainder, acl)
+        let stream_doc = format!("{doc_prefix}#self_gen");
+        self.ingest_document(&stream_doc, &remainder, acl)
     }
 
     pub fn query_provenance(
@@ -140,7 +194,7 @@ impl ReLayHarness {
     ) -> Vec<ProvenanceHit> {
         self.bank
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .query_provenance(kv_head, q_vec, top_k, principal)
     }
 }

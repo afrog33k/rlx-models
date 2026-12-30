@@ -1,5 +1,6 @@
 // RLX — Retrieval Layers (ReLay-LM, arXiv:2612.44477) configuration.
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub use rlx_qwen3::Qwen3Config;
@@ -13,7 +14,7 @@ pub enum RetrievalPosition {
     AfterAttention,
 }
 
-/// Configuration for a Qwen3 + ReLay-LM layer/model (`rohunagrawal/retrieval-layers`).
+/// Configuration for a Qwen3 + ReLay-LM model (`rohunagrawal/retrieval-layers`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReLayConfig {
     pub hidden_size: usize,
@@ -22,8 +23,11 @@ pub struct ReLayConfig {
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
     pub head_dim: usize,
+    pub max_position_embeddings: usize,
     pub rms_norm_eps: f32,
+    pub rope_theta: f32,
     pub vocab_size: usize,
+    pub tie_word_embeddings: bool,
     /// Indices of transformer layers carrying an active `RetrievalBlock`.
     pub retrieval_layers: Vec<usize>,
     pub retrieval_position: RetrievalPosition,
@@ -54,8 +58,11 @@ impl ReLayConfig {
             num_attention_heads: 32,
             num_key_value_heads: 8,
             head_dim: 128,
+            max_position_embeddings: 32_768,
             rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
             vocab_size: 151_936,
+            tie_word_embeddings: true,
             retrieval_layers: vec![18],
             retrieval_position: RetrievalPosition::AfterAttention,
             retrieval_top_k: 32,
@@ -68,6 +75,67 @@ impl ReLayConfig {
             ivf_nlist: 64,
             ivf_nprobe: 8,
         }
+    }
+
+    /// Construct a `ReLayConfig` wrapped around an existing `rlx_qwen3::Qwen3Config`.
+    pub fn from_qwen3(base: &Qwen3Config, retrieval_layers: Vec<usize>, top_k: usize) -> Self {
+        Self {
+            hidden_size: base.hidden_size,
+            intermediate_size: base.intermediate_size,
+            num_hidden_layers: base.num_hidden_layers,
+            num_attention_heads: base.num_attention_heads,
+            num_key_value_heads: base.num_key_value_heads,
+            head_dim: base.head_dim,
+            max_position_embeddings: base.max_position_embeddings,
+            rms_norm_eps: base.rms_norm_eps,
+            rope_theta: base.rope_theta,
+            vocab_size: base.vocab_size,
+            tie_word_embeddings: base.tie_word_embeddings,
+            retrieval_layers,
+            retrieval_position: RetrievalPosition::AfterAttention,
+            retrieval_top_k: top_k,
+            retrieval_chunk_tokens: 256,
+            retrieval_num_heads: base.num_attention_heads,
+            retrieval_num_kv_heads: base.num_key_value_heads,
+            retrieval_head_dim: base.head_dim,
+            retrieval_scale: None,
+            use_int8_bank: false,
+            ivf_nlist: 64,
+            ivf_nprobe: 8,
+        }
+    }
+
+    /// Project back into `rlx_qwen3::Qwen3Config` for shared Qwen3 tooling/metadata.
+    pub fn to_qwen3(&self) -> Qwen3Config {
+        Qwen3Config {
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_key_value_heads,
+            head_dim: self.head_dim,
+            max_position_embeddings: self.max_position_embeddings,
+            rms_norm_eps: self.rms_norm_eps,
+            rope_theta: self.rope_theta,
+            hidden_act: "silu".into(),
+            tie_word_embeddings: self.tie_word_embeddings,
+            attention_bias: false,
+            qk_norm: true,
+            sliding_window: None,
+            max_window_layers: usize::MAX,
+            use_sliding_window: false,
+            num_experts: 0,
+            num_experts_used: 0,
+            expert_ffn_size: 0,
+            shared_expert_ffn_size: 0,
+            expert_weights_scale: 1.0,
+        }
+    }
+
+    /// Parse a serialized `ReLayConfig` JSON document (offline).
+    pub fn from_json_str(json: &str) -> Result<Self> {
+        serde_json::from_str(json).context("parse ReLayConfig JSON")
     }
 
     /// Compact deterministic configuration for parity and runtime tests.
@@ -86,8 +154,11 @@ impl ReLayConfig {
             num_attention_heads,
             num_key_value_heads,
             head_dim,
+            max_position_embeddings: 256,
             rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
             vocab_size: 64,
+            tie_word_embeddings: false,
             retrieval_layers: vec![0],
             retrieval_position: RetrievalPosition::AfterAttention,
             retrieval_top_k: top_k,

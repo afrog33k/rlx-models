@@ -1,9 +1,11 @@
 // RLX — ReLay-LM bidirectional 256-token bank encoder (`arXiv:2612.44477`).
 
+use std::collections::HashMap;
+
 use anyhow::{Result, bail};
 use rlx_ir::infer::GraphExt;
 use rlx_ir::{DType, Graph, Shape};
-use rlx_runtime::{Device, Session};
+use rlx_runtime::{CompiledGraph, Device, Session};
 
 use crate::bank::{DocAcl, RetrievalBank};
 use crate::config::ReLayConfig;
@@ -26,6 +28,14 @@ pub struct TrainedBankEncoder {
     pub v_proj_w: Vec<f32>,
     /// Learned or sentinel `[hidden_size]` EOS vector appended/pooled at chunk end.
     pub eos_summary_weight: Vec<f32>,
+    compiled_by_len: HashMap<(u8, usize), CompiledGraph>,
+}
+
+fn device_tag(device: Device) -> u8 {
+    match device {
+        Device::Cpu => 0,
+        _ => 1,
+    }
 }
 
 impl TrainedBankEncoder {
@@ -52,6 +62,7 @@ impl TrainedBankEncoder {
             k_norm_w: vec![1.0f32; dh],
             v_proj_w: pat(kv_dim * h, seed + 29),
             eos_summary_weight: vec![1.0f32; h],
+            compiled_by_len: HashMap::new(),
         }
     }
 
@@ -64,29 +75,37 @@ impl TrainedBankEncoder {
     }
 
     /// Build a bidirectional chunk encoder graph (`MaskKind::None`: all `chunk_len` tokens attend
-    /// symmetrically across the window before extracting the final chunk/EOS summary representation).
-    pub fn build_chunk_graph(&self, chunk_len: usize) -> Graph {
+    /// symmetrically across the window before extracting the final EOS summary representation).
+    pub fn build_chunk_graph(&self, total_rows: usize) -> Graph {
         let h = self.hidden_size;
         let kvh = self.num_kv_heads;
         let dh = self.head_dim;
         let kv_dim = kvh * dh;
 
         let mut g = Graph::new("relay_bank_encoder");
-        let hidden = g.input("chunk_hidden", Shape::new(&[chunk_len, h], DType::F32));
-        let k_proj_w = g.param(retrieval_k_proj_name(self.layer_idx), Shape::new(&[kv_dim, h], DType::F32));
-        let k_norm_w = g.param(retrieval_k_norm_name(self.layer_idx), Shape::new(&[dh], DType::F32));
-        let v_proj_w = g.param(retrieval_v_proj_name(self.layer_idx), Shape::new(&[kv_dim, h], DType::F32));
+        let hidden = g.input("chunk_hidden", Shape::new(&[total_rows, h], DType::F32));
+        let k_proj_w = g.param(
+            retrieval_k_proj_name(self.layer_idx),
+            Shape::new(&[kv_dim, h], DType::F32),
+        );
+        let k_norm_w = g.param(
+            retrieval_k_norm_name(self.layer_idx),
+            Shape::new(&[dh], DType::F32),
+        );
+        let v_proj_w = g.param(
+            retrieval_v_proj_name(self.layer_idx),
+            Shape::new(&[kv_dim, h], DType::F32),
+        );
 
         // Bidirectional self-mixing across chunk tokens (`mask` = all 1s, no causal triangle).
-        let ones_mask = g.full(&[chunk_len, chunk_len], 1.0, DType::F32);
-        let h_3d = g.reshape_(hidden, vec![1, chunk_len as i64, h as i64]);
-        let bi_heads = 1usize;
-        let bi_mixed = g.attention_(h_3d, h_3d, h_3d, ones_mask, bi_heads, h);
-        let bi_2d = g.reshape_(bi_mixed, vec![chunk_len as i64, h as i64]);
+        let ones_mask = g.full(&[total_rows, total_rows], 1.0, DType::F32);
+        let h_3d = g.reshape_(hidden, vec![1, total_rows as i64, h as i64]);
+        let bi_mixed = g.attention_(h_3d, h_3d, h_3d, ones_mask, 1, h);
+        let bi_2d = g.reshape_(bi_mixed, vec![total_rows as i64, h as i64]);
         let encoded_tokens = g.add(hidden, bi_2d);
 
-        // Extract EOS / tail summary token [1, hidden_size] + K-proj + per-head RMSNorm + V-proj.
-        let summary = g.narrow_(encoded_tokens, 0, chunk_len - 1, 1);
+        // Extract EOS summary token [1, hidden_size] + K-proj + per-head RMSNorm + V-proj.
+        let summary = g.narrow_(encoded_tokens, 0, total_rows - 1, 1);
         let k_t = g.transpose_(k_proj_w, vec![1, 0]);
         let v_t = g.transpose_(v_proj_w, vec![1, 0]);
         let k_raw = g.mm(summary, k_t);
@@ -100,16 +119,26 @@ impl TrainedBankEncoder {
         g
     }
 
-    /// Encode `token_hidden` (`[n_tokens, hidden_size]`) in chunks of `self.chunk_tokens`
-    /// and append every chunk into `bank` under `doc_id` and `acl`.
-    pub fn encode_and_append(
-        &self,
+    fn get_or_compile(&mut self, device: Device, total_rows: usize) -> &mut CompiledGraph {
+        let key = (device_tag(device), total_rows);
+        if !self.compiled_by_len.contains_key(&key) {
+            let graph = self.build_chunk_graph(total_rows);
+            let mut compiled = Session::new(device).compile(graph);
+            compiled.set_param(&retrieval_k_proj_name(self.layer_idx), &self.k_proj_w);
+            compiled.set_param(&retrieval_k_norm_name(self.layer_idx), &self.k_norm_w);
+            compiled.set_param(&retrieval_v_proj_name(self.layer_idx), &self.v_proj_w);
+            self.compiled_by_len.insert(key, compiled);
+        }
+        self.compiled_by_len.get_mut(&key).expect("just inserted")
+    }
+
+    /// Encode `token_hidden` (`[n_tokens, hidden_size]`) outside any bank lock, returning
+    /// `(total_tokens, keys_flat, values_flat)` ready for `RetrievalBank::append_doc_with_total_tokens`.
+    pub fn encode_chunks(
+        &mut self,
         device: Device,
-        bank: &mut RetrievalBank,
-        doc_id: &str,
         token_hidden: &[f32],
-        acl: DocAcl,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Vec<f32>, Vec<f32>)> {
         if token_hidden.is_empty() || !token_hidden.len().is_multiple_of(self.hidden_size) {
             bail!(
                 "token_hidden length {} must be non-zero multiple of hidden_size {}",
@@ -126,7 +155,6 @@ impl TrainedBankEncoder {
         while offset < n_tokens {
             let end = (offset + self.chunk_tokens).min(n_tokens);
             let chunk_len = end - offset;
-            // Append an EOS sentinel row scaled by `eos_summary_weight` so short tails still carry EOS context.
             let mut chunk_in = Vec::with_capacity((chunk_len + 1) * self.hidden_size);
             chunk_in.extend_from_slice(
                 &token_hidden[offset * self.hidden_size..end * self.hidden_size],
@@ -135,18 +163,25 @@ impl TrainedBankEncoder {
                 chunk_in.push(0.01 * self.eos_summary_weight[d]);
             }
             let total_rows = chunk_len + 1;
-            let graph = self.build_chunk_graph(total_rows);
-            let mut compiled = Session::new(device).compile(graph);
-            compiled.set_param(&retrieval_k_proj_name(self.layer_idx), &self.k_proj_w);
-            compiled.set_param(&retrieval_k_norm_name(self.layer_idx), &self.k_norm_w);
-            compiled.set_param(&retrieval_v_proj_name(self.layer_idx), &self.v_proj_w);
+            let compiled = self.get_or_compile(device, total_rows);
             let outs = compiled.run(&[("chunk_hidden", &chunk_in)]);
             let kv = &outs[0];
             all_k.extend_from_slice(&kv[..stride]);
             all_v.extend_from_slice(&kv[stride..stride * 2]);
             offset = end;
         }
+        Ok((n_tokens, all_k, all_v))
+    }
 
-        bank.append_doc(doc_id, self.chunk_tokens, &all_k, &all_v, acl)
+    pub fn encode_and_append(
+        &mut self,
+        device: Device,
+        bank: &mut RetrievalBank,
+        doc_id: &str,
+        token_hidden: &[f32],
+        acl: DocAcl,
+    ) -> Result<usize> {
+        let (total_tokens, all_k, all_v) = self.encode_chunks(device, token_hidden)?;
+        bank.append_doc_with_total_tokens(doc_id, self.chunk_tokens, total_tokens, &all_k, &all_v, acl)
     }
 }
