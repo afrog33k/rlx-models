@@ -1322,7 +1322,7 @@ impl Qwen4ExpRunner {
             lazy_gdn_ring: false,
             argmax_logits: false,
             last_row_logits: chunk > 1 && !opts.skip_lm_head,
-            tap_layers: Vec::new(),
+            tap_layers: opts.tap_layers.clone(),
             qsa_long_ctx: false,
             kv_quant: KvQuantMode::F32,
         };

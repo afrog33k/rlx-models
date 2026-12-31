@@ -957,13 +957,9 @@ pub fn load_qwen4exp_with_tp(
         }
 
         if spec.continuous && spec.fused {
-            if spec.dflash.is_some()
-                || spec.dflash_remote.is_some()
-                || spec.mmproj.is_some()
-                || spec.prefill_only
-            {
+            if spec.dflash_remote.is_some() || spec.mmproj.is_some() || spec.prefill_only {
                 bail!(
-                    "--engine qwen4exp --continuous-batching --fused supports text-only without --dflash/--mmproj/--prefill-only"
+                    "--engine qwen4exp --continuous-batching --fused supports text-only without --dflash-remote/--mmproj/--prefill-only"
                 );
             }
             let device = parse_device(&spec.device)?;
@@ -994,6 +990,37 @@ pub fn load_qwen4exp_with_tp(
                         spec.model_id
                     );
                 }
+            }
+            if let Some(ref dflash_path) = spec.dflash {
+                eprintln!(
+                    "[rlx-openai] loading qwen4exp+fused+dflash {} + {} on {device:?} (max_batch={max_batch}, cap={}, prefill_chunk={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}) as {}",
+                    spec.weights.display(),
+                    dflash_path.display(),
+                    opts.cap,
+                    opts.prefill_chunk,
+                    opts.ple_ram_resident,
+                    opts.host_embed,
+                    spec.model_id
+                );
+                let runner = rlx_qwen4exp::batched::Qwen4BatchedDflashRunner::open(
+                    &spec.weights,
+                    dflash_path,
+                    opts,
+                    max_batch,
+                )
+                .context("opening Qwen4BatchedDflashRunner")?;
+                let mut eos_ids = spec.eos_ids();
+                if eos_ids.is_empty() {
+                    eos_ids = default_eos_ids_for_cfg(runner.config());
+                }
+                let engine = crate::adapters::qwen4exp::Qwen4BatchedDflashEngine::new(
+                    runner,
+                    tokenizer,
+                    chat_template,
+                    eos_ids,
+                    spec.model_id.clone(),
+                );
+                return Ok(Arc::new(engine));
             }
             eprintln!(
                 "[rlx-openai] loading qwen4exp+fused {} on {device:?} (max_batch={max_batch}, cap={}, prefill_chunk={}, kv_quant={kv_quant:?}, ple_ram={}, host_embed={}) as {}",

@@ -700,6 +700,382 @@ pub mod qwen4exp {
         }
     }
 
+    struct BdSlotWork {
+        req: GenRequest,
+        prompt_len: usize,
+        anchor: u32,
+        history: Vec<u32>,
+        emitted: usize,
+        gen_text: String,
+        completion: usize,
+        rounds: usize,
+        drafted: usize,
+        accepted: usize,
+        tx: std::sync::mpsc::Sender<StreamItem>,
+    }
+
+    fn emit_bd_token(
+        tokenizer: &TokenizerHandle,
+        eos_ids: &[u32],
+        slot: &mut BdSlotWork,
+        tok: u32,
+    ) -> Option<FinishReason> {
+        if slot.req.stop_ids.contains(&tok) || eos_ids.contains(&tok) {
+            return Some(FinishReason::Stop);
+        }
+        slot.history.push(tok);
+        slot.completion += 1;
+        let (delta, new_emitted) =
+            rlx_text::incremental_emit(tokenizer, &slot.history, slot.emitted, true)
+                .unwrap_or((String::new(), slot.emitted));
+        slot.emitted = new_emitted;
+        let candidate = format!("{}{delta}", slot.gen_text);
+        if let Some(cut) = rlx_serve::stop::first_stop(&candidate, &slot.req.stop_strings) {
+            let visible = candidate[slot.gen_text.len().min(cut)..cut].to_string();
+            if !visible.is_empty() {
+                let _ = slot.tx.send(StreamItem::Token {
+                    id: tok,
+                    text: visible,
+                    logprob: None,
+                });
+            }
+            return Some(FinishReason::Stop);
+        }
+        slot.gen_text = candidate;
+        let _ = slot.tx.send(StreamItem::Token {
+            id: tok,
+            text: delta,
+            logprob: None,
+        });
+        if slot.completion >= slot.req.max_tokens {
+            return Some(FinishReason::Length);
+        }
+        None
+    }
+
+    fn finish_bd_slot(
+        runner: &mut rlx_qwen4exp::batched::Qwen4BatchedDflashRunner,
+        sid: u64,
+        slot: BdSlotWork,
+        reason: FinishReason,
+    ) {
+        let al = if slot.rounds > 0 {
+            slot.completion as f64 / slot.rounds as f64
+        } else {
+            0.0
+        };
+        let ar = if slot.drafted > 0 {
+            slot.accepted as f64 / slot.drafted as f64
+        } else {
+            0.0
+        };
+        let _ = slot.tx.send(StreamItem::Done {
+            finish_reason: reason,
+            prompt_tokens: slot.prompt_len,
+            completion_tokens: slot.completion,
+            spec_stats: Some(rlx_serve::engine::SpecDecodeStats {
+                accepted_tokens: slot.accepted,
+                verify_steps: slot.rounds,
+                acceptance_length: al,
+                drafted_tokens: slot.drafted,
+                acceptance_rate: ar,
+            }),
+        });
+        runner.release_slot(sid);
+    }
+
+    fn batched_dflash_loop(
+        mut runner: rlx_qwen4exp::batched::Qwen4BatchedDflashRunner,
+        tokenizer: std::sync::Arc<TokenizerHandle>,
+        eos_ids: Vec<u32>,
+        req_rx: std::sync::mpsc::Receiver<(GenRequest, std::sync::mpsc::Sender<StreamItem>)>,
+    ) {
+        let max_batch = runner.max_batch();
+        let mut pending: std::collections::VecDeque<(
+            GenRequest,
+            std::sync::mpsc::Sender<StreamItem>,
+        )> = std::collections::VecDeque::new();
+        let mut active: std::collections::BTreeMap<u64, BdSlotWork> =
+            std::collections::BTreeMap::new();
+        let mut next_id = 0u64;
+
+        loop {
+            if active.is_empty() && pending.is_empty() {
+                match req_rx.recv() {
+                    Ok(item) => pending.push_back(item),
+                    Err(_) => break,
+                }
+            }
+            while let Ok(item) = req_rx.try_recv() {
+                pending.push_back(item);
+            }
+
+            // Admit newly queued requests up to max_batch and prefill them together.
+            let avail = max_batch.saturating_sub(active.len());
+            if avail > 0 && !pending.is_empty() {
+                let mut admit = Vec::new();
+                for _ in 0..avail {
+                    let Some((req, tx)) = pending.pop_front() else {
+                        break;
+                    };
+                    if req.prompt_ids.is_empty() {
+                        let _ = tx.send(StreamItem::Error("empty prompt".into()));
+                        continue;
+                    }
+                    if req.max_tokens == 0 {
+                        let prompt_tokens = req.prompt_ids.len();
+                        let _ = tx.send(StreamItem::Done {
+                            finish_reason: FinishReason::Length,
+                            prompt_tokens,
+                            completion_tokens: 0,
+                            spec_stats: None,
+                        });
+                        continue;
+                    }
+                    let sid = next_id;
+                    next_id += 1;
+                    admit.push((sid, req, tx));
+                }
+                if !admit.is_empty() {
+                    let pre_reqs: Vec<(u64, &[u32])> = admit
+                        .iter()
+                        .map(|(sid, req, _)| (*sid, req.prompt_ids.as_slice()))
+                        .collect();
+                    match runner.prefill_slots(&pre_reqs) {
+                        Ok(first_toks) => {
+                            let first_map: std::collections::HashMap<u64, u32> =
+                                first_toks.into_iter().collect();
+                            for (sid, req, tx) in admit {
+                                let Some(&first_tok) = first_map.get(&sid) else {
+                                    let _ = tx.send(StreamItem::Error(
+                                        "batched dflash prefill dropped slot".into(),
+                                    ));
+                                    runner.release_slot(sid);
+                                    continue;
+                                };
+                                let emitted = tokenizer
+                                    .decode(&req.prompt_ids, true)
+                                    .map(|s| s.len())
+                                    .unwrap_or(0);
+                                let prompt_len = req.prompt_ids.len();
+                                let history = req.prompt_ids.clone();
+                                active.insert(
+                                    sid,
+                                    BdSlotWork {
+                                        req,
+                                        prompt_len,
+                                        anchor: first_tok,
+                                        history,
+                                        emitted,
+                                        gen_text: String::new(),
+                                        completion: 0,
+                                        rounds: 0,
+                                        drafted: 0,
+                                        accepted: 0,
+                                        tx,
+                                    },
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            for (sid, _, tx) in admit {
+                                let _ = tx.send(StreamItem::Error(msg.clone()));
+                                runner.release_slot(sid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if active.is_empty() {
+                continue;
+            }
+            let step_items: Vec<(u64, u32)> =
+                active.iter().map(|(&sid, s)| (sid, s.anchor)).collect();
+            match runner.spec_step_slots(&step_items) {
+                Ok(rows) => {
+                    let mut done = Vec::new();
+                    for (sid, toks, drafted, accepted) in rows {
+                        let Some(slot) = active.get_mut(&sid) else {
+                            continue;
+                        };
+                        slot.rounds += 1;
+                        slot.drafted += drafted;
+                        slot.accepted += accepted;
+                        let mut finished = None;
+                        let mut last_tok = slot.anchor;
+                        for tok in toks {
+                            last_tok = tok;
+                            if let Some(reason) = emit_bd_token(&tokenizer, &eos_ids, slot, tok) {
+                                finished = Some(reason);
+                                break;
+                            }
+                        }
+                        slot.anchor = last_tok;
+                        if let Some(reason) = finished {
+                            done.push((sid, reason));
+                        }
+                    }
+                    for (sid, reason) in done {
+                        if let Some(slot) = active.remove(&sid) {
+                            finish_bd_slot(&mut runner, sid, slot, reason);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let all_sids: Vec<u64> = active.keys().copied().collect();
+                    for sid in all_sids {
+                        if let Some(slot) = active.remove(&sid) {
+                            let _ = slot.tx.send(StreamItem::Error(msg.clone()));
+                            runner.release_slot(sid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Continuous-batching + DFlash2 speculative decoding [`Engine`] over
+    /// [`rlx_qwen4exp::batched::Qwen4BatchedDflashRunner`].
+    pub struct Qwen4BatchedDflashEngine {
+        req_tx: std::sync::mpsc::Sender<(GenRequest, std::sync::mpsc::Sender<StreamItem>)>,
+        tokenizer: std::sync::Arc<TokenizerHandle>,
+        chat_template: Option<ChatTemplate>,
+        eos_ids: Vec<u32>,
+        model_id: String,
+    }
+
+    impl Qwen4BatchedDflashEngine {
+        pub fn new(
+            runner: rlx_qwen4exp::batched::Qwen4BatchedDflashRunner,
+            tokenizer: TokenizerHandle,
+            chat_template: Option<ChatTemplate>,
+            eos_ids: Vec<u32>,
+            model_id: String,
+        ) -> Self {
+            let tokenizer = std::sync::Arc::new(tokenizer);
+            let (req_tx, req_rx) = std::sync::mpsc::channel();
+            let tok = std::sync::Arc::clone(&tokenizer);
+            let eos = eos_ids.clone();
+            std::thread::spawn(move || batched_dflash_loop(runner, tok, eos, req_rx));
+            Self {
+                req_tx,
+                tokenizer,
+                chat_template,
+                eos_ids,
+                model_id,
+            }
+        }
+    }
+
+    impl Engine for Qwen4BatchedDflashEngine {
+        fn model_cards(&self) -> Vec<ModelCard> {
+            vec![ModelCard {
+                id: self.model_id.clone(),
+            }]
+        }
+
+        fn encode_chat(&self, turns: &[ChatTurn]) -> Result<Vec<u32>> {
+            self.encode_chat_with_options(turns, &[], &ChatTemplateOptions::default())
+        }
+
+        fn encode_chat_with_tools(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+        ) -> Result<Vec<u32>> {
+            self.encode_chat_with_options(turns, tools, &ChatTemplateOptions::default())
+        }
+
+        fn encode_chat_full(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            think: Option<bool>,
+        ) -> Result<Vec<u32>> {
+            self.encode_chat_with_options(
+                turns,
+                tools,
+                &ChatTemplateOptions {
+                    enable_thinking: think,
+                    ..Default::default()
+                },
+            )
+        }
+
+        fn encode_chat_with_options(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            opts: &ChatTemplateOptions,
+        ) -> Result<Vec<u32>> {
+            let text = self.render_chat_with_options(turns, tools, opts)?;
+            self.encode_text(&text)
+        }
+
+        fn supports_tools(&self) -> bool {
+            self.chat_template.is_some()
+        }
+
+        fn supports_thinking(&self) -> bool {
+            self.chat_template.is_some()
+        }
+
+        fn render_chat(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            think: Option<bool>,
+        ) -> Result<String> {
+            self.render_chat_with_options(
+                turns,
+                tools,
+                &ChatTemplateOptions {
+                    enable_thinking: think,
+                    ..Default::default()
+                },
+            )
+        }
+
+        fn render_chat_with_options(
+            &self,
+            turns: &[ChatTurn],
+            tools: &[serde_json::Value],
+            opts: &ChatTemplateOptions,
+        ) -> Result<String> {
+            render_chat_template(self.chat_template.as_ref(), turns, tools, opts, true)
+        }
+
+        fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
+            self.tokenizer.encode(text, true)
+        }
+
+        fn eos_ids(&self) -> Vec<u32> {
+            self.eos_ids.clone()
+        }
+
+        fn decode_token(&self, id: u32) -> String {
+            self.tokenizer.decode(&[id], true).unwrap_or_default()
+        }
+
+        fn run(&self, req: &GenRequest, emit: &mut dyn FnMut(StreamItem) -> bool) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if self.req_tx.send((req.clone(), tx)).is_err() {
+                let _ = emit(StreamItem::Error("batched dflash engine stopped".into()));
+                return;
+            }
+            while let Ok(item) = rx.recv() {
+                let stop = matches!(item, StreamItem::Done { .. } | StreamItem::Error(_));
+                let keep_going = emit(item);
+                if stop || !keep_going {
+                    break;
+                }
+            }
+        }
+    }
+
     fn merge_recycle_pool(dst: &mut Vec<Vec<f32>>, src: Vec<Vec<f32>>) {
         const MAX_RECYCLE_BUFS: usize = 128;
         for v in src {

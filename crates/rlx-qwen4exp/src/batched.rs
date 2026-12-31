@@ -99,6 +99,9 @@ pub struct BatchedPrefillLayout {
     pub gdn_scan_out_indices: Vec<usize>,
     /// Per PLE layer `padded_conv_out_idx` (`[batch, ple_hist + chunk, hc_dim]`).
     pub ple_conv_padded_out_indices: Vec<usize>,
+    pub tap_layers: Vec<usize>,
+    pub tap_width: usize,
+    pub taps_out_index: Option<usize>,
 }
 
 /// Output indices (1-based for side outputs; `outputs[0]` is `[1, B*K, vocab]` logits
@@ -842,6 +845,21 @@ pub fn build_qwen4exp_batched_prefill_flow(
     chunk: usize,
     host_embed: bool,
 ) -> Result<(BuiltModel, BatchedPrefillLayout)> {
+    build_qwen4exp_batched_prefill_flow_with_taps(cfg, weights, batch, chunk, &[], host_embed)
+}
+
+/// Same as [`build_qwen4exp_batched_prefill_flow`], additionally exporting
+/// concatenated residual taps `[1, batch * chunk, tap_layers.len() * hidden]`
+/// when `tap_layers` is non-empty.
+#[allow(clippy::too_many_arguments)]
+pub fn build_qwen4exp_batched_prefill_flow_with_taps(
+    cfg: &Qwen4ExpConfig,
+    weights: &mut dyn WeightSource,
+    batch: usize,
+    chunk: usize,
+    tap_layers: &[usize],
+    host_embed: bool,
+) -> Result<(BuiltModel, BatchedPrefillLayout)> {
     cfg.validate()?;
     if batch == 0 {
         bail!("qwen4exp batched prefill: batch must be >= 1");
@@ -857,6 +875,14 @@ pub fn build_qwen4exp_batched_prefill_flow(
             "qwen4exp batched prefill: chunk={chunk} exceeds dense QSA budget ({})",
             cfg.indexer_budget
         );
+    }
+    for &tl in tap_layers {
+        if tl > cfg.num_hidden_layers {
+            bail!(
+                "qwen4exp batched prefill: tap layer {tl} > num_hidden_layers {}",
+                cfg.num_hidden_layers
+            );
+        }
     }
 
     let f = DType::F32;
@@ -881,6 +907,8 @@ pub fn build_qwen4exp_batched_prefill_flow(
     let gdn_scan_slot = nv * n * n;
     let ple_hist = cfg.ple_conv_state_len();
     let hc_dim = cfg.hc_dim();
+    let tap_layers_vec = tap_layers.to_vec();
+    let tap_width = tap_layers_vec.len() * hidden;
 
     let mut kv_out_indices = Vec::new();
     let mut gdn_conv_padded_out_indices = Vec::new();
@@ -908,6 +936,11 @@ pub fn build_qwen4exp_batched_prefill_flow(
             }
         }
     }
+    let taps_out_index = if tap_layers_vec.is_empty() {
+        None
+    } else {
+        Some(next_out_idx)
+    };
 
     let layout = BatchedPrefillLayout {
         batch,
@@ -923,6 +956,9 @@ pub fn build_qwen4exp_batched_prefill_flow(
         gdn_conv_padded_out_indices,
         gdn_scan_out_indices,
         ple_conv_padded_out_indices,
+        tap_layers: tap_layers_vec.clone(),
+        tap_width,
+        taps_out_index,
     };
 
     let mut flow = ModelFlow::new("qwen4exp_batched_prefill")
@@ -959,6 +995,7 @@ pub fn build_qwen4exp_batched_prefill_flow(
     let ple_idx: Vec<Option<usize>> = (0..cfg.num_hidden_layers)
         .map(|i| cfg.ple_layer_index(i))
         .collect();
+    let num_hidden_layers = cfg.num_hidden_layers;
     let n_rot = cfg.rope_dim_count;
     let rms_eps = cfg.rms_norm_eps;
     let norm_offset = cfg.rms_norm_offset;
@@ -980,6 +1017,7 @@ pub fn build_qwen4exp_batched_prefill_flow(
         let last_row = emit.flow_input(LAST_ROW_INPUT)?.hir_id();
 
         let mut x = emit_hc_split(emit, embed, hc);
+        let mut captured_taps: Vec<Option<HirNodeId>> = vec![None; tap_layers_vec.len()];
 
         for (i, kind) in kinds.iter().enumerate() {
             let prefix = format!("blk.{i}");
@@ -999,6 +1037,11 @@ pub fn build_qwen4exp_batched_prefill_flow(
             }
 
             let gates = emit_hc_mix_with(emit, &format!("{prefix}.hc_attn"), x, hc, true, false)?;
+            for (t_idx, &tl) in tap_layers_vec.iter().enumerate() {
+                if tl == i {
+                    captured_taps[t_idx] = Some(gates.mixed);
+                }
+            }
 
             let branch = match kind {
                 LayerKind::Linear => {
@@ -1224,6 +1267,11 @@ pub fn build_qwen4exp_batched_prefill_flow(
         }
 
         let gates = emit_hc_mix_with(emit, "output_hc", x, hc, false, false)?;
+        for (t_idx, &tl) in tap_layers_vec.iter().enumerate() {
+            if tl == num_hidden_layers {
+                captured_taps[t_idx] = Some(gates.mixed);
+            }
+        }
         let x2d = {
             let mut gb = HirMut::new(emit.hir());
             gb.reshape_(gates.mixed, vec![ti, hidden as i64])
@@ -1233,6 +1281,19 @@ pub fn build_qwen4exp_batched_prefill_flow(
             gb.gather_(x2d, last_row, 0)
         };
         let logits2d = linear(emit, "output.weight", proj_in)?;
+        if !tap_layers_vec.is_empty() {
+            let nodes: Vec<HirNodeId> = captured_taps
+                .into_iter()
+                .map(|n| n.expect("validated tap layer"))
+                .collect();
+            let mut gb = HirMut::new(emit.hir());
+            let taps = if nodes.len() == 1 {
+                nodes[0]
+            } else {
+                gb.concat_(nodes, 2)
+            };
+            side_sink.lock().unwrap().push(taps);
+        }
         let mut gb = HirMut::new(emit.hir());
         let logits = gb.reshape_(logits2d, vec![1, bi, vocab as i64]);
         let _ = gb;
@@ -2393,6 +2454,780 @@ impl Qwen4BatchedVerifyRunner {
         if let Some(b) = self.find_slot(seq_id) {
             self.slots[b] = None;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seed_slot_from_parts(
+        &mut self,
+        seq_id: u64,
+        tokens: &[u32],
+        k_slices: &[&[f32]],
+        v_slices: &[&[f32]],
+        gdn_conv_linear: &[&[f32]],
+        gdn_scans: &[&[f32]],
+        ple_convs: &[&[f32]],
+    ) -> Result<usize> {
+        let b = self.reset_slot(seq_id)?;
+        let pos = tokens.len();
+        if pos > self.layout.cap {
+            bail!(
+                "qwen4exp batched verify: prompt len {pos} exceeds cap {}",
+                self.layout.cap
+            );
+        }
+        let b_max = self.layout.max_batch;
+        let kv_w = self.layout.kv_w;
+        let kv_span = pos * kv_w;
+        let attn_slot = self.layout.cap * kv_w;
+        let gdn_hist = self.cfg.ssm_conv_kernel - 1;
+        let conv_dim = self.layout.gdn_conv_dim;
+        let conv_slot = self.layout.gdn_conv_ring_slots * conv_dim;
+        let scan_slot = self.layout.gdn_scan_slot;
+        let ple_slot = self.layout.ple_hist * self.layout.hc_dim;
+        let n_attn = self.names.attn.len();
+        let n_gdn = self.names.gdn.len();
+        let n_ple = self.names.ple.len();
+
+        let mut gdn_conv_packed: Vec<Vec<f32>> = Vec::with_capacity(n_gdn);
+        for gi in 0..n_gdn {
+            let packed = crate::dflash::pack_gdn_conv_to_ring(gdn_conv_linear[gi], conv_dim, gdn_hist)
+                .ok_or_else(|| anyhow!("qwen4exp batched verify: invalid gdn.{gi}.conv len"))?;
+            gdn_conv_packed.push(packed);
+            if !self.verify.set_param_range(
+                &self.names.gdn[gi][1],
+                b * scan_slot * 4,
+                f32_slice_as_bytes(gdn_scans[gi]),
+            ) {
+                bail!("qwen4exp batched verify: seed_slot_from_parts failed on gdn scan {gi}");
+            }
+        }
+        let mut items: Vec<(&str, usize)> = Vec::with_capacity(n_attn * 2 + n_gdn + n_ple);
+        for ai in 0..n_attn {
+            items.push((&self.names.attn[ai][0], b_max * attn_slot));
+            items.push((&self.names.attn[ai][1], b_max * attn_slot));
+        }
+        for gi in 0..n_gdn {
+            items.push((&self.names.gdn[gi][0], b_max * conv_slot));
+        }
+        for pi in 0..n_ple {
+            items.push((&self.names.ple[pi], b_max * ple_slot));
+        }
+        let ok = self.verify.write_gpu_handles_f32_in_place(
+            &items,
+            &[],
+            &mut |slices: &mut [&mut [f32]]| {
+                let mut idx = 0;
+                for ai in 0..n_attn {
+                    let off = b * attn_slot;
+                    slices[idx][off..off + kv_span].copy_from_slice(&k_slices[ai][..kv_span]);
+                    idx += 1;
+                    slices[idx][off..off + kv_span].copy_from_slice(&v_slices[ai][..kv_span]);
+                    idx += 1;
+                }
+                for packed in &gdn_conv_packed {
+                    let off = b * conv_slot;
+                    slices[idx][off..off + conv_slot].copy_from_slice(packed);
+                    idx += 1;
+                }
+                for src in ple_convs {
+                    let off = b * ple_slot;
+                    slices[idx][off..off + ple_slot].copy_from_slice(src);
+                    idx += 1;
+                }
+            },
+        );
+        if !ok {
+            bail!("qwen4exp batched verify: seed_slot_from_parts write_gpu_handles failed");
+        }
+        let keep_hist = self.max_ngram.saturating_sub(1);
+        let ngram_history = if keep_hist == 0 {
+            Vec::new()
+        } else if pos > keep_hist {
+            tokens[pos - keep_hist..].to_vec()
+        } else {
+            tokens.to_vec()
+        };
+        self.slots[b] = Some(VerifySlotState {
+            seq_id,
+            pos,
+            mrope_pos: pos,
+            ngram_history,
+            gdn_conv_write: gdn_hist,
+            gdn_state_base: 0,
+            gdn_unflushed: 0,
+            pending_toks: Vec::new(),
+        });
+        Ok(b)
+    }
+
+    pub(crate) fn from_compiled_parts(
+        cfg: Qwen4ExpConfig,
+        mut verify: CompiledGraph,
+        layout: BatchedVerifyLayout,
+        embed_host: Option<std::sync::Arc<Vec<f32>>>,
+        ple: Option<Box<dyn PleRowSource + Send>>,
+    ) -> Result<Self> {
+        let names = DecodeNames::new(&cfg);
+        let max_batch = layout.max_batch;
+        let block_k = layout.block_k;
+        let cap = layout.cap;
+        for ai in 0..names.attn.len() {
+            if !verify.bind_gpu_handle_zeroed(&names.attn[ai][0])
+                || !verify.bind_gpu_handle_zeroed(&names.attn[ai][1])
+            {
+                bail!("qwen4exp batched verify: bind_gpu_handle_zeroed failed on attn {ai}");
+            }
+        }
+        for gi in 0..names.gdn.len() {
+            if !verify.bind_gpu_handle_zeroed(&names.gdn[gi][0])
+                || !verify.bind_gpu_handle_zeroed(&names.gdn_ring[gi])
+            {
+                bail!("qwen4exp batched verify: bind_gpu_handle_zeroed failed on gdn {gi}");
+            }
+        }
+        for pi in 0..names.ple.len() {
+            if !verify.bind_gpu_handle_zeroed(&names.ple[pi]) {
+                bail!("qwen4exp batched verify: bind_gpu_handle_zeroed failed on ple {pi}");
+            }
+        }
+        let ple_modules: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter_map(|l| cfg.ple_layer_index(l))
+            .collect();
+        let ple_hashes: Vec<PleHash> = ple_modules
+            .iter()
+            .map(|&pi| PleHash::derive(&cfg, pi))
+            .collect();
+        let max_ngram = ple_hashes.iter().map(|h| h.ngram_size).max().unwrap_or(1);
+        let total = max_batch * block_k;
+        let rope_w = table_width(&cfg);
+        let ple_bufs = (0..ple_modules.len())
+            .map(|_| vec![0.0f32; total * cfg.ple_embed_dim()])
+            .collect();
+        Ok(Self {
+            embed_host,
+            ple,
+            ple_modules,
+            ple_hashes,
+            max_ngram,
+            slots: vec![None; max_batch],
+            ids_buf: vec![0.0f32; total],
+            emb_buf: if cfg.hidden_size > 0 && layout.max_batch > 0 && total > 0 {
+                vec![0.0f32; total * cfg.hidden_size]
+            } else {
+                Vec::new()
+            },
+            cos_buf: vec![0.0f32; total * rope_w],
+            sin_buf: vec![0.0f32; total * rope_w],
+            pad_buf: vec![0.0f32; total],
+            mask_buf: vec![-1.0e9f32; max_batch * cfg.num_attention_heads * block_k * (cap + block_k)],
+            ctrl_buf: vec![0.0f32; max_batch * 5],
+            ple_bufs,
+            cfg,
+            verify,
+            layout,
+            names,
+        })
+    }
+}
+
+/// Fused continuous-batching + DFlash2 speculative decoding runner for Qwen4Exp.
+///
+/// Shares one set of packed target weights across:
+/// - `prefill` (`chunk = opts.prefill_chunk`, with tap export)
+/// - optional `batched_prefill` (`B = max_batch.min(4), chunk = 128`, with tap export)
+/// - `verify` (`Qwen4BatchedVerifyRunner`, `B = max_batch, K = RLX_BATCHED_VERIFY_K`, default 4)
+/// and one `DflashDrafter` whose per-slot `DflashDrafterState` is swapped around
+/// `propose` and `inject`.
+pub struct Qwen4BatchedDflashRunner {
+    cfg: Qwen4ExpConfig,
+    max_batch: usize,
+    block_k: usize,
+    cap: usize,
+    host_embed: bool,
+    dflash_window: Option<usize>,
+    tap_width: usize,
+    prefill: Qwen4ExpRunner,
+    batched_prefill: Option<(CompiledGraph, BatchedPrefillLayout)>,
+    bp_zero_scan: Vec<f32>,
+    verify: Qwen4BatchedVerifyRunner,
+    drafter: rlx_dflash::runner::DflashDrafter,
+    drafter_states: std::collections::HashMap<u64, rlx_dflash::runner::DflashDrafterState>,
+    ple_modules: Vec<usize>,
+    ple_hashes: Vec<PleHash>,
+    names: DecodeNames,
+}
+
+impl Qwen4BatchedDflashRunner {
+    pub fn open(
+        gguf_path: impl AsRef<Path>,
+        dflash_path: impl AsRef<Path>,
+        opts: RunnerOptions,
+        max_batch: usize,
+    ) -> Result<Self> {
+        use rlx_dflash::config::DflashConfig;
+        use rlx_dflash::runner::{DflashDrafter, DrafterOptions, HfDflashLoader};
+
+        let gguf = gguf_path.as_ref();
+        let dflash = dflash_path.as_ref();
+        if max_batch == 0 {
+            bail!("qwen4exp batched dflash: max_batch must be >= 1");
+        }
+        if opts.device != Device::Metal {
+            bail!("qwen4exp batched dflash: currently requires Device::Metal");
+        }
+        if opts.kv_quant != KvQuantMode::F32 {
+            bail!("qwen4exp batched dflash: currently requires F32 KV (--kv-bits 0)");
+        }
+        let block_k = rlx_ir::env::var("RLX_BATCHED_VERIFY_K")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        let argmax_logits = !rlx_ir::env::flag("RLX_BATCHED_VERIFY_LOGITS");
+
+        let (cfg_path, weights_path) = if dflash.is_dir() {
+            (dflash.join("config.json"), dflash.join("model.safetensors"))
+        } else {
+            let parent = dflash
+                .parent()
+                .context("qwen4exp batched dflash: weights path has no parent dir")?;
+            (parent.join("config.json"), dflash.to_path_buf())
+        };
+        let dflash_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&cfg_path)
+                .with_context(|| format!("qwen4exp batched dflash: reading {cfg_path:?}"))?,
+        )?;
+        let dflash_cfg = DflashConfig::from_hf_json(&dflash_json)?;
+        let tap_shift: usize = rlx_ir::env::var("RLX_DFLASH_TAP_SHIFT")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+
+        let cfg = Qwen4ExpConfig::from_gguf_path(gguf)
+            .with_context(|| format!("qwen4exp batched dflash: reading metadata from {gguf:?}"))?;
+        let capture_layers: Vec<usize> = dflash_cfg
+            .target_layers
+            .iter()
+            .map(|&l| l + tap_shift)
+            .collect();
+        let tap_width = capture_layers.len() * cfg.hidden_size;
+
+        let max_cap = cfg.indexer_budget.saturating_sub(block_k);
+        let cap = if opts.cap == 0 {
+            max_cap
+        } else {
+            opts.cap.min(max_cap)
+        };
+        if cap == 0 || !cfg.qsa_is_dense(cap + block_k) {
+            bail!(
+                "qwen4exp batched dflash: cap={cap} + block_k={block_k} exceeds indexer_budget {}",
+                cfg.indexer_budget
+            );
+        }
+
+        let mut pre_opts = opts.clone();
+        pre_opts.cap = cap;
+        pre_opts.tap_layers = capture_layers.clone();
+        pre_opts.tap_window = dflash_cfg.sliding_window.unwrap_or(cap).max(1);
+        let scope = next_param_scope(gguf);
+
+        let mut raw_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+        let mut shared_loader = SharedPackedLoader::new(raw_loader.as_mut());
+
+        let embed_host = if opts.host_embed {
+            let (emb, shape) = shared_loader.take(EMBED_KEY)?;
+            if shape != [cfg.vocab_size, cfg.hidden_size] {
+                bail!("qwen4exp batched dflash: unexpected {EMBED_KEY} shape {shape:?}");
+            }
+            Some(std::sync::Arc::new(emb))
+        } else {
+            None
+        };
+
+        let mut prefill = Qwen4ExpRunner::open_prefill_shared(
+            cfg.clone(),
+            &pre_opts,
+            cap,
+            &mut shared_loader,
+            &scope,
+        )?;
+        if let Some(ref emb) = embed_host {
+            prefill.set_embed_host(Some(emb.as_ref().clone()));
+        }
+        Qwen4ExpRunner::attach_ple_rows(&mut prefill, gguf, &opts)?;
+
+        let batched_prefill = if max_batch >= 2 && opts.prefill_chunk >= 128 {
+            let bp_batch = max_batch.min(4);
+            let bp_chunk = 128usize;
+            let (bp_built, bp_layout) =
+                with_weight_source(&cfg, &mut shared_loader, opts.packed, |src| {
+                    build_qwen4exp_batched_prefill_flow_with_taps(
+                        &cfg,
+                        src,
+                        bp_batch,
+                        bp_chunk,
+                        &capture_layers,
+                        opts.host_embed,
+                    )
+                })?;
+            let bp_graph = rlx_runtime::with_param_sharing_scope(&scope, || {
+                compile_built(bp_built, opts.device)
+            })?;
+            Some((bp_graph, bp_layout))
+        } else {
+            None
+        };
+
+        let (ver_built, ver_layout) =
+            with_weight_source(&cfg, &mut shared_loader, opts.packed, |src| {
+                build_qwen4exp_batched_verify_flow(
+                    &cfg,
+                    src,
+                    max_batch,
+                    block_k,
+                    cap,
+                    &capture_layers,
+                    opts.host_embed,
+                    argmax_logits,
+                )
+            })?;
+        let ver_graph = rlx_runtime::with_param_sharing_scope(&scope, || {
+            compile_built(ver_built, opts.device)
+        })?;
+        let ple_for_ver: Option<Box<dyn PleRowSource + Send>> =
+            if cfg.ple_layers.is_empty() {
+                None
+            } else {
+                let mut tmp = Qwen4ExpRunner::open_prefill_shared(
+                    cfg.clone(),
+                    &RunnerOptions {
+                        prefill_chunk: 1,
+                        tap_layers: Vec::new(),
+                        skip_lm_head: true,
+                        ..pre_opts.clone()
+                    },
+                    cap,
+                    &mut shared_loader,
+                    &scope,
+                )?;
+                let _ = Qwen4ExpRunner::attach_ple_rows(&mut tmp, gguf, &opts);
+                tmp.take_ple()
+            };
+        let mut verify = Qwen4BatchedVerifyRunner::from_compiled_parts(
+            cfg.clone(),
+            ver_graph,
+            ver_layout,
+            embed_host.clone(),
+            ple_for_ver,
+        )?;
+        if !opts.host_embed {
+            verify.emb_buf.clear();
+        }
+
+        let dflash_window = dflash_cfg.sliding_window;
+        let drafter_opts = DrafterOptions {
+            device: opts.device,
+            max_context: cap,
+            min_bucket: if let Some(w) = dflash_window
+                && cap > w
+            {
+                w
+            } else {
+                256usize.min(cap)
+            },
+            host_embed: opts.host_embed,
+            max_block_size: 0,
+            ..Default::default()
+        };
+        let mut drafter = {
+            let target_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
+            let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
+            let mut hf_loader = HfDflashLoader::new(draft_loader, Some(target_loader));
+            rlx_runtime::with_param_sharing_scope(&scope, || {
+                DflashDrafter::new(dflash_cfg, &mut hf_loader, drafter_opts)
+            })?
+        };
+        if let Some(ref emb) = embed_host {
+            drafter.set_host_embed(std::sync::Arc::clone(emb));
+        }
+
+        let bp_zero_scan = batched_prefill
+            .as_ref()
+            .map(|(_, l)| vec![0.0f32; l.batch * l.gdn_scan_slot])
+            .unwrap_or_default();
+        let ple_modules: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter_map(|l| cfg.ple_layer_index(l))
+            .collect();
+        let ple_hashes: Vec<PleHash> = ple_modules
+            .iter()
+            .map(|&pi| PleHash::derive(&cfg, pi))
+            .collect();
+        let names = DecodeNames::new(&cfg);
+        Ok(Self {
+            cfg,
+            max_batch,
+            block_k,
+            cap,
+            host_embed: opts.host_embed,
+            dflash_window,
+            tap_width,
+            prefill,
+            batched_prefill,
+            bp_zero_scan,
+            verify,
+            drafter,
+            drafter_states: std::collections::HashMap::new(),
+            ple_modules,
+            ple_hashes,
+            names,
+        })
+    }
+
+    pub fn config(&self) -> &Qwen4ExpConfig {
+        &self.cfg
+    }
+
+    pub fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    pub fn block_k(&self) -> usize {
+        self.block_k
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    fn seed_drafter(&mut self, seq_id: u64, tokens: &[u32], taps_all: &[f32]) -> Result<()> {
+        self.drafter.reset();
+        self.drafter.record_history(tokens);
+        let total_rows = if self.tap_width == 0 {
+            0
+        } else {
+            taps_all.len() / self.tap_width
+        };
+        let keep_rows = self
+            .dflash_window
+            .map(|w| total_rows.min(w))
+            .unwrap_or(total_rows);
+        if keep_rows > 0 {
+            let start = (total_rows - keep_rows) * self.tap_width;
+            self.drafter.inject(&taps_all[start..])?;
+        }
+        let st = self
+            .drafter
+            .export_session_state()
+            .ok_or_else(|| anyhow!("qwen4exp batched dflash: export_session_state failed"))?;
+        self.drafter_states.insert(seq_id, st);
+        Ok(())
+    }
+
+    /// Prefill one or more prompts (packing `len <= 128` cohorts through `batched_prefill`),
+    /// seed each slot's target verify state and DFlash2 drafter KV state, and return
+    /// `(seq_id, first_anchor_token)`.
+    pub fn prefill_slots(&mut self, reqs: &[(u64, &[u32])]) -> Result<Vec<(u64, u32)>> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results: Vec<Option<(u64, u32)>> = vec![None; reqs.len()];
+        let bp_meta = self
+            .batched_prefill
+            .as_ref()
+            .map(|(_, l)| (l.batch, l.chunk, l.taps_out_index));
+        let mut eligible = Vec::new();
+        let mut singletons = Vec::new();
+        for (ri, &(_, toks)) in reqs.iter().enumerate() {
+            if toks.is_empty() {
+                bail!("qwen4exp batched dflash: empty prompt");
+            }
+            if toks.len() > self.cap {
+                bail!(
+                    "qwen4exp batched dflash: prompt len {} exceeds cap {}",
+                    toks.len(),
+                    self.cap
+                );
+            }
+            if let Some((_, bp_chunk, Some(_))) = bp_meta
+                && toks.len() <= bp_chunk
+            {
+                eligible.push(ri);
+            } else {
+                singletons.push(ri);
+            }
+        }
+        if eligible.len() < 2 {
+            singletons.extend(eligible.drain(..));
+        }
+
+        if let Some((bp_batch, bp_chunk, Some(taps_idx))) = bp_meta {
+            let rope_w = table_width(&self.cfg);
+            let hidden = self.cfg.hidden_size;
+            let vocab = self.cfg.vocab_size;
+            let ple_emb_dim = self.cfg.ple_embed_dim();
+            let total = bp_batch * bp_chunk;
+            let n_gdn = self.names.gdn.len();
+            let gdn_hist = self.cfg.ssm_conv_kernel - 1;
+            let gdn_conv_dim = self.verify.layout.gdn_conv_dim;
+            let gdn_conv_slot = gdn_hist * gdn_conv_dim;
+            let gdn_scan_slot = self.verify.layout.gdn_scan_slot;
+            let ple_hist = self.verify.layout.ple_hist;
+            let hc_dim = self.verify.layout.hc_dim;
+            let ple_slot = ple_hist * hc_dim;
+            let kv_w = self.verify.layout.kv_w;
+
+            let mut off = 0usize;
+            while off < eligible.len() {
+                let rem = eligible.len() - off;
+                if rem == 1 {
+                    singletons.push(eligible[off]);
+                    break;
+                }
+                let k = rem.min(bp_batch);
+                let batch_idxs = &eligible[off..off + k];
+                off += k;
+
+                let mut ids_buf = vec![0.0f32; total];
+                let mut emb_buf = if self.host_embed {
+                    vec![0.0f32; total * hidden]
+                } else {
+                    Vec::new()
+                };
+                let mut cos_buf = vec![0.0f32; total * rope_w];
+                let mut sin_buf = vec![0.0f32; total * rope_w];
+                let mut pad_buf = vec![0.0f32; total];
+                let mut last_row_buf = vec![0.0f32; bp_batch];
+                let mut ple_bufs: Vec<Vec<f32>> = (0..self.ple_modules.len())
+                    .map(|_| vec![0.0f32; total * ple_emb_dim])
+                    .collect();
+
+                for (i, &ri) in batch_idxs.iter().enumerate() {
+                    let tokens = reqs[ri].1;
+                    let len_i = tokens.len();
+                    let seq_base = i * bp_chunk;
+                    if self.host_embed {
+                        let emb_table = self
+                            .prefill
+                            .embed_host()
+                            .ok_or_else(|| anyhow!("qwen4exp batched dflash: missing host embed"))?;
+                        let rows = host_embeds_for(Some(emb_table), vocab, hidden, tokens)
+                            .expect("table is Some");
+                        emb_buf[seq_base * hidden..(seq_base + len_i) * hidden]
+                            .copy_from_slice(&rows);
+                    } else {
+                        for (t, &tok) in tokens.iter().enumerate() {
+                            ids_buf[seq_base + t] = tok as f32;
+                        }
+                    }
+                    for t in 0..len_i {
+                        let (c, s) = mrope_row(&self.cfg, text_section_pos(t), rope_w);
+                        let r_off = (seq_base + t) * rope_w;
+                        cos_buf[r_off..r_off + rope_w].copy_from_slice(&c);
+                        sin_buf[r_off..r_off + rope_w].copy_from_slice(&s);
+                        pad_buf[seq_base + t] = 1.0;
+                    }
+                    last_row_buf[i] = (seq_base + len_i - 1) as f32;
+                    if !self.ple_modules.is_empty() {
+                        let hd_ple = self.cfg.ple_head_dim;
+                        let ple_src = self
+                            .prefill
+                            .ple_mut()
+                            .ok_or_else(|| anyhow!("qwen4exp batched dflash: missing PLE rows"))?;
+                        for (mi, hash) in self.ple_hashes.iter().enumerate() {
+                            let emb = ngram_embeddings_batch(hash, tokens, &[], hd_ple, ple_src)?;
+                            let p_off = seq_base * ple_emb_dim;
+                            ple_bufs[mi][p_off..p_off + len_i * ple_emb_dim].copy_from_slice(&emb);
+                        }
+                    }
+                }
+                let ple_names: Vec<String> =
+                    (0..self.ple_modules.len()).map(ple_embed_input).collect();
+                let (bp_graph, bp_layout) = self.batched_prefill.as_mut().unwrap();
+                let mut inputs: Vec<(&str, &[f32])> =
+                    Vec::with_capacity(6 + ple_names.len() + n_gdn);
+                inputs.push(("input_ids", &ids_buf));
+                if self.host_embed {
+                    inputs.push(("inputs_embeds", &emb_buf));
+                }
+                inputs.push((ROPE_COS_INPUT, &cos_buf));
+                inputs.push((ROPE_SIN_INPUT, &sin_buf));
+                inputs.push((PAD_MASK_INPUT, &pad_buf));
+                inputs.push((LAST_ROW_INPUT, &last_row_buf));
+                for (mi, name) in ple_names.iter().enumerate() {
+                    inputs.push((name.as_str(), &ple_bufs[mi]));
+                }
+                for gi in 0..n_gdn {
+                    inputs.push((self.names.gdn[gi][1].as_str(), &self.bp_zero_scan));
+                }
+                let outs = bp_graph.run(&inputs);
+                let kv_outs = bp_layout.kv_out_indices.clone();
+                let gdn_conv_outs = bp_layout.gdn_conv_padded_out_indices.clone();
+                let gdn_scan_outs = bp_layout.gdn_scan_out_indices.clone();
+                let ple_outs = bp_layout.ple_conv_padded_out_indices.clone();
+                let tap_w = self.tap_width;
+
+                for (i, &ri) in batch_idxs.iter().enumerate() {
+                    let (seq_id, tokens) = reqs[ri];
+                    let len_i = tokens.len();
+                    let kv_src_off = i * bp_chunk * kv_w;
+                    let k_slices: Vec<&[f32]> = kv_outs
+                        .iter()
+                        .map(|&(k_o, _)| &outs[k_o][kv_src_off..kv_src_off + len_i * kv_w])
+                        .collect();
+                    let v_slices: Vec<&[f32]> = kv_outs
+                        .iter()
+                        .map(|&(_, v_o)| &outs[v_o][kv_src_off..kv_src_off + len_i * kv_w])
+                        .collect();
+                    let gdn_src_off = (i * (gdn_hist + bp_chunk) + len_i) * gdn_conv_dim;
+                    let gdn_convs: Vec<&[f32]> = gdn_conv_outs
+                        .iter()
+                        .map(|&c_o| &outs[c_o][gdn_src_off..gdn_src_off + gdn_conv_slot])
+                        .collect();
+                    let scan_off = i * gdn_scan_slot;
+                    let gdn_scans: Vec<&[f32]> = gdn_scan_outs
+                        .iter()
+                        .map(|&s_o| &outs[s_o][scan_off..scan_off + gdn_scan_slot])
+                        .collect();
+                    let ple_src_off = (i * (ple_hist + bp_chunk) + len_i) * hc_dim;
+                    let ple_convs: Vec<&[f32]> = ple_outs
+                        .iter()
+                        .map(|&p_o| &outs[p_o][ple_src_off..ple_src_off + ple_slot])
+                        .collect();
+                    self.verify.seed_slot_from_parts(
+                        seq_id, tokens, &k_slices, &v_slices, &gdn_convs, &gdn_scans, &ple_convs,
+                    )?;
+                    let t_off = i * bp_chunk * tap_w;
+                    let taps = outs[taps_idx][t_off..t_off + len_i * tap_w].to_vec();
+                    self.seed_drafter(seq_id, tokens, &taps)?;
+                    let l_off = i * vocab;
+                    let first = rlx_runtime::search::argmax_u32(&outs[0][l_off..l_off + vocab]);
+                    results[ri] = Some((seq_id, first));
+                }
+            }
+        }
+
+        for ri in singletons {
+            let (seq_id, tokens) = reqs[ri];
+            let logits = self.prefill.prefill_logits(tokens)?;
+            let snap = self
+                .prefill
+                .export_session()
+                .ok_or_else(|| anyhow!("qwen4exp batched dflash: prefill export_session failed"))?;
+            self.verify.seed_slot_from_snapshot(seq_id, &snap)?;
+            let taps = self.prefill.captured_taps().0.to_vec();
+            self.seed_drafter(seq_id, tokens, &taps)?;
+            let first = rlx_runtime::search::argmax_u32(&logits);
+            results[ri] = Some((seq_id, first));
+        }
+
+        Ok(results.into_iter().map(|r| r.expect("all filled")).collect())
+    }
+
+    /// Run one batched speculative round across all active slots.
+    /// Returns `(seq_id, emitted_tokens, drafted_count, accepted_count)` per slot,
+    /// where `emitted_tokens` has length `accepted + 1` (accepted drafts + bonus token).
+    pub fn spec_step_slots(
+        &mut self,
+        active: &[(u64, u32)],
+    ) -> Result<Vec<(u64, Vec<u32>, usize, usize)>> {
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_draft = self.block_k.saturating_sub(1);
+        let tap_w = self.tap_width;
+        let vocab = self.cfg.vocab_size;
+        let argmax_mode = self.verify.layout.argmax_logits;
+
+        let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(active.len());
+        let mut verify_seqs: Vec<Vec<u32>> = Vec::with_capacity(active.len());
+        for &(seq_id, anchor) in active {
+            let st = self
+                .drafter_states
+                .get(&seq_id)
+                .ok_or_else(|| anyhow!("qwen4exp batched dflash: missing drafter state for {seq_id}"))?;
+            if !self.drafter.restore_session_state(st) {
+                bail!("qwen4exp batched dflash: restore_session_state failed for {seq_id}");
+            }
+            let (mut draft, _) = self.drafter.propose(anchor)?;
+            let remaining = self
+                .verify
+                .find_slot(seq_id)
+                .and_then(|b| self.verify.slots[b].as_ref())
+                .map(|s| self.cap.saturating_sub(s.pos + 1))
+                .unwrap_or(0);
+            draft.truncate(max_draft.min(remaining));
+            let mut seq = Vec::with_capacity(1 + draft.len());
+            seq.push(anchor);
+            seq.extend_from_slice(&draft);
+            drafts.push(draft);
+            verify_seqs.push(seq);
+        }
+
+        let items: Vec<(u64, &[u32])> = active
+            .iter()
+            .zip(verify_seqs.iter())
+            .map(|(&(seq_id, _), seq)| (seq_id, seq.as_slice()))
+            .collect();
+        let ver_outs = self.verify.verify_step_slots(&items)?;
+        let out_map: std::collections::HashMap<u64, BatchedVerifyOut> =
+            ver_outs.into_iter().collect();
+
+        let mut commits: Vec<(u64, usize)> = Vec::with_capacity(active.len());
+        let mut out_rows: Vec<(u64, Vec<u32>, usize, usize)> = Vec::with_capacity(active.len());
+        let mut inject_jobs: Vec<(u64, Vec<f32>, Vec<u32>)> = Vec::with_capacity(active.len());
+
+        for (idx, &(seq_id, _)) in active.iter().enumerate() {
+            let draft = &drafts[idx];
+            let vo = &out_map[&seq_id];
+            let mut target_toks = Vec::with_capacity(vo.real);
+            if argmax_mode {
+                for &v in &vo.logits_or_toks {
+                    target_toks.push(v as u32);
+                }
+            } else {
+                for t in 0..vo.real {
+                    let row = &vo.logits_or_toks[t * vocab..(t + 1) * vocab];
+                    target_toks.push(rlx_runtime::search::argmax_u32(row));
+                }
+            }
+            let mut accepted = 0usize;
+            while accepted < draft.len() && target_toks[accepted] == draft[accepted] {
+                accepted += 1;
+            }
+            let bonus = target_toks[accepted];
+            let commit = accepted + 1;
+            let mut emitted = Vec::with_capacity(commit);
+            emitted.extend_from_slice(&draft[..accepted]);
+            emitted.push(bonus);
+            commits.push((seq_id, accepted));
+            if tap_w > 0 {
+                let taps = vo.taps[..commit * tap_w].to_vec();
+                let committed_seq = verify_seqs[idx][..commit].to_vec();
+                inject_jobs.push((seq_id, taps, committed_seq));
+            }
+            out_rows.push((seq_id, emitted, draft.len(), accepted));
+        }
+
+        self.verify.commit_verify_slots(&commits)?;
+
+        for (seq_id, taps, emitted) in inject_jobs {
+            let st = self.drafter_states.get(&seq_id).unwrap();
+            if !self.drafter.restore_session_state(st) {
+                bail!("qwen4exp batched dflash: restore before inject failed for {seq_id}");
+            }
+            self.drafter.record_history(&emitted);
+            self.drafter.inject(&taps)?;
+            let next_st = self
+                .drafter
+                .export_session_state()
+                .ok_or_else(|| anyhow!("qwen4exp batched dflash: export after inject failed"))?;
+            self.drafter_states.insert(seq_id, next_st);
+        }
+
+        Ok(out_rows)
+    }
+
+    pub fn release_slot(&mut self, seq_id: u64) {
+        self.verify.release_slot(seq_id);
+        self.drafter_states.remove(&seq_id);
     }
 }
 
