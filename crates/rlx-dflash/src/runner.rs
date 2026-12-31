@@ -551,6 +551,9 @@ fn bind(
     shortlist: Option<ShortlistPlan>,
 ) -> Result<()> {
     for (name, data) in &params {
+        if compiled.param_already_set(name) {
+            continue;
+        }
         compiled.set_param(name, data);
     }
     // `pread` into one reused scratch rather than borrowing the mmap:
@@ -562,6 +565,9 @@ fn bind(
     let stream = !rlx_ir::env::flag("RLX_DFLASH_MMAP_UPLOAD");
     let mut scratch: Vec<u8> = Vec::new();
     for (name, (scheme, shape)) in packed {
+        if compiled.param_already_set(name) {
+            continue;
+        }
         let want_elems: usize = shape.iter().product();
         let want_bytes = crate::builder::packed_byte_len(*scheme, want_elems);
         let is_shortlist_lm = name == "output.weight" && shortlist.is_some();

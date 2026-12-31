@@ -2647,8 +2647,10 @@ impl Qwen4BatchedVerifyRunner {
 /// - `prefill` (`chunk = opts.prefill_chunk`, with tap export)
 /// - optional `batched_prefill` (`B = max_batch.min(4), chunk = 128`, with tap export)
 /// - `verify` (`Qwen4BatchedVerifyRunner`, `B = max_batch, K = RLX_BATCHED_VERIFY_K`, default 4)
-/// and one `DflashDrafter` whose per-slot `DflashDrafterState` is swapped around
-/// `propose` and `inject`.
+/// Batched DFlash2 runner combining one `Qwen4ExpRunner` (prefill + taps),
+/// one `Qwen4BatchedVerifyRunner` (fused `B * K` verify + ring rollback),
+/// and `max_batch` GPU-resident `DflashDrafter` instances (single bucket,
+/// shared weights via `with_param_sharing_scope`, private per-slot KV handles).
 pub struct Qwen4BatchedDflashRunner {
     cfg: Qwen4ExpConfig,
     max_batch: usize,
@@ -2657,12 +2659,12 @@ pub struct Qwen4BatchedDflashRunner {
     host_embed: bool,
     dflash_window: Option<usize>,
     tap_width: usize,
+    prof: bool,
     prefill: Qwen4ExpRunner,
     batched_prefill: Option<(CompiledGraph, BatchedPrefillLayout)>,
     bp_zero_scan: Vec<f32>,
     verify: Qwen4BatchedVerifyRunner,
-    drafter: rlx_dflash::runner::DflashDrafter,
-    drafter_states: std::collections::HashMap<u64, rlx_dflash::runner::DflashDrafterState>,
+    drafters: Vec<rlx_dflash::runner::DflashDrafter>,
     ple_modules: Vec<usize>,
     ple_hashes: Vec<PleHash>,
     names: DecodeNames,
@@ -2854,25 +2856,40 @@ impl Qwen4BatchedDflashRunner {
             {
                 w
             } else {
-                256usize.min(cap)
+                cap
             },
             host_embed: opts.host_embed,
             max_block_size: 0,
             ..Default::default()
         };
-        let mut drafter = {
+        let drafters: Vec<DflashDrafter> = {
             let target_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
             let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
             let mut hf_loader = HfDflashLoader::new(draft_loader, Some(target_loader));
+            let mut shared_hf = SharedPackedLoader::new(&mut hf_loader);
             rlx_runtime::with_param_sharing_scope(&scope, || {
-                DflashDrafter::new(dflash_cfg, &mut hf_loader, drafter_opts)
+                let mut list = Vec::with_capacity(max_batch);
+                for slot in 0..max_batch {
+                    let mut d = DflashDrafter::new(
+                        dflash_cfg.clone(),
+                        &mut shared_hf,
+                        drafter_opts.clone(),
+                    )
+                    .with_context(|| {
+                        format!("qwen4exp batched dflash: building drafter for slot {slot}")
+                    })?;
+                    if let Some(ref emb) = embed_host {
+                        d.set_host_embed(std::sync::Arc::clone(emb));
+                    }
+                    list.push(d);
+                }
+                Ok::<_, anyhow::Error>(list)
             })?
         };
-        if let Some(ref emb) = embed_host {
-            drafter.set_host_embed(std::sync::Arc::clone(emb));
-        }
+        let prof = rlx_ir::env::flag("RLX_BATCHED_DFLASH_PROF");
         eprintln!(
-            "[qwen4exp-batched-dflash] drafter {:.2}s",
+            "[qwen4exp-batched-dflash] drafters({max_batch}, min_bucket={}) {:.2}s",
+            drafter_opts.min_bucket,
             t0.elapsed().as_secs_f64()
         );
 
@@ -2896,12 +2913,12 @@ impl Qwen4BatchedDflashRunner {
             host_embed: opts.host_embed,
             dflash_window,
             tap_width,
+            prof,
             prefill,
             batched_prefill,
             bp_zero_scan,
             verify,
-            drafter,
-            drafter_states: std::collections::HashMap::new(),
+            drafters,
             ple_modules,
             ple_hashes,
             names,
@@ -2924,9 +2941,13 @@ impl Qwen4BatchedDflashRunner {
         self.cap
     }
 
-    fn seed_drafter(&mut self, seq_id: u64, tokens: &[u32], taps_all: &[f32]) -> Result<()> {
-        self.drafter.reset();
-        self.drafter.record_history(tokens);
+    fn seed_drafter(&mut self, slot_idx: usize, tokens: &[u32], taps_all: &[f32]) -> Result<()> {
+        let drafter = self
+            .drafters
+            .get_mut(slot_idx)
+            .ok_or_else(|| anyhow!("qwen4exp batched dflash: invalid drafter slot {slot_idx}"))?;
+        drafter.reset();
+        drafter.record_history(tokens);
         let total_rows = if self.tap_width == 0 {
             0
         } else {
@@ -2938,13 +2959,8 @@ impl Qwen4BatchedDflashRunner {
             .unwrap_or(total_rows);
         if keep_rows > 0 {
             let start = (total_rows - keep_rows) * self.tap_width;
-            self.drafter.inject(&taps_all[start..])?;
+            drafter.inject(&taps_all[start..])?;
         }
-        let st = self
-            .drafter
-            .export_session_state()
-            .ok_or_else(|| anyhow!("qwen4exp batched dflash: export_session_state failed"))?;
-        self.drafter_states.insert(seq_id, st);
         Ok(())
     }
 
@@ -3118,12 +3134,12 @@ impl Qwen4BatchedDflashRunner {
                         .iter()
                         .map(|&p_o| &outs[p_o][ple_src_off..ple_src_off + ple_slot])
                         .collect();
-                    self.verify.seed_slot_from_parts(
+                    let slot_idx = self.verify.seed_slot_from_parts(
                         seq_id, tokens, &k_slices, &v_slices, &gdn_convs, &gdn_scans, &ple_convs,
                     )?;
                     let t_off = i * bp_chunk * tap_w;
                     let taps = outs[taps_idx][t_off..t_off + len_i * tap_w].to_vec();
-                    self.seed_drafter(seq_id, tokens, &taps)?;
+                    self.seed_drafter(slot_idx, tokens, &taps)?;
                     let l_off = i * vocab;
                     let first = rlx_runtime::search::argmax_u32(&outs[0][l_off..l_off + vocab]);
                     results[ri] = Some((seq_id, first));
@@ -3139,9 +3155,9 @@ impl Qwen4BatchedDflashRunner {
                 .prefill
                 .export_session()
                 .ok_or_else(|| anyhow!("qwen4exp batched dflash: prefill export_session failed"))?;
-            self.verify.seed_slot_from_snapshot(seq_id, &snap)?;
+            let slot_idx = self.verify.seed_slot_from_snapshot(seq_id, &snap)?;
             let taps = self.prefill.captured_taps().0.to_vec();
-            self.seed_drafter(seq_id, tokens, &taps)?;
+            self.seed_drafter(slot_idx, tokens, &taps)?;
             let first = rlx_runtime::search::argmax_u32(&logits);
             results[ri] = Some((seq_id, first));
         }
@@ -3159,36 +3175,37 @@ impl Qwen4BatchedDflashRunner {
         if active.is_empty() {
             return Ok(Vec::new());
         }
+        let t_total = self.prof.then(std::time::Instant::now);
         let max_draft = self.block_k.saturating_sub(1);
         let tap_w = self.tap_width;
         let vocab = self.cfg.vocab_size;
         let argmax_mode = self.verify.layout.argmax_logits;
 
+        let t_prop = self.prof.then(std::time::Instant::now);
+        let mut slot_idxs: Vec<usize> = Vec::with_capacity(active.len());
         let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(active.len());
         let mut verify_seqs: Vec<Vec<u32>> = Vec::with_capacity(active.len());
         for &(seq_id, anchor) in active {
-            let st = self
-                .drafter_states
-                .get(&seq_id)
-                .ok_or_else(|| anyhow!("qwen4exp batched dflash: missing drafter state for {seq_id}"))?;
-            if !self.drafter.restore_session_state(st) {
-                bail!("qwen4exp batched dflash: restore_session_state failed for {seq_id}");
-            }
-            let (mut draft, _) = self.drafter.propose(anchor)?;
-            let remaining = self
+            let slot_idx = self
                 .verify
                 .find_slot(seq_id)
-                .and_then(|b| self.verify.slots[b].as_ref())
+                .ok_or_else(|| anyhow!("qwen4exp batched dflash: missing slot for {seq_id}"))?;
+            let (mut draft, _) = self.drafters[slot_idx].propose(anchor)?;
+            let remaining = self.verify.slots[slot_idx]
+                .as_ref()
                 .map(|s| self.cap.saturating_sub(s.pos + 1))
                 .unwrap_or(0);
             draft.truncate(max_draft.min(remaining));
             let mut seq = Vec::with_capacity(1 + draft.len());
             seq.push(anchor);
             seq.extend_from_slice(&draft);
+            slot_idxs.push(slot_idx);
             drafts.push(draft);
             verify_seqs.push(seq);
         }
+        let propose_ms = t_prop.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
 
+        let t_ver = self.prof.then(std::time::Instant::now);
         let items: Vec<(u64, &[u32])> = active
             .iter()
             .zip(verify_seqs.iter())
@@ -3197,14 +3214,17 @@ impl Qwen4BatchedDflashRunner {
         let ver_outs = self
             .verify
             .verify_step_slots_with_ple(&items, self.prefill.ple_mut())?;
+        let verify_ms = t_ver.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
         let out_map: std::collections::HashMap<u64, BatchedVerifyOut> =
             ver_outs.into_iter().collect();
 
         let mut commits: Vec<(u64, usize)> = Vec::with_capacity(active.len());
         let mut out_rows: Vec<(u64, Vec<u32>, usize, usize)> = Vec::with_capacity(active.len());
-        let mut inject_jobs: Vec<(u64, Vec<f32>, Vec<u32>)> = Vec::with_capacity(active.len());
+        let mut inject_jobs: Vec<(usize, Vec<f32>, Vec<u32>)> = Vec::with_capacity(active.len());
+        let mut total_accepted = 0usize;
 
         for (idx, &(seq_id, _)) in active.iter().enumerate() {
+            let slot_idx = slot_idxs[idx];
             let draft = &drafts[idx];
             let vo = &out_map[&seq_id];
             let mut target_toks = Vec::with_capacity(vo.real);
@@ -3222,6 +3242,7 @@ impl Qwen4BatchedDflashRunner {
             while accepted < draft.len() && target_toks[accepted] == draft[accepted] {
                 accepted += 1;
             }
+            total_accepted += accepted;
             let bonus = target_toks[accepted];
             let commit = accepted + 1;
             let mut emitted = Vec::with_capacity(commit);
@@ -3231,32 +3252,45 @@ impl Qwen4BatchedDflashRunner {
             if tap_w > 0 {
                 let taps = vo.taps[..commit * tap_w].to_vec();
                 let committed_seq = verify_seqs[idx][..commit].to_vec();
-                inject_jobs.push((seq_id, taps, committed_seq));
+                inject_jobs.push((slot_idx, taps, committed_seq));
             }
             out_rows.push((seq_id, emitted, draft.len(), accepted));
         }
 
+        let t_commit = self.prof.then(std::time::Instant::now);
         self.verify.commit_verify_slots(&commits)?;
+        let commit_ms = t_commit.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
 
-        for (seq_id, taps, emitted) in inject_jobs {
-            let st = self.drafter_states.get(&seq_id).unwrap();
-            if !self.drafter.restore_session_state(st) {
-                bail!("qwen4exp batched dflash: restore before inject failed for {seq_id}");
-            }
-            self.drafter.record_history(&emitted);
-            self.drafter.inject(&taps)?;
-            let st = self.drafter_states.get_mut(&seq_id).unwrap();
-            if !self.drafter.export_session_state_into(st) {
-                bail!("qwen4exp batched dflash: export after inject failed for {seq_id}");
-            }
+        let t_inj = self.prof.then(std::time::Instant::now);
+        for (slot_idx, taps, emitted) in inject_jobs {
+            self.drafters[slot_idx].record_history(&emitted);
+            self.drafters[slot_idx].inject(&taps)?;
+        }
+        let inject_ms = t_inj.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+        if let Some(t) = t_total {
+            eprintln!(
+                "[qwen4exp-batched-dflash-step] n={} accepted={} propose_ms={:.2} verify_ms={:.2} commit_ms={:.2} inject_ms={:.2} total_ms={:.2}",
+                active.len(),
+                total_accepted,
+                propose_ms,
+                verify_ms,
+                commit_ms,
+                inject_ms,
+                t.elapsed().as_secs_f64() * 1e3,
+            );
         }
 
         Ok(out_rows)
     }
 
     pub fn release_slot(&mut self, seq_id: u64) {
+        let slot = self.verify.find_slot(seq_id);
         self.verify.release_slot(seq_id);
-        self.drafter_states.remove(&seq_id);
+        if let Some(b) = slot
+            && let Some(d) = self.drafters.get_mut(b)
+        {
+            d.reset();
+        }
     }
 }
 
