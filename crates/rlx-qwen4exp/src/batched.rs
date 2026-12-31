@@ -3245,11 +3245,10 @@ impl Qwen4BatchedDflashRunner {
             }
             self.drafter.record_history(&emitted);
             self.drafter.inject(&taps)?;
-            let next_st = self
-                .drafter
-                .export_session_state()
-                .ok_or_else(|| anyhow!("qwen4exp batched dflash: export after inject failed"))?;
-            self.drafter_states.insert(seq_id, next_st);
+            let st = self.drafter_states.get_mut(&seq_id).unwrap();
+            if !self.drafter.export_session_state_into(st) {
+                bail!("qwen4exp batched dflash: export after inject failed for {seq_id}");
+            }
         }
 
         Ok(out_rows)

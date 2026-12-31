@@ -1248,48 +1248,87 @@ impl DflashDrafter {
     /// Snapshot the drafter's KV cache, `n_past`, verbatim context ring history,
     /// burst state, and RNG state for multi-turn session parking.
     pub fn export_session_state(&self) -> Option<DflashDrafterState> {
+        let mut out = DflashDrafterState {
+            n_past: 0,
+            kv_dim: self.cfg.kv_proj_dim(),
+            cache: vec![Vec::new(); self.cfg.num_hidden_layers * 2],
+            verbatim_history: Vec::new(),
+            burst_in: false,
+            burst_streak: 0,
+            rng_words: [0; 11],
+            calibrator_words: Vec::new(),
+        };
+        self.export_session_state_into(&mut out).then_some(out)
+    }
+
+    /// Update an existing [`DflashDrafterState`] in place, reusing its KV and
+    /// history buffers once warmed and copying only the live `[..need]` prefix.
+    pub fn export_session_state_into(&self, dst: &mut DflashDrafterState) -> bool {
+        let expected_slots = self.cfg.num_hidden_layers * 2;
         let kv_dim = self.cfg.kv_proj_dim();
-        let cache = if self.resident_kv {
+        if dst.cache.len() != expected_slots {
+            dst.cache.resize_with(expected_slots, Vec::new);
+        }
+        if self.resident_kv {
             if self.n_past == 0 {
-                vec![Vec::new(); self.cfg.num_hidden_layers * 2]
+                for slot in &mut dst.cache {
+                    slot.clear();
+                }
             } else {
                 let cap = self.active_bucket();
-                let dec = self
+                let Some(dec) = self
                     .decoders
                     .iter()
                     .find(|(c, _, _)| *c == cap)
-                    .map(|(_, d, _)| d)?;
+                    .map(|(_, d, _)| d)
+                else {
+                    return false;
+                };
                 let need_rows = if self.rolling_window {
                     self.n_past.min(self.ring_cap)
                 } else {
                     self.n_past
                 };
                 let need = need_rows * kv_dim;
-                let mut out = Vec::with_capacity(self.kv_handle_names.len());
-                for name in &self.kv_handle_names {
-                    let mut v = dec.read_gpu_handle(name)?;
-                    if v.len() < need {
-                        return None;
+                for (slot, name) in self.kv_handle_names.iter().enumerate() {
+                    if let Some(slice) = dec.read_gpu_handle_f32_slice(name) {
+                        if slice.len() < need {
+                            return false;
+                        }
+                        let buf = &mut dst.cache[slot];
+                        buf.clear();
+                        buf.extend_from_slice(&slice[..need]);
+                    } else if let Some(v) = dec.read_gpu_handle(name) {
+                        if v.len() < need {
+                            return false;
+                        }
+                        let buf = &mut dst.cache[slot];
+                        buf.clear();
+                        buf.extend_from_slice(&v[..need]);
+                    } else {
+                        return false;
                     }
-                    v.truncate(need);
-                    out.push(v);
                 }
-                out
             }
         } else {
-            self.cache.clone()
-        };
+            if self.cache.len() != expected_slots {
+                return false;
+            }
+            for (buf, src) in dst.cache.iter_mut().zip(&self.cache) {
+                buf.clone_from(src);
+            }
+        }
         let (burst_in, burst_streak) = self.burst_state.parts();
-        Some(DflashDrafterState {
-            n_past: self.n_past,
-            kv_dim,
-            cache,
-            verbatim_history: self.verbatim.history().to_vec(),
-            burst_in,
-            burst_streak,
-            rng_words: self.rng.state_words(),
-            calibrator_words: self.calibrator.to_words(),
-        })
+        dst.n_past = self.n_past;
+        dst.kv_dim = kv_dim;
+        dst.verbatim_history.clear();
+        dst.verbatim_history
+            .extend_from_slice(self.verbatim.history());
+        dst.burst_in = burst_in;
+        dst.burst_streak = burst_streak;
+        dst.rng_words = self.rng.state_words();
+        dst.calibrator_words = self.calibrator.to_words();
+        true
     }
 
     /// Restore drafter KV cache, `n_past`, verbatim context ring history,
@@ -1313,22 +1352,35 @@ impl DflashDrafter {
             return false;
         }
         if self.resident_kv {
-            for (slot, name) in self.kv_handle_names.iter().enumerate() {
-                let src = &state.cache[slot];
-                for (cap, dec, _) in &mut self.decoders {
-                    let mut buf = vec![0.0f32; *cap * kv_dim];
-                    let copy = src.len().min(buf.len());
-                    buf[..copy].copy_from_slice(&src[..copy]);
-                    if !dec.bind_gpu_handle(name, &buf) {
-                        return false;
-                    }
+            let handle_refs: Vec<&str> = self.kv_handle_names.iter().map(String::as_str).collect();
+            let items: Vec<(&str, usize)> = handle_refs.iter().map(|&n| (n, need)).collect();
+            for (cap, dec, _) in self
+                .decoders
+                .iter_mut()
+                .chain(self.burst_decoders.iter_mut())
+            {
+                if *cap < need_rows {
+                    continue;
                 }
-                for (cap, dec, _) in &mut self.burst_decoders {
+                let wrote_in_place = if need == 0 {
+                    dec.write_gpu_handles_f32_in_place(&[], &handle_refs, &mut |_| {})
+                } else {
+                    dec.write_gpu_handles_f32_in_place(&items, &[], &mut |slices| {
+                        for (dst, src) in slices.iter_mut().zip(&state.cache) {
+                            dst.copy_from_slice(src);
+                        }
+                    })
+                };
+                if !wrote_in_place {
                     let mut buf = vec![0.0f32; *cap * kv_dim];
-                    let copy = src.len().min(buf.len());
-                    buf[..copy].copy_from_slice(&src[..copy]);
-                    if !dec.bind_gpu_handle(name, &buf) {
-                        return false;
+                    for (slot, name) in self.kv_handle_names.iter().enumerate() {
+                        let src = &state.cache[slot];
+                        let copy = src.len().min(buf.len());
+                        buf[..copy].copy_from_slice(&src[..copy]);
+                        buf[copy..].fill(0.0);
+                        if !dec.bind_gpu_handle(name, &buf) {
+                            return false;
+                        }
                     }
                 }
             }
