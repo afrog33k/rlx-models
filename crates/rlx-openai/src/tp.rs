@@ -164,6 +164,7 @@ fn parse_rdma_qp_type(raw: &str) -> Result<RdmaQpType> {
 }
 
 #[cfg(feature = "rdma")]
+#[allow(clippy::needless_update)]
 fn build_rdma_config(cfg: &TpConfig) -> Result<RdmaConfig> {
     let mut rcfg = RdmaConfig {
         device: cfg.rdma_device.clone(),
@@ -173,6 +174,7 @@ fn build_rdma_config(cfg: &TpConfig) -> Result<RdmaConfig> {
         q_depth: 64,
         slot_bytes: cfg.rdma_slot_bytes,
         num_slots: cfg.rdma_num_slots,
+        ..Default::default()
     };
     if let Ok(v) = std::env::var("RLX_RDMA_SLOT_BYTES")
         && !v.trim().is_empty()
