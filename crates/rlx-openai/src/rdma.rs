@@ -12,8 +12,15 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+use crate::aqc_softroce::{
+    discover_linux_netdev_and_mac, discover_linux_rocev2_dev, discover_macos_coords,
+    gid_hex_to_ipv6, prime_linux_ipv6_ndp, AqcOpenParams, AqcRoceClient, AqcRoceLink, IbvRocePeer,
+    RdmaBackend, DEFAULT_KEEP_L0_NS, DEFAULT_SIDECAR_Q,
+};
 
 pub const RLXRDMA1_MAGIC: &[u8; 8] = b"RLXRDMA1";
 pub const RLXRDMA2_MAGIC: &[u8; 8] = b"RLXRDMA2";
@@ -127,27 +134,49 @@ impl RdmaQpMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RdmaConfig {
+    pub backend: RdmaBackend,
     pub devices: Vec<String>,
     pub qp_mode: RdmaQpMode,
     pub gid_indices: Vec<u8>,
+    pub explicit_gid: bool,
+    pub mtu: u32,
     pub require_rdma: bool,
     pub chunk_kb: usize,
 }
 
 impl Default for RdmaConfig {
     fn default() -> Self {
+        let backend = std::env::var("RLX_RDMA_BACKEND")
+            .ok()
+            .and_then(|v| RdmaBackend::parse(&v).ok())
+            .unwrap_or_default();
         let env_devs = std::env::var("RLX_RDMA_DEVICE").unwrap_or_default();
         let devices = parse_device_csv(&env_devs);
         let default_gid = if cfg!(target_os = "macos") { 1 } else { 2 };
+        let gid_env = std::env::var("RLX_RDMA_GID_INDEX").ok();
+        let explicit_gid = gid_env.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let gid_indices = gid_env
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| parse_gid_csv(s).ok())
+            .unwrap_or_else(|| vec![default_gid]);
+        let mtu = std::env::var("RLX_RDMA_MTU")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|m| matches!(m, 1024 | 2048 | 4096))
+            .unwrap_or(1024);
         let chunk_kb = std::env::var("RLX_RDMA_CHUNK_KB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(64);
         Self {
+            backend,
             devices,
             qp_mode: RdmaQpMode::Auto,
-            gid_indices: vec![default_gid],
+            gid_indices,
+            explicit_gid,
+            mtu,
             require_rdma: false,
             chunk_kb,
         }
@@ -440,6 +469,60 @@ impl HandshakeRail {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AqcHandshakeCoords {
+    pub platform: String,
+    pub mac: String,
+    pub ip6: String,
+    pub gid_hex: String,
+    pub qpn: u32,
+    pub psn: u32,
+    pub rkey: u32,
+    pub vaddr: u64,
+    pub mtu: u32,
+    pub device: String,
+}
+
+impl AqcHandshakeCoords {
+    fn to_json(&self) -> Value {
+        json!({
+            "platform": self.platform,
+            "mac": self.mac,
+            "ip6": self.ip6,
+            "gid_hex": self.gid_hex,
+            "qpn": self.qpn,
+            "psn": self.psn,
+            "rkey": self.rkey,
+            "vaddr": self.vaddr,
+            "mtu": self.mtu,
+            "device": self.device,
+        })
+    }
+
+    fn from_json(v: &Value) -> Result<Self> {
+        Ok(Self {
+            platform: v
+                .get("platform")
+                .and_then(Value::as_str)
+                .context("aqc.platform")?
+                .to_owned(),
+            mac: v.get("mac").and_then(Value::as_str).context("aqc.mac")?.to_owned(),
+            ip6: v.get("ip6").and_then(Value::as_str).context("aqc.ip6")?.to_owned(),
+            gid_hex: v
+                .get("gid_hex")
+                .and_then(Value::as_str)
+                .context("aqc.gid_hex")?
+                .to_owned(),
+            qpn: v.get("qpn").and_then(Value::as_u64).context("aqc.qpn")? as u32,
+            psn: v.get("psn").and_then(Value::as_u64).context("aqc.psn")? as u32,
+            rkey: v.get("rkey").and_then(Value::as_u64).unwrap_or(0) as u32,
+            vaddr: v.get("vaddr").and_then(Value::as_u64).unwrap_or(0),
+            mtu: v.get("mtu").and_then(Value::as_u64).unwrap_or(1024) as u32,
+            device: v.get("device").and_then(Value::as_str).unwrap_or("").to_owned(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeReq {
     pub op: String,
@@ -451,11 +534,13 @@ pub struct HandshakeReq {
     pub uc_write: bool,
     pub slot_kb: usize,
     pub rails: Vec<HandshakeRail>,
+    pub backend: String,
+    pub aqc: Option<AqcHandshakeCoords>,
 }
 
 impl HandshakeReq {
     fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "op": self.op,
             "model": self.model,
             "meta_json": self.meta_json,
@@ -465,7 +550,14 @@ impl HandshakeReq {
             "uc_write": self.uc_write,
             "slot_kb": self.slot_kb,
             "rails": self.rails.iter().map(HandshakeRail::to_json).collect::<Vec<_>>(),
-        })
+            "backend": self.backend,
+        });
+        if let Some(ref aqc) = self.aqc
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("aqc".to_owned(), aqc.to_json());
+        }
+        obj
     }
 
     fn from_json(v: &Value) -> Result<Self> {
@@ -477,6 +569,15 @@ impl HandshakeReq {
         for item in arr {
             rails.push(HandshakeRail::from_json(item)?);
         }
+        let backend = v
+            .get("backend")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+            .to_owned();
+        let aqc = match v.get("aqc") {
+            Some(a) if !a.is_null() => Some(AqcHandshakeCoords::from_json(a)?),
+            _ => None,
+        };
         Ok(Self {
             op: v.get("op").and_then(Value::as_str).context("handshake.op")?.to_owned(),
             model: v.get("model").and_then(Value::as_str).unwrap_or("").to_owned(),
@@ -488,6 +589,8 @@ impl HandshakeReq {
             uc_write: v.get("uc_write").and_then(Value::as_bool).unwrap_or(false),
             slot_kb: v.get("slot_kb").and_then(Value::as_u64).unwrap_or(4).clamp(4, 4096) as usize,
             rails,
+            backend,
+            aqc,
         })
     }
 }
@@ -497,15 +600,24 @@ pub struct HandshakeResp {
     pub ok: bool,
     pub error: String,
     pub rails: Vec<HandshakeRail>,
+    pub backend: String,
+    pub aqc: Option<AqcHandshakeCoords>,
 }
 
 impl HandshakeResp {
     fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "ok": self.ok,
             "error": self.error,
             "rails": self.rails.iter().map(HandshakeRail::to_json).collect::<Vec<_>>(),
-        })
+            "backend": self.backend,
+        });
+        if let Some(ref aqc) = self.aqc
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("aqc".to_owned(), aqc.to_json());
+        }
+        obj
     }
 
     fn from_json(v: &Value) -> Result<Self> {
@@ -518,10 +630,21 @@ impl HandshakeResp {
         for item in arr {
             rails.push(HandshakeRail::from_json(item)?);
         }
+        let backend = v
+            .get("backend")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+            .to_owned();
+        let aqc = match v.get("aqc") {
+            Some(a) if !a.is_null() => Some(AqcHandshakeCoords::from_json(a)?),
+            _ => None,
+        };
         Ok(Self {
             ok: v.get("ok").and_then(Value::as_bool).unwrap_or(false),
             error: v.get("error").and_then(Value::as_str).unwrap_or("").to_owned(),
             rails,
+            backend,
+            aqc,
         })
     }
 }
@@ -3096,14 +3219,450 @@ impl DrafRpcReply {
     }
 }
 
+const AQC_BENCH_PING_WARMUP: usize = 100;
+const AQC_BENCH_PING_TIMED: usize = 500;
+const AQC_MAX_RPC_FRAME_BYTES: usize = 256 * 1024 * 1024;
+static NEXT_AQC_QP_SEQ: AtomicU32 = AtomicU32::new(0);
+
+fn next_aqc_qpn_psn() -> (u32, u32) {
+    let idx = NEXT_AQC_QP_SEQ.fetch_add(1, Ordering::Relaxed) & 0x0fff;
+    (0x16601 + idx, 0x4000 + idx)
+}
+
+fn tcp_write_frame(stream: &mut TcpStream, tag: u32, payload: &[u8]) -> Result<()> {
+    let mut hdr = [0u8; 12];
+    hdr[0..4].copy_from_slice(&tag.to_le_bytes());
+    hdr[4..12].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    stream.write_all(&hdr)?;
+    if !payload.is_empty() {
+        stream.write_all(payload)?;
+    }
+    stream.flush()?;
+    Ok(())
+}
+
+fn tcp_read_frame(stream: &mut TcpStream, dst: &mut Vec<u8>, max_len: usize) -> Result<Option<u32>> {
+    dst.clear();
+    let mut hdr = [0u8; 12];
+    match stream.read_exact(&mut hdr) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let tag = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    let len = u64::from_le_bytes(hdr[4..12].try_into().unwrap()) as usize;
+    anyhow::ensure!(
+        len <= max_len,
+        "TCP frame len {len} exceeds cap {max_len}"
+    );
+    dst.resize(len, 0);
+    if len > 0 {
+        stream.read_exact(dst)?;
+    }
+    Ok(Some(tag))
+}
+
+fn pack_draf_req_bytes(
+    op: u8,
+    flags: u8,
+    arg0: u64,
+    arg1: u32,
+    arg2: u32,
+    small_ctrl: &[u8],
+    rdma_payload: &[u8],
+) -> Result<Vec<u8>> {
+    let hdr = DrafRpcHeader {
+        op,
+        flags,
+        arg1,
+        arg2,
+        ctrl_len: u32::try_from(small_ctrl.len()).context("ctrl_len exceeds u32")?,
+        arg0,
+        rdma_bytes: rdma_payload.len() as u64,
+    };
+    let mut out = Vec::with_capacity(32 + small_ctrl.len() + rdma_payload.len());
+    out.extend_from_slice(&hdr.encode());
+    out.extend_from_slice(small_ctrl);
+    out.extend_from_slice(rdma_payload);
+    Ok(out)
+}
+
+fn unpack_draf_req_bytes(buf: &[u8]) -> Result<(DrafRpcHeader, &[u8], &[u8])> {
+    anyhow::ensure!(
+        buf.len() >= 32,
+        "RLXDRAF1 packed request truncated: {} bytes",
+        buf.len()
+    );
+    let mut hdr_arr = [0u8; 32];
+    hdr_arr.copy_from_slice(&buf[..32]);
+    let hdr = DrafRpcHeader::decode(&hdr_arr);
+    let ctrl_len = hdr.ctrl_len as usize;
+    let rdma_len = hdr.rdma_bytes as usize;
+    let need = 32usize
+        .checked_add(ctrl_len)
+        .and_then(|v| v.checked_add(rdma_len))
+        .context("RLXDRAF1 request length overflow")?;
+    anyhow::ensure!(
+        buf.len() == need,
+        "RLXDRAF1 packed request size mismatch: expected {need}, got {}",
+        buf.len()
+    );
+    let ctrl = &buf[32..32 + ctrl_len];
+    let rdma_payload = &buf[32 + ctrl_len..];
+    Ok((hdr, ctrl, rdma_payload))
+}
+
+fn pack_draf_reply_bytes(rep: &DrafRpcReply, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + body.len());
+    out.extend_from_slice(&rep.encode());
+    out.extend_from_slice(body);
+    out
+}
+
+fn unpack_draf_reply_bytes(buf: &[u8], op: u8) -> Result<(DrafRpcReply, Vec<u32>)> {
+    anyhow::ensure!(
+        buf.len() >= 24,
+        "RLXDRAF1 reply truncated: {} bytes",
+        buf.len()
+    );
+    let mut rep_arr = [0u8; 24];
+    rep_arr.copy_from_slice(&buf[..24]);
+    let rep = DrafRpcReply::decode(&rep_arr);
+    if rep.status != 0 {
+        let err_len = (rep.count as usize).min(buf.len() - 24);
+        let msg = String::from_utf8_lossy(&buf[24..24 + err_len]);
+        bail!("RLXDRAF1 remote op={op} failed (status={}): {msg}", rep.status);
+    }
+    let tok_count = rep.count as usize;
+    let tok_bytes_len = tok_count.saturating_mul(4);
+    anyhow::ensure!(
+        buf.len() >= 24 + tok_bytes_len,
+        "RLXDRAF1 truncated token reply: need {}, got {}",
+        24 + tok_bytes_len,
+        buf.len()
+    );
+    let mut tokens = Vec::with_capacity(tok_count);
+    for ch in buf[24..24 + tok_bytes_len].chunks_exact(4) {
+        tokens.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+    }
+    Ok((rep, tokens))
+}
+
+fn aqc_sidecar_q_from_env() -> u32 {
+    std::env::var("RLX_AQC_ROCE_SIDECAR_Q")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_SIDECAR_Q)
+}
+
+fn aqc_keep_l0_ns_from_env() -> u64 {
+    std::env::var("RLX_AQC_ROCE_KEEP_L0_NS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_KEEP_L0_NS)
+}
+
+fn resolve_linux_aqc_dev(cfg: &RdmaConfig) -> Result<String> {
+    if let Some(d) = cfg.devices.first().filter(|s| !s.trim().is_empty()) {
+        Ok(d.trim().to_owned())
+    } else {
+        discover_linux_rocev2_dev().map_err(|e| anyhow::anyhow!("{e}"))
+    }
+}
+
+fn build_local_linux_aqc(cfg: &RdmaConfig) -> Result<(IbvRocePeer, String, AqcHandshakeCoords)> {
+    let dev_name = resolve_linux_aqc_dev(cfg)?;
+    let (netdev, mac) =
+        discover_linux_netdev_and_mac(&dev_name).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let gid_idx = if cfg.explicit_gid && !cfg.gid_indices.is_empty() {
+        cfg.gid_indices[0] as i32
+    } else {
+        -1
+    };
+    let peer = IbvRocePeer::open(&dev_name, gid_idx, cfg.mtu as i32)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let info = peer.info().clone();
+    let ip6 = gid_hex_to_ipv6(&info.gid_hex).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let coords = AqcHandshakeCoords {
+        platform: "linux".to_owned(),
+        mac,
+        ip6,
+        gid_hex: info.gid_hex,
+        qpn: info.qpn,
+        psn: info.psn,
+        rkey: info.rkey,
+        vaddr: info.vaddr,
+        mtu: cfg.mtu,
+        device: dev_name,
+    };
+    Ok((peer, netdev, coords))
+}
+
+fn build_local_mac_aqc(cfg: &RdmaConfig) -> Result<AqcHandshakeCoords> {
+    let local = discover_macos_coords(None).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (qpn, psn) = next_aqc_qpn_psn();
+    Ok(AqcHandshakeCoords {
+        platform: "macos".to_owned(),
+        mac: local.mac,
+        ip6: local.ip6_ll,
+        gid_hex: local.gid_hex,
+        qpn,
+        psn,
+        rkey: 0,
+        vaddr: 0,
+        mtu: cfg.mtu,
+        device: local.iface,
+    })
+}
+
+fn open_mac_aqc_link(local: &AqcHandshakeCoords, remote: &AqcHandshakeCoords) -> Result<AqcRoceLink> {
+    let client = AqcRoceClient::open(&AqcOpenParams {
+        sidecar_q: aqc_sidecar_q_from_env(),
+        src_mac: local.mac.clone(),
+        dst_mac: remote.mac.clone(),
+        local_ip6: local.ip6.clone(),
+        peer_ip6: remote.ip6.clone(),
+        local_qpn: local.qpn,
+        local_psn: local.psn,
+        remote_qpn: remote.qpn,
+        remote_psn: remote.psn,
+        remote_rkey: remote.rkey,
+        remote_vaddr: remote.vaddr,
+        keep_l0_ns: aqc_keep_l0_ns_from_env(),
+        mtu: local.mtu,
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(AqcRoceLink::from_mac(client))
+}
+
+struct AqcConnInfo {
+    link: AqcRoceLink,
+    local_dev: String,
+    remote_dev: String,
+}
+
+fn connect_aqc_client(
+    stream: &mut TcpStream,
+    magic: &[u8; 8],
+    op: &str,
+    model: &str,
+    total_bytes: usize,
+    iters: usize,
+    cfg: &RdmaConfig,
+) -> Result<AqcConnInfo> {
+    if cfg!(target_os = "macos") {
+        let local = build_local_mac_aqc(cfg)?;
+        let req = HandshakeReq {
+            op: op.to_owned(),
+            model: model.to_owned(),
+            meta_json: "{}".to_owned(),
+            total_bytes,
+            iters,
+            qps_per_dev: 1,
+            uc_write: false,
+            slot_kb: 4,
+            rails: Vec::new(),
+            backend: "aqc-softroce".to_owned(),
+            aqc: Some(local.clone()),
+        };
+        write_tagged_json(stream, magic, &req.to_json())?;
+        let resp_val = read_tagged_json(stream, magic, None)?;
+        let resp = HandshakeResp::from_json(&resp_val)?;
+        if !resp.ok {
+            bail!("aqc-softroce handshake rejected: {}", resp.error);
+        }
+        let remote = resp
+            .aqc
+            .context("aqc-softroce server response missing aqc coordinates")?;
+        anyhow::ensure!(
+            remote.platform == "linux",
+            "aqc-softroce requires macOS <-> Linux peer (server reported {:?})",
+            remote.platform
+        );
+        // Barrier 1: server finishes Linux ibv_peer_connect(RTS) before Mac opens Ring-1.
+        sync_tcp_ready_client(stream)?;
+        let link = open_mac_aqc_link(&local, &remote)?;
+        // Barrier 2: both endpoints armed.
+        sync_tcp_ready_client(stream)?;
+        Ok(AqcConnInfo {
+            link,
+            local_dev: local.device,
+            remote_dev: remote.device,
+        })
+    } else if cfg!(target_os = "linux") {
+        let (peer, netdev, local) = build_local_linux_aqc(cfg)?;
+        let req = HandshakeReq {
+            op: op.to_owned(),
+            model: model.to_owned(),
+            meta_json: "{}".to_owned(),
+            total_bytes,
+            iters,
+            qps_per_dev: 1,
+            uc_write: false,
+            slot_kb: 4,
+            rails: Vec::new(),
+            backend: "aqc-softroce".to_owned(),
+            aqc: Some(local.clone()),
+        };
+        write_tagged_json(stream, magic, &req.to_json())?;
+        let resp_val = read_tagged_json(stream, magic, None)?;
+        let resp = HandshakeResp::from_json(&resp_val)?;
+        if !resp.ok {
+            bail!("aqc-softroce handshake rejected: {}", resp.error);
+        }
+        let remote = resp
+            .aqc
+            .context("aqc-softroce server response missing aqc coordinates")?;
+        anyhow::ensure!(
+            remote.platform == "macos",
+            "aqc-softroce requires macOS <-> Linux peer (server reported {:?})",
+            remote.platform
+        );
+        prime_linux_ipv6_ndp(&netdev, &remote.ip6).map_err(|e| anyhow::anyhow!("{e}"))?;
+        peer.connect(remote.qpn, remote.psn, &remote.gid_hex)
+            .map_err(|e| anyhow::anyhow!("ibv_peer_connect: {e}"))?;
+        // Barrier 1: signal Linux RTS ready so macOS server opens Ring-1.
+        sync_tcp_ready_client(stream)?;
+        // Barrier 2: wait for macOS Ring-1 open ready.
+        sync_tcp_ready_client(stream)?;
+        Ok(AqcConnInfo {
+            link: AqcRoceLink::from_linux(peer),
+            local_dev: local.device,
+            remote_dev: remote.device,
+        })
+    } else {
+        bail!("aqc-softroce backend is only supported on macOS and Linux");
+    }
+}
+
+fn send_handshake_err(stream: &mut TcpStream, magic: &[u8; 8], msg: &str) {
+    let err_resp = HandshakeResp {
+        ok: false,
+        error: msg.to_owned(),
+        rails: Vec::new(),
+        backend: "aqc-softroce".to_owned(),
+        aqc: None,
+    };
+    let _ = write_tagged_json(stream, magic, &err_resp.to_json());
+}
+
+fn accept_aqc_server(
+    stream: &mut TcpStream,
+    req: &HandshakeReq,
+    magic: &[u8; 8],
+    cfg: &RdmaConfig,
+) -> Result<AqcConnInfo> {
+    let Some(remote) = req.aqc.as_ref() else {
+        let msg = "client did not provide aqc coordinates";
+        send_handshake_err(stream, magic, msg);
+        bail!("{msg}");
+    };
+    if cfg!(target_os = "macos") {
+        if remote.platform != "linux" {
+            let msg = format!(
+                "aqc-softroce macOS server requires Linux peer (got {:?})",
+                remote.platform
+            );
+            send_handshake_err(stream, magic, &msg);
+            bail!("{msg}");
+        }
+        let local = match build_local_mac_aqc(cfg) {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                send_handshake_err(stream, magic, &msg);
+                return Err(e);
+            }
+        };
+        let resp = HandshakeResp {
+            ok: true,
+            error: String::new(),
+            rails: Vec::new(),
+            backend: "aqc-softroce".to_owned(),
+            aqc: Some(local.clone()),
+        };
+        write_tagged_json(stream, magic, &resp.to_json())?;
+        // Barrier 1: wait for client Linux QP to reach RTS.
+        sync_tcp_ready_server(stream)?;
+        let link = open_mac_aqc_link(&local, remote)?;
+        // Barrier 2: macOS Ring-1 open ready.
+        sync_tcp_ready_server(stream)?;
+        Ok(AqcConnInfo {
+            link,
+            local_dev: local.device,
+            remote_dev: remote.device.clone(),
+        })
+    } else if cfg!(target_os = "linux") {
+        if remote.platform != "macos" {
+            let msg = format!(
+                "aqc-softroce Linux server requires macOS peer (got {:?})",
+                remote.platform
+            );
+            send_handshake_err(stream, magic, &msg);
+            bail!("{msg}");
+        }
+        let (peer, netdev, local) = match build_local_linux_aqc(cfg) {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                send_handshake_err(stream, magic, &msg);
+                return Err(e);
+            }
+        };
+        if let Err(e) = prime_linux_ipv6_ndp(&netdev, &remote.ip6) {
+            send_handshake_err(stream, magic, &e);
+            bail!("{e}");
+        }
+        if let Err(e) = peer.connect(remote.qpn, remote.psn, &remote.gid_hex) {
+            let msg = format!("ibv_peer_connect: {e}");
+            send_handshake_err(stream, magic, &msg);
+            bail!("{msg}");
+        }
+        let resp = HandshakeResp {
+            ok: true,
+            error: String::new(),
+            rails: Vec::new(),
+            backend: "aqc-softroce".to_owned(),
+            aqc: Some(local.clone()),
+        };
+        write_tagged_json(stream, magic, &resp.to_json())?;
+        // Barrier 1: Linux RTS ready before macOS client opens Ring-1.
+        sync_tcp_ready_server(stream)?;
+        // Barrier 2: wait for macOS Ring-1 open ready.
+        sync_tcp_ready_server(stream)?;
+        Ok(AqcConnInfo {
+            link: AqcRoceLink::from_linux(peer),
+            local_dev: local.device,
+            remote_dev: remote.device.clone(),
+        })
+    } else {
+        bail!("aqc-softroce backend is only supported on macOS and Linux");
+    }
+}
+
+enum PersistentClientTransport {
+    Verbs {
+        _lib: Arc<VerbsLib>,
+        eps: Vec<RdmaEndpoint>,
+        peer_rails: Vec<HandshakeRail>,
+        stream: TcpStream,
+        uc_write: bool,
+        slot_bytes: usize,
+        chunk_kb: usize,
+    },
+    Aqc {
+        link: AqcRoceLink,
+        _ctrl_stream: TcpStream,
+        rx_buf: Vec<u8>,
+    },
+    Tcp {
+        stream: TcpStream,
+        rx_buf: Vec<u8>,
+    },
+}
+
 pub struct PersistentRdmaClient {
-    _lib: Arc<VerbsLib>,
-    eps: Vec<RdmaEndpoint>,
-    peer_rails: Vec<HandshakeRail>,
-    stream: TcpStream,
-    uc_write: bool,
-    slot_bytes: usize,
-    chunk_kb: usize,
+    transport: PersistentClientTransport,
     op_count: u64,
 }
 
@@ -3118,6 +3677,50 @@ impl PersistentRdmaClient {
         let mut stream = TcpStream::connect(host_port)
             .with_context(|| format!("connecting persistent RDMA stream to {host_port}"))?;
         stream.set_nodelay(true)?;
+
+        match cfg.backend {
+            RdmaBackend::Tcp => {
+                let req = HandshakeReq {
+                    op: op.to_owned(),
+                    model: model.to_owned(),
+                    meta_json: "{}".to_owned(),
+                    total_bytes: 0,
+                    iters: 1,
+                    qps_per_dev: 1,
+                    uc_write: false,
+                    slot_kb: 4,
+                    rails: Vec::new(),
+                    backend: "tcp".to_owned(),
+                    aqc: None,
+                };
+                write_tagged_json(&mut stream, magic, &req.to_json())?;
+                let resp_val = read_tagged_json(&mut stream, magic, None)?;
+                let resp = HandshakeResp::from_json(&resp_val)?;
+                if !resp.ok {
+                    bail!("TCP persistent handshake rejected: {}", resp.error);
+                }
+                sync_tcp_ready_client(&mut stream)?;
+                return Ok(Self {
+                    transport: PersistentClientTransport::Tcp {
+                        stream,
+                        rx_buf: Vec::new(),
+                    },
+                    op_count: 0,
+                });
+            }
+            RdmaBackend::AqcSoftRoce => {
+                let conn = connect_aqc_client(&mut stream, magic, op, model, 0, 1, cfg)?;
+                return Ok(Self {
+                    transport: PersistentClientTransport::Aqc {
+                        link: conn.link,
+                        _ctrl_stream: stream,
+                        rx_buf: Vec::new(),
+                    },
+                    op_count: 0,
+                });
+            }
+            RdmaBackend::Auto | RdmaBackend::Verbs => {}
+        }
 
         let uc_write = cfg.qp_mode == RdmaQpMode::Rc || UcTransportMode::from_env().resolve_uc_write();
         let slot_kb = env_uc_slot_kb();
@@ -3142,6 +3745,8 @@ impl PersistentRdmaClient {
             uc_write,
             slot_kb,
             rails: eps.iter().map(RdmaEndpoint::handshake_info).collect(),
+            backend: cfg.backend.as_str().to_owned(),
+            aqc: None,
         };
         write_tagged_json(&mut stream, magic, &req.to_json())?;
 
@@ -3164,19 +3769,24 @@ impl PersistentRdmaClient {
         sync_tcp_ready_client(&mut stream)?;
 
         Ok(Self {
-            _lib: lib,
-            eps,
-            peer_rails: resp.rails,
-            stream,
-            uc_write,
-            slot_bytes,
-            chunk_kb: cfg.chunk_kb,
+            transport: PersistentClientTransport::Verbs {
+                _lib: lib,
+                eps,
+                peer_rails: resp.rails,
+                stream,
+                uc_write,
+                slot_bytes,
+                chunk_kb: cfg.chunk_kb,
+            },
             op_count: 0,
         })
     }
 
     pub fn rails(&self) -> usize {
-        self.eps.len()
+        match &self.transport {
+            PersistentClientTransport::Verbs { eps, .. } => eps.len(),
+            PersistentClientTransport::Aqc { .. } | PersistentClientTransport::Tcp { .. } => 1,
+        }
     }
 
     pub fn send_push_only(
@@ -3194,31 +3804,64 @@ impl PersistentRdmaClient {
             "meta_json": meta_json,
             "total_bytes": payload.len(),
         });
-        if !self.uc_write {
-            let hdr_frame = encode_len_json_frame(&hdr)?;
-            if hdr_frame.len() > self.slot_bytes {
-                bail!(
-                    "RLXRDMA2 push header {} bytes exceeds slot_bytes {}",
-                    hdr_frame.len(),
-                    self.slot_bytes
-                );
+        match &mut self.transport {
+            PersistentClientTransport::Aqc { link, .. } => {
+                let hdr_bytes = serde_json::to_vec(&hdr)?;
+                link.send_frame(1, &hdr_bytes)
+                    .map_err(|e| anyhow::anyhow!("aqc send push hdr: {e}"))?;
+                let t0 = Instant::now();
+                if link.is_mac() {
+                    link.send_frame(2, payload)
+                        .map_err(|e| anyhow::anyhow!("aqc send push payload: {e}"))?;
+                } else {
+                    link.send_bulk_stream(2, payload)
+                        .map_err(|e| anyhow::anyhow!("aqc send_bulk_stream push payload: {e}"))?;
+                }
+                Ok((reused, t0.elapsed().as_secs_f64() * 1e3))
             }
-            rdma_post_ctrl_send_buf0(&mut self.eps[0], &hdr_frame, self.op_count)?;
-        } else {
-            write_len_json(&mut self.stream, &hdr)?;
-        }
+            PersistentClientTransport::Tcp { stream, .. } => {
+                write_len_json(stream, &hdr)?;
+                let t0 = Instant::now();
+                stream.write_all(payload)?;
+                stream.flush()?;
+                Ok((reused, t0.elapsed().as_secs_f64() * 1e3))
+            }
+            PersistentClientTransport::Verbs {
+                eps,
+                peer_rails,
+                stream,
+                uc_write,
+                slot_bytes,
+                chunk_kb,
+                ..
+            } => {
+                if !*uc_write {
+                    let hdr_frame = encode_len_json_frame(&hdr)?;
+                    if hdr_frame.len() > *slot_bytes {
+                        bail!(
+                            "RLXRDMA2 push header {} bytes exceeds slot_bytes {}",
+                            hdr_frame.len(),
+                            *slot_bytes
+                        );
+                    }
+                    rdma_post_ctrl_send_buf0(&mut eps[0], &hdr_frame, self.op_count)?;
+                } else {
+                    write_len_json(stream, &hdr)?;
+                }
 
-        let t0 = Instant::now();
-        transfer_client_stripes(
-            &mut self.eps,
-            &self.peer_rails,
-            payload,
-            self.chunk_kb,
-            self.uc_write,
-            self.slot_bytes,
-        )?;
-        let transfer_ms = t0.elapsed().as_secs_f64() * 1e3;
-        Ok((reused, transfer_ms))
+                let t0 = Instant::now();
+                transfer_client_stripes(
+                    eps,
+                    peer_rails,
+                    payload,
+                    *chunk_kb,
+                    *uc_write,
+                    *slot_bytes,
+                )?;
+                let transfer_ms = t0.elapsed().as_secs_f64() * 1e3;
+                Ok((reused, transfer_ms))
+            }
+        }
     }
 
     pub fn recv_push_receipt(
@@ -3226,12 +3869,30 @@ impl PersistentRdmaClient {
         reused: bool,
         transfer_ms: f64,
     ) -> Result<RdmaPushReceipt> {
-        let rval = if !self.uc_write {
-            let raw = rdma_poll_ack_slot_reply(&mut self.eps[0], 4, "RLXRDMA2")?;
-            decode_len_json_frame(&raw)?
-        } else {
-            read_len_json_opt(&mut self.stream)?
-                .context("EOF waiting for persistent RDMA push receipt")?
+        let rval = match &mut self.transport {
+            PersistentClientTransport::Aqc { link, rx_buf, .. } => {
+                link.recv_frame(rx_buf, 1024 * 1024, 30_000)
+                    .map_err(|e| anyhow::anyhow!("aqc recv push receipt: {e}"))?;
+                serde_json::from_slice(rx_buf)?
+            }
+            PersistentClientTransport::Tcp { stream, .. } => {
+                read_len_json_opt(stream)?
+                    .context("EOF waiting for TCP push receipt")?
+            }
+            PersistentClientTransport::Verbs {
+                eps,
+                stream,
+                uc_write,
+                ..
+            } => {
+                if !*uc_write {
+                    let raw = rdma_poll_ack_slot_reply(&mut eps[0], 4, "RLXRDMA2")?;
+                    decode_len_json_frame(&raw)?
+                } else {
+                    read_len_json_opt(stream)?
+                        .context("EOF waiting for persistent RDMA push receipt")?
+                }
+            }
         };
         let mut receipt = RdmaPushReceipt::from_json(&rval);
         if receipt.transfer_ms <= 0.0 {
@@ -3262,8 +3923,66 @@ impl PersistentRdmaClient {
         small_ctrl: &[u8],
         rdma_payload: &[u8],
     ) -> Result<(DrafRpcReply, Vec<u32>, f64)> {
-        if !self.uc_write {
-            return self.send_draf_rpc_uc_inband(
+        self.op_count += 1;
+        match &mut self.transport {
+            PersistentClientTransport::Aqc { link, rx_buf, .. } => {
+                let packed = pack_draf_req_bytes(op, flags, arg0, arg1, arg2, small_ctrl, rdma_payload)?;
+                let t0 = Instant::now();
+                link.send_frame(1, &packed)
+                    .map_err(|e| anyhow::anyhow!("aqc RLXDRAF1 send op={op}: {e}"))?;
+                let rdma_us = if rdma_payload.is_empty() {
+                    0.0
+                } else {
+                    t0.elapsed().as_secs_f64() * 1e6
+                };
+                if op == DRAF_OP_CLOSE {
+                    return Ok((DrafRpcReply::default_ok(), Vec::new(), 0.0));
+                }
+                link.recv_frame(rx_buf, 16 * 1024 * 1024, 30_000)
+                    .map_err(|e| anyhow::anyhow!("aqc RLXDRAF1 recv reply op={op}: {e}"))?;
+                let (rep, tokens) = unpack_draf_reply_bytes(rx_buf, op)?;
+                return Ok((rep, tokens, rdma_us));
+            }
+            PersistentClientTransport::Tcp { stream, rx_buf } => {
+                let packed = pack_draf_req_bytes(op, flags, arg0, arg1, arg2, small_ctrl, rdma_payload)?;
+                let t0 = Instant::now();
+                tcp_write_frame(stream, 1, &packed)?;
+                let rdma_us = if rdma_payload.is_empty() {
+                    0.0
+                } else {
+                    t0.elapsed().as_secs_f64() * 1e6
+                };
+                if op == DRAF_OP_CLOSE {
+                    return Ok((DrafRpcReply::default_ok(), Vec::new(), 0.0));
+                }
+                tcp_read_frame(stream, rx_buf, 16 * 1024 * 1024)?
+                    .context("EOF waiting for TCP RLXDRAF1 reply")?;
+                let (rep, tokens) = unpack_draf_reply_bytes(rx_buf, op)?;
+                return Ok((rep, tokens, rdma_us));
+            }
+            PersistentClientTransport::Verbs { .. } => {}
+        }
+
+        let op_count = self.op_count;
+        let PersistentClientTransport::Verbs {
+            eps,
+            peer_rails,
+            stream,
+            uc_write,
+            slot_bytes,
+            chunk_kb,
+            ..
+        } = &mut self.transport
+        else {
+            unreachable!();
+        };
+        if !*uc_write {
+            return send_draf_rpc_uc_inband_verbs(
+                eps,
+                peer_rails,
+                *chunk_kb,
+                *slot_bytes,
+                op_count,
                 op,
                 flags,
                 arg0,
@@ -3273,7 +3992,6 @@ impl PersistentRdmaClient {
                 rdma_payload,
             );
         }
-        self.op_count += 1;
         let hdr = DrafRpcHeader {
             op,
             flags,
@@ -3283,28 +4001,28 @@ impl PersistentRdmaClient {
             arg0,
             rdma_bytes: rdma_payload.len() as u64,
         };
-        self.stream.write_all(&hdr.encode())?;
+        stream.write_all(&hdr.encode())?;
         if !small_ctrl.is_empty() {
-            self.stream.write_all(small_ctrl)?;
+            stream.write_all(small_ctrl)?;
         }
-        self.stream.flush()?;
+        stream.flush()?;
 
         let mut rdma_us = 0.0f64;
         if !rdma_payload.is_empty() {
             let t0 = Instant::now();
             transfer_client_stripes(
-                &mut self.eps,
-                &self.peer_rails,
+                eps,
+                peer_rails,
                 rdma_payload,
-                self.chunk_kb,
-                self.uc_write,
-                self.slot_bytes,
+                *chunk_kb,
+                *uc_write,
+                *slot_bytes,
             )?;
             rdma_us = t0.elapsed().as_secs_f64() * 1e6;
         }
 
         let mut rep_buf = [0u8; 24];
-        self.stream
+        stream
             .read_exact(&mut rep_buf)
             .context("reading RLXDRAF1 reply header")?;
         let rep = DrafRpcReply::decode(&rep_buf);
@@ -3312,7 +4030,7 @@ impl PersistentRdmaClient {
             let err_len = (rep.count as usize).min(64 * 1024);
             let mut err_bytes = vec![0u8; err_len];
             if err_len > 0 {
-                let _ = self.stream.read_exact(&mut err_bytes);
+                let _ = stream.read_exact(&mut err_bytes);
             }
             let msg = String::from_utf8_lossy(&err_bytes);
             bail!("RLXDRAF1 remote op={op} failed (status={}): {msg}", rep.status);
@@ -3321,7 +4039,7 @@ impl PersistentRdmaClient {
         let mut tokens = Vec::with_capacity(tok_count);
         if tok_count > 0 {
             let mut raw = vec![0u8; tok_count * 4];
-            self.stream
+            stream
                 .read_exact(&mut raw)
                 .context("reading RLXDRAF1 token payload")?;
             for ch in raw.chunks_exact(4) {
@@ -3330,19 +4048,24 @@ impl PersistentRdmaClient {
         }
         Ok((rep, tokens, rdma_us))
     }
+}
 
-    fn send_draf_rpc_uc_inband(
-        &mut self,
-        op: u8,
-        flags: u8,
-        arg0: u64,
-        arg1: u32,
-        arg2: u32,
-        small_ctrl: &[u8],
-        rdma_payload: &[u8],
-    ) -> Result<(DrafRpcReply, Vec<u32>, f64)> {
-        self.op_count += 1;
-        let inline_ctrl = should_inline_draf_ctrl(small_ctrl.len(), self.slot_bytes);
+#[allow(clippy::too_many_arguments)]
+fn send_draf_rpc_uc_inband_verbs(
+    eps: &mut [RdmaEndpoint],
+    peer_rails: &[HandshakeRail],
+    chunk_kb: usize,
+    slot_bytes: usize,
+    op_count: u64,
+    op: u8,
+    flags: u8,
+    arg0: u64,
+    arg1: u32,
+    arg2: u32,
+    small_ctrl: &[u8],
+    rdma_payload: &[u8],
+) -> Result<(DrafRpcReply, Vec<u32>, f64)> {
+        let inline_ctrl = should_inline_draf_ctrl(small_ctrl.len(), slot_bytes);
         let hdr_flags = if inline_ctrl {
             flags & !DRAF_FLAG_CTRL_IN_PAYLOAD
         } else {
@@ -3368,7 +4091,7 @@ impl PersistentRdmaClient {
         if inline_ctrl && !small_ctrl.is_empty() {
             ctrl_pkt[32..].copy_from_slice(small_ctrl);
         }
-        rdma_post_ctrl_send_buf0(&mut self.eps[0], &ctrl_pkt, self.op_count)?;
+        rdma_post_ctrl_send_buf0(&mut eps[0], &ctrl_pkt, op_count)?;
 
         if op == DRAF_OP_CLOSE {
             return Ok((DrafRpcReply::default_ok(), Vec::new(), 0.0));
@@ -3379,30 +4102,30 @@ impl PersistentRdmaClient {
             let t0 = Instant::now();
             if inline_ctrl {
                 transfer_client_stripes(
-                    &mut self.eps,
-                    &self.peer_rails,
+                    eps,
+                    peer_rails,
                     rdma_payload,
-                    self.chunk_kb,
-                    self.uc_write,
-                    self.slot_bytes,
+                    chunk_kb,
+                    false,
+                    slot_bytes,
                 )?;
             } else {
                 let mut combined = Vec::with_capacity(small_ctrl.len() + rdma_payload.len());
                 combined.extend_from_slice(small_ctrl);
                 combined.extend_from_slice(rdma_payload);
                 transfer_client_stripes(
-                    &mut self.eps,
-                    &self.peer_rails,
+                    eps,
+                    peer_rails,
                     &combined,
-                    self.chunk_kb,
-                    self.uc_write,
-                    self.slot_bytes,
+                    chunk_kb,
+                    false,
+                    slot_bytes,
                 )?;
             }
             rdma_us = t0.elapsed().as_secs_f64() * 1e6;
         }
 
-        let raw = rdma_poll_ack_slot_reply(&mut self.eps[0], 24, "RLXDRAF1")?;
+        let raw = rdma_poll_ack_slot_reply(&mut eps[0], 24, "RLXDRAF1")?;
         let mut rep_hdr = [0u8; 24];
         rep_hdr.copy_from_slice(&raw[..24]);
         let rep = DrafRpcReply::decode(&rep_hdr);
@@ -3424,7 +4147,6 @@ impl PersistentRdmaClient {
             tokens.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
         }
         Ok((rep, tokens, rdma_us))
-    }
 }
 
 pub fn send_snapshot_rdma(
@@ -3553,6 +4275,8 @@ fn setup_server_endpoints_with_magic(
                 ok: false,
                 error: format!("{e:#}"),
                 rails: Vec::new(),
+                backend: "verbs".to_owned(),
+                aqc: None,
             };
             let _ = write_tagged_json(stream, magic, &err_resp.to_json());
             return Err(e);
@@ -3564,6 +4288,8 @@ fn setup_server_endpoints_with_magic(
             ok: false,
             error: msg.clone(),
             rails: Vec::new(),
+            backend: "verbs".to_owned(),
+            aqc: None,
         };
         let _ = write_tagged_json(stream, magic, &err_resp.to_json());
         bail!("{msg}");
@@ -3574,6 +4300,8 @@ fn setup_server_endpoints_with_magic(
                 ok: false,
                 error: format!("{e:#}"),
                 rails: Vec::new(),
+                backend: "verbs".to_owned(),
+                aqc: None,
             };
             let _ = write_tagged_json(stream, magic, &err_resp.to_json());
             return Err(e);
@@ -3584,6 +4312,8 @@ fn setup_server_endpoints_with_magic(
             ok: false,
             error: format!("{e:#}"),
             rails: Vec::new(),
+            backend: "verbs".to_owned(),
+            aqc: None,
         };
         let _ = write_tagged_json(stream, magic, &err_resp.to_json());
         return Err(e);
@@ -3592,23 +4322,56 @@ fn setup_server_endpoints_with_magic(
         ok: true,
         error: String::new(),
         rails: eps.iter().map(RdmaEndpoint::handshake_info).collect(),
+        backend: "verbs".to_owned(),
+        aqc: None,
     };
     write_tagged_json(stream, magic, &resp.to_json())?;
     Ok((lib, eps, slot_bytes))
 }
 
+enum PersistentServerTransport {
+    Verbs {
+        _lib: Arc<VerbsLib>,
+        eps: Vec<RdmaEndpoint>,
+        slot_bytes: usize,
+    },
+    Aqc {
+        link: AqcRoceLink,
+        _local_dev: String,
+    },
+    Tcp {
+        stream: TcpStream,
+    },
+}
+
+fn tcp_peer_disconnected(stream: &TcpStream) -> bool {
+    let mut peek_buf = [0u8; 1];
+    match stream.peek(&mut peek_buf) {
+        Ok(0) => true,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        Ok(_) => false,
+    }
+}
+
 pub struct PersistentRdmaServerSession {
     pub req: HandshakeReq,
-    _lib: Arc<VerbsLib>,
-    eps: Vec<RdmaEndpoint>,
-    pub slot_bytes: usize,
+    transport: PersistentServerTransport,
     recv_buf: Vec<u8>,
 }
 
 impl PersistentRdmaServerSession {
     pub fn rails(&self) -> usize {
-        self.eps.len()
+        match &self.transport {
+            PersistentServerTransport::Verbs { eps, .. } => eps.len(),
+            PersistentServerTransport::Aqc { .. } | PersistentServerTransport::Tcp { .. } => 1,
+        }
     }
+
     pub fn accept(
         stream: &mut TcpStream,
         magic: &[u8; 8],
@@ -3618,41 +4381,100 @@ impl PersistentRdmaServerSession {
         let _ = stream.set_nodelay(true);
         let req_val = read_tagged_json(stream, magic, prefetched_magic)?;
         let req = HandshakeReq::from_json(&req_val)?;
-        let (lib, eps, slot_bytes) = setup_server_endpoints_with_magic(stream, &req, cfg, magic)?;
-        sync_tcp_ready_server(stream)?;
+        let transport = match req.backend.as_str() {
+            "tcp" => {
+                let resp = HandshakeResp {
+                    ok: true,
+                    error: String::new(),
+                    rails: Vec::new(),
+                    backend: "tcp".to_owned(),
+                    aqc: None,
+                };
+                write_tagged_json(stream, magic, &resp.to_json())?;
+                sync_tcp_ready_server(stream)?;
+                PersistentServerTransport::Tcp {
+                    stream: stream
+                        .try_clone()
+                        .context("cloning TCP persistent server control stream")?,
+                }
+            }
+            "aqc-softroce" => {
+                let conn = accept_aqc_server(stream, &req, magic, cfg)?;
+                PersistentServerTransport::Aqc {
+                    link: conn.link,
+                    _local_dev: conn.local_dev,
+                }
+            }
+            _ => {
+                let (lib, eps, slot_bytes) =
+                    setup_server_endpoints_with_magic(stream, &req, cfg, magic)?;
+                sync_tcp_ready_server(stream)?;
+                PersistentServerTransport::Verbs {
+                    _lib: lib,
+                    eps,
+                    slot_bytes,
+                }
+            }
+        };
         Ok(Self {
             req,
-            _lib: lib,
-            eps,
-            slot_bytes,
+            transport,
             recv_buf: Vec::new(),
         })
     }
 
     pub fn recv_push_header(&mut self, stream: &mut TcpStream) -> Result<Option<(String, String, usize)>> {
-        let hdr = if !self.req.uc_write {
-            let _ = stream.set_nonblocking(true);
-            let slot_bytes = self.slot_bytes;
-            let usable_recv_wr = self.eps[0]
-                .max_recv_wr
-                .min(self.eps[0].mr_data_bytes / slot_bytes.max(TB_PACKET));
-            let Some(raw) = rdma_poll_uc_recv_ctrl(
-                &mut self.eps[0],
-                slot_bytes,
-                usable_recv_wr,
-                Some(stream),
-                4,
-                "RLXRDMA2",
-            )?
-            else {
-                return Ok(None);
-            };
-            decode_len_json_frame(&raw)?
-        } else {
-            let Some(h) = read_len_json_opt(stream)? else {
-                return Ok(None);
-            };
-            h
+        const MAX_PERSISTENT_RDMA_BYTES: usize = 2 * 1024 * 1024 * 1024;
+        let hdr = match &mut self.transport {
+            PersistentServerTransport::Aqc { link, .. } => {
+                let _ = stream.set_nonblocking(true);
+                loop {
+                    match link
+                        .try_recv_frame(&mut self.recv_buf, 1024 * 1024, 250)
+                        .map_err(|e| anyhow::anyhow!("aqc recv_push_header: {e}"))?
+                    {
+                        Some(_) => break serde_json::from_slice(&self.recv_buf)?,
+                        None => {
+                            if tcp_peer_disconnected(stream) {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+            PersistentServerTransport::Tcp { .. } => {
+                let Some(h) = read_len_json_opt(stream)? else {
+                    return Ok(None);
+                };
+                h
+            }
+            PersistentServerTransport::Verbs {
+                eps, slot_bytes, ..
+            } => {
+                if !self.req.uc_write {
+                    let _ = stream.set_nonblocking(true);
+                    let usable_recv_wr = eps[0]
+                        .max_recv_wr
+                        .min(eps[0].mr_data_bytes / (*slot_bytes).max(TB_PACKET));
+                    let Some(raw) = rdma_poll_uc_recv_ctrl(
+                        &mut eps[0],
+                        *slot_bytes,
+                        usable_recv_wr,
+                        Some(stream),
+                        4,
+                        "RLXRDMA2",
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    decode_len_json_frame(&raw)?
+                } else {
+                    let Some(h) = read_len_json_opt(stream)? else {
+                        return Ok(None);
+                    };
+                    h
+                }
+            }
         };
         let op = hdr.get("op").and_then(Value::as_str).unwrap_or("push");
         if op == "close" {
@@ -3660,7 +4482,6 @@ impl PersistentRdmaServerSession {
         }
         let model = hdr.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
         let meta_json = hdr.get("meta_json").and_then(Value::as_str).unwrap_or("{}").to_owned();
-const MAX_PERSISTENT_RDMA_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
         let total_bytes_u64 = hdr
             .get("total_bytes")
@@ -3674,12 +4495,22 @@ const MAX_PERSISTENT_RDMA_BYTES: usize = 2 * 1024 * 1024 * 1024;
         Ok(Some((model, meta_json, total_bytes)))
     }
 
-    pub fn send_push_receipt(&self, stream: &mut TcpStream, receipt: &RdmaPushReceipt) -> Result<()> {
-        if !self.req.uc_write {
-            let frame = encode_push_receipt_ack_frame(receipt, ACK_SLOT_BYTES)?;
-            rdma_post_reply_ack_send(&self.eps[0], &frame)
-        } else {
-            write_push_receipt(stream, receipt)
+    pub fn send_push_receipt(&mut self, stream: &mut TcpStream, receipt: &RdmaPushReceipt) -> Result<()> {
+        match &mut self.transport {
+            PersistentServerTransport::Aqc { link, .. } => {
+                let body = serde_json::to_vec(&receipt.to_json())?;
+                link.send_frame(1, &body)
+                    .map_err(|e| anyhow::anyhow!("aqc send_push_receipt: {e}"))
+            }
+            PersistentServerTransport::Tcp { .. } => write_push_receipt(stream, receipt),
+            PersistentServerTransport::Verbs { eps, .. } => {
+                if !self.req.uc_write {
+                    let frame = encode_push_receipt_ack_frame(receipt, ACK_SLOT_BYTES)?;
+                    rdma_post_reply_ack_send(&eps[0], &frame)
+                } else {
+                    write_push_receipt(stream, receipt)
+                }
+            }
         }
     }
 
@@ -3693,14 +4524,117 @@ const MAX_PERSISTENT_RDMA_BYTES: usize = 2 * 1024 * 1024 * 1024;
             self.recv_buf.resize(total_bytes, 0);
         }
         let t0 = Instant::now();
-        transfer_server_stripes_into(
-            &mut self.eps,
-            &mut self.recv_buf[..total_bytes],
-            self.req.uc_write,
-            self.slot_bytes,
-        )?;
+        match &mut self.transport {
+            PersistentServerTransport::Verbs {
+                eps, slot_bytes, ..
+            } => {
+                transfer_server_stripes_into(
+                    eps,
+                    &mut self.recv_buf[..total_bytes],
+                    self.req.uc_write,
+                    *slot_bytes,
+                )?;
+            }
+            PersistentServerTransport::Aqc { link, .. } => {
+                if total_bytes > 0 {
+                    if link.is_mac() {
+                        let (got, _) = link
+                            .recv_bulk_stream_into(&mut self.recv_buf[..total_bytes], 30_000)
+                            .map_err(|e| {
+                                anyhow::anyhow!("aqc recv_bulk_stream_into({total_bytes}): {e}")
+                            })?;
+                        anyhow::ensure!(
+                            got == total_bytes,
+                            "aqc recv_bulk_stream_into short read: expected {total_bytes}, got {got}"
+                        );
+                    } else {
+                        link.recv_frame(&mut self.recv_buf, total_bytes.max(1024), 30_000)
+                            .map_err(|e| anyhow::anyhow!("aqc recv_frame({total_bytes}): {e}"))?;
+                        anyhow::ensure!(
+                            self.recv_buf.len() == total_bytes,
+                            "aqc recv_frame length mismatch: expected {total_bytes}, got {}",
+                            self.recv_buf.len()
+                        );
+                    }
+                }
+            }
+            PersistentServerTransport::Tcp { stream } => {
+                if total_bytes > 0 {
+                    stream
+                        .read_exact(&mut self.recv_buf[..total_bytes])
+                        .context("reading TCP push payload")?;
+                }
+            }
+        }
         let transfer_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok((&self.recv_buf[..total_bytes], transfer_ms))
+    }
+
+    fn verbs_ring_caps(&self) -> Result<(usize, usize)> {
+        let PersistentServerTransport::Verbs {
+            eps, slot_bytes, ..
+        } = &self.transport
+        else {
+            bail!("verbs_ring_caps called on non-Verbs session");
+        };
+        let usable_recv_wr = eps[0]
+            .max_recv_wr
+            .min(eps[0].mr_data_bytes / (*slot_bytes).max(TB_PACKET));
+        Ok((*slot_bytes, usable_recv_wr))
+    }
+
+    fn poll_verbs_ctrl(
+        &mut self,
+        stream: &mut TcpStream,
+        slot_bytes: usize,
+        usable_recv_wr: usize,
+        min_bytes: usize,
+        tag: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let PersistentServerTransport::Verbs { eps, .. } = &mut self.transport else {
+            bail!("poll_verbs_ctrl called on non-Verbs session");
+        };
+        rdma_poll_uc_recv_ctrl(&mut eps[0], slot_bytes, usable_recv_wr, Some(stream), min_bytes, tag)
+    }
+
+    fn post_verbs_reply(&self, reply_bytes: &[u8]) -> Result<()> {
+        let PersistentServerTransport::Verbs { eps, .. } = &self.transport else {
+            bail!("post_verbs_reply called on non-Verbs session");
+        };
+        rdma_post_reply_ack_send(&eps[0], reply_bytes)
+    }
+}
+
+fn encode_draf_rpc_outcome(
+    outcome: Result<(u64, Vec<u32>, u32, u32)>,
+) -> Vec<u8> {
+    match outcome {
+        Ok((n_past, tokens, inj_us, draft_us)) => {
+            let rep = DrafRpcReply {
+                status: 0,
+                count: tokens.len() as u32,
+                n_past,
+                worker_inject_us: inj_us,
+                worker_draft_us: draft_us,
+            };
+            let mut body = Vec::with_capacity(tokens.len() * 4);
+            for tok in tokens {
+                body.extend_from_slice(&tok.to_le_bytes());
+            }
+            pack_draf_reply_bytes(&rep, &body)
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let msg_bytes = &msg.as_bytes()[..msg.len().min(4096)];
+            let rep = DrafRpcReply {
+                status: 1,
+                count: msg_bytes.len() as u32,
+                n_past: 0,
+                worker_inject_us: 0,
+                worker_draft_us: 0,
+            };
+            pack_draf_reply_bytes(&rep, msg_bytes)
+        }
     }
 }
 
@@ -3714,6 +4648,61 @@ where
     F: FnMut(u8, u8, u64, u32, u32, &[u8], &[u8]) -> Result<(u64, Vec<u32>, u32, u32)>,
 {
     let mut sess = PersistentRdmaServerSession::accept(stream, RLXDRAF1_MAGIC, prefetched_magic, cfg)?;
+    match &mut sess.transport {
+        PersistentServerTransport::Aqc { link, .. } => {
+            let _ = stream.set_nonblocking(true);
+            let mut req_buf = Vec::new();
+            loop {
+                let got = link
+                    .try_recv_frame(&mut req_buf, AQC_MAX_RPC_FRAME_BYTES, 250)
+                    .map_err(|e| anyhow::anyhow!("aqc RLXDRAF1 recv_frame: {e}"))?;
+                if got.is_none() {
+                    if tcp_peer_disconnected(stream) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                let (hdr, ctrl, rdma_payload) = unpack_draf_req_bytes(&req_buf)?;
+                if hdr.op == DRAF_OP_CLOSE {
+                    return Ok(());
+                }
+                let reply_bytes = encode_draf_rpc_outcome(on_rpc(
+                    hdr.op,
+                    hdr.flags & !DRAF_FLAG_CTRL_IN_PAYLOAD,
+                    hdr.arg0,
+                    hdr.arg1,
+                    hdr.arg2,
+                    ctrl,
+                    rdma_payload,
+                ));
+                link.send_frame(1, &reply_bytes)
+                    .map_err(|e| anyhow::anyhow!("aqc RLXDRAF1 send_frame reply: {e}"))?;
+            }
+        }
+        PersistentServerTransport::Tcp { .. } => {
+            let mut req_buf = Vec::new();
+            loop {
+                let Some(_) = tcp_read_frame(stream, &mut req_buf, AQC_MAX_RPC_FRAME_BYTES)? else {
+                    return Ok(());
+                };
+                let (hdr, ctrl, rdma_payload) = unpack_draf_req_bytes(&req_buf)?;
+                if hdr.op == DRAF_OP_CLOSE {
+                    return Ok(());
+                }
+                let reply_bytes = encode_draf_rpc_outcome(on_rpc(
+                    hdr.op,
+                    hdr.flags & !DRAF_FLAG_CTRL_IN_PAYLOAD,
+                    hdr.arg0,
+                    hdr.arg1,
+                    hdr.arg2,
+                    ctrl,
+                    rdma_payload,
+                ));
+                tcp_write_frame(stream, 1, &reply_bytes)?;
+            }
+        }
+        PersistentServerTransport::Verbs { .. } => {}
+    }
     if !sess.req.uc_write {
         return serve_draf_worker_session_uc_inband(stream, &mut sess, on_rpc);
     }
@@ -3796,21 +4785,10 @@ where
     F: FnMut(u8, u8, u64, u32, u32, &[u8], &[u8]) -> Result<(u64, Vec<u32>, u32, u32)>,
 {
     let _ = stream.set_nonblocking(true);
-    let slot_bytes = sess.slot_bytes;
-    let usable_recv_wr = sess.eps[0]
-        .max_recv_wr
-        .min(sess.eps[0].mr_data_bytes / slot_bytes.max(TB_PACKET));
+    let (slot_bytes, usable_recv_wr) = sess.verbs_ring_caps()?;
 
     loop {
-        let Some(raw) = rdma_poll_uc_recv_ctrl(
-            &mut sess.eps[0],
-            slot_bytes,
-            usable_recv_wr,
-            Some(stream),
-            32,
-            "RLXDRAF1",
-        )?
-        else {
+        let Some(raw) = sess.poll_verbs_ctrl(stream, slot_bytes, usable_recv_wr, 32, "RLXDRAF1")? else {
             return Ok(());
         };
 
@@ -3901,7 +4879,7 @@ where
         if reply_bytes.len() > ACK_SLOT_BYTES {
             reply_bytes.truncate(ACK_SLOT_BYTES);
         }
-        rdma_post_reply_ack_send(&sess.eps[0], &reply_bytes)?;
+        sess.post_verbs_reply(&reply_bytes)?;
     }
 }
 
@@ -4002,6 +4980,107 @@ impl RdmaBenchReceipt {
     }
 }
 
+fn measure_64b_pingpong_aqc_server(link: &mut AqcRoceLink, total_rounds: usize) -> Result<()> {
+    let mut buf = Vec::with_capacity(128);
+    for _ in 0..total_rounds {
+        link.recv_frame(&mut buf, 256, 30_000)
+            .map_err(|e| anyhow::anyhow!("aqc 64B ping-pong server recv: {e}"))?;
+        link.send_frame(99, &buf)
+            .map_err(|e| anyhow::anyhow!("aqc 64B ping-pong server send: {e}"))?;
+    }
+    Ok(())
+}
+
+fn measure_64b_pingpong_aqc_client(
+    link: &mut AqcRoceLink,
+    warmup_rounds: usize,
+    timed_rounds: usize,
+) -> Result<(f64, f64)> {
+    let ping = [0xA5u8; 64];
+    let mut pong = Vec::with_capacity(128);
+    let mut rtts_us = Vec::with_capacity(timed_rounds);
+    for round in 0..(warmup_rounds + timed_rounds) {
+        let t0 = Instant::now();
+        link.send_frame(99, &ping)
+            .map_err(|e| anyhow::anyhow!("aqc 64B ping-pong client send: {e}"))?;
+        link.recv_frame(&mut pong, 256, 30_000)
+            .map_err(|e| anyhow::anyhow!("aqc 64B ping-pong client recv: {e}"))?;
+        let rtt_us = t0.elapsed().as_secs_f64() * 1e6;
+        if round >= warmup_rounds {
+            rtts_us.push(rtt_us);
+        }
+    }
+    rtts_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = rtts_us.len().max(1);
+    let p50 = (rtts_us[n / 2] * 1000.0).round() / 1000.0;
+    let p99 = (rtts_us[((n * 99) / 100).min(n - 1)] * 1000.0).round() / 1000.0;
+    Ok((p50, p99))
+}
+
+fn measure_64b_pingpong_tcp_server(stream: &mut TcpStream, total_rounds: usize) -> Result<()> {
+    let mut buf = Vec::with_capacity(128);
+    for _ in 0..total_rounds {
+        tcp_read_frame(stream, &mut buf, 256)?.context("EOF during TCP 64B ping-pong")?;
+        tcp_write_frame(stream, 99, &buf)?;
+    }
+    Ok(())
+}
+
+fn measure_64b_pingpong_tcp_client(
+    stream: &mut TcpStream,
+    warmup_rounds: usize,
+    timed_rounds: usize,
+) -> Result<(f64, f64)> {
+    let ping = [0xA5u8; 64];
+    let mut pong = Vec::with_capacity(128);
+    let mut rtts_us = Vec::with_capacity(timed_rounds);
+    for round in 0..(warmup_rounds + timed_rounds) {
+        let t0 = Instant::now();
+        tcp_write_frame(stream, 99, &ping)?;
+        tcp_read_frame(stream, &mut pong, 256)?.context("EOF waiting for TCP 64B pong")?;
+        let rtt_us = t0.elapsed().as_secs_f64() * 1e6;
+        if round >= warmup_rounds {
+            rtts_us.push(rtt_us);
+        }
+    }
+    rtts_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = rtts_us.len().max(1);
+    let p50 = (rtts_us[n / 2] * 1000.0).round() / 1000.0;
+    let p99 = (rtts_us[((n * 99) / 100).min(n - 1)] * 1000.0).round() / 1000.0;
+    Ok((p50, p99))
+}
+
+fn write_bench_ack(
+    stream: &mut TcpStream,
+    dst: &[u8],
+    elapsed_s: f64,
+    devices: &[String],
+    qp_mode: &str,
+    rails: usize,
+) -> Result<()> {
+    let digest = fnv1a_64(dst);
+    let gbps = if elapsed_s > 0.0 {
+        (dst.len() as f64 * 8.0) / elapsed_s / 1e9
+    } else {
+        0.0
+    };
+    let ack = json!({
+        "ok": true,
+        "fnv1a": digest,
+        "bytes": dst.len(),
+        "transfer_ms": (elapsed_s * 1e3 * 1000.0).round() / 1000.0,
+        "gbps": (gbps * 1000.0).round() / 1000.0,
+        "devices": devices,
+        "qp_mode": qp_mode,
+        "rails": rails,
+    });
+    let body = serde_json::to_vec(&ack)?;
+    stream.write_all(&(body.len() as u32).to_le_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+    Ok(())
+}
+
 fn handle_bench_conn(
     mut stream: TcpStream,
     cfg: &RdmaConfig,
@@ -4010,6 +5089,79 @@ fn handle_bench_conn(
     let _ = stream.set_nodelay(true);
     let req_val = read_magic_value(&mut stream, None)?;
     let req = HandshakeReq::from_json(&req_val)?;
+
+    match req.backend.as_str() {
+        "aqc-softroce" => {
+            let mut conn = accept_aqc_server(&mut stream, &req, RLXRDMA1_MAGIC, cfg)?;
+            measure_64b_pingpong_aqc_server(
+                &mut conn.link,
+                AQC_BENCH_PING_WARMUP + AQC_BENCH_PING_TIMED,
+            )?;
+            let mut dst = vec![0u8; req.total_bytes];
+            let qp_mode = if conn.link.is_mac() {
+                "aqc_mac_rx".to_owned()
+            } else {
+                "aqc_linux_rx".to_owned()
+            };
+            let local_devs = vec![conn.local_dev.clone()];
+            for _iter in 0..req.iters {
+                let t0 = Instant::now();
+                if req.total_bytes > 0 {
+                    if conn.link.is_mac() {
+                        let (got, _) = conn
+                            .link
+                            .recv_bulk_stream_into(&mut dst, 30_000)
+                            .map_err(|e| anyhow::anyhow!("aqc bench recv_bulk_stream_into: {e}"))?;
+                        anyhow::ensure!(
+                            got == req.total_bytes,
+                            "aqc bench short stream: expected {}, got {got}",
+                            req.total_bytes
+                        );
+                    } else {
+                        conn.link
+                            .recv_frame(&mut dst, req.total_bytes.max(1024), 30_000)
+                            .map_err(|e| anyhow::anyhow!("aqc bench recv_frame: {e}"))?;
+                        anyhow::ensure!(
+                            dst.len() == req.total_bytes,
+                            "aqc bench frame length mismatch: expected {}, got {}",
+                            req.total_bytes,
+                            dst.len()
+                        );
+                    }
+                }
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                write_bench_ack(&mut stream, &dst, elapsed_s, &local_devs, &qp_mode, 1)?;
+            }
+            return Ok(());
+        }
+        "tcp" => {
+            let resp = HandshakeResp {
+                ok: true,
+                error: String::new(),
+                rails: Vec::new(),
+                backend: "tcp".to_owned(),
+                aqc: None,
+            };
+            write_magic_value(&mut stream, &resp.to_json())?;
+            sync_tcp_ready_server(&mut stream)?;
+            measure_64b_pingpong_tcp_server(
+                &mut stream,
+                AQC_BENCH_PING_WARMUP + AQC_BENCH_PING_TIMED,
+            )?;
+            let mut dst = vec![0u8; req.total_bytes];
+            for _iter in 0..req.iters {
+                let t0 = Instant::now();
+                if req.total_bytes > 0 {
+                    stream.read_exact(&mut dst)?;
+                }
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                write_bench_ack(&mut stream, &dst, elapsed_s, devices, "tcp", 1)?;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let (_lib, mut eps, slot_bytes) = setup_server_endpoints(&mut stream, &req, cfg)?;
     let mut dst = vec![0u8; req.total_bytes];
     let rails = eps.len();
@@ -4027,26 +5179,7 @@ fn handle_bench_conn(
         let t0 = Instant::now();
         transfer_server_stripes_into(&mut eps, &mut dst, req.uc_write, slot_bytes)?;
         let elapsed_s = t0.elapsed().as_secs_f64();
-        let digest = fnv1a_64(&dst);
-        let gbps = if elapsed_s > 0.0 {
-            (dst.len() as f64 * 8.0) / elapsed_s / 1e9
-        } else {
-            0.0
-        };
-        let ack = json!({
-            "ok": true,
-            "fnv1a": digest,
-            "bytes": dst.len(),
-            "transfer_ms": (elapsed_s * 1e3 * 1000.0).round() / 1000.0,
-            "gbps": (gbps * 1000.0).round() / 1000.0,
-            "devices": devices,
-            "qp_mode": qp_mode,
-            "rails": rails,
-        });
-        let body = serde_json::to_vec(&ack)?;
-        stream.write_all(&(body.len() as u32).to_le_bytes())?;
-        stream.write_all(&body)?;
-        stream.flush()?;
+        write_bench_ack(&mut stream, &dst, elapsed_s, devices, &qp_mode, rails)?;
     }
     Ok(())
 }
@@ -4087,7 +5220,109 @@ pub fn run_rdma_bench_client(
     bench_mb: usize,
     cfg: &RdmaConfig,
 ) -> Result<RdmaBenchReceipt> {
-    let bytes = bench_mb.max(1) * 1024 * 1024;
+    run_rdma_bench_client_bytes(peer_addr, bench_mb.max(1) * 1024 * 1024, cfg)
+}
+
+fn read_bench_ack(
+    stream: &mut TcpStream,
+    iter: usize,
+    expected_bytes: usize,
+    expected_digest: u64,
+) -> Result<(Vec<String>, f64)> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf)?;
+    let ack_len = u32::from_le_bytes(len_buf) as usize;
+    let mut ack_buf = vec![0u8; ack_len];
+    stream.read_exact(&mut ack_buf)?;
+    let ack: Value = serde_json::from_slice(&ack_buf)?;
+    let ack_ok = ack.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let ack_fnv = ack.get("fnv1a").and_then(Value::as_u64).unwrap_or(0);
+    let ack_bytes = ack.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+    if !ack_ok || ack_fnv != expected_digest || ack_bytes != expected_bytes {
+        bail!(
+            "RDMA bench checksum/size mismatch on iter {iter}: expected ({expected_bytes}, 0x{expected_digest:016x}), got ({ack_bytes}, 0x{ack_fnv:016x})"
+        );
+    }
+    let server_devs = ack
+        .get("devices")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let srv_gbps = ack.get("gbps").and_then(Value::as_f64).unwrap_or(0.0);
+    Ok((server_devs, srv_gbps))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bench_receipt(
+    transport: &'static str,
+    devices_client: Vec<String>,
+    devices_server: Vec<String>,
+    qp_mode: String,
+    uc_mode: String,
+    qps_per_dev: usize,
+    slot_kb: usize,
+    chunk_kb: usize,
+    credit_kb: usize,
+    qp_setup_ms: f64,
+    rtt_64b_p50_us: f64,
+    rtt_64b_p99_us: f64,
+    rails: usize,
+    bytes: usize,
+    warmup_iters: usize,
+    timed_iters: usize,
+    mut iters_gbps: Vec<f64>,
+    mut iters_ms: Vec<f64>,
+    mut srv_gbps_list: Vec<f64>,
+) -> RdmaBenchReceipt {
+    let iters_out = iters_gbps.clone();
+    iters_gbps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    iters_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    srv_gbps_list.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_gbps = iters_gbps[iters_gbps.len() / 2];
+    let max_gbps = *iters_gbps.last().unwrap_or(&0.0);
+    let one_way_est_us = ((rtt_64b_p50_us / 2.0) * 1000.0).round() / 1000.0;
+    RdmaBenchReceipt {
+        transport,
+        fallback_count: 0,
+        devices_client,
+        devices_server,
+        qp_mode,
+        uc_mode,
+        qps_per_dev,
+        slot_kb,
+        chunk_kb,
+        credit_kb,
+        persistent_qp: true,
+        qp_setup_ms,
+        rtt_64b_p50_us,
+        rtt_64b_p99_us,
+        one_way_64b_est_p50_us: one_way_est_us,
+        rails,
+        bytes,
+        warmup_iters,
+        timed_iters,
+        checksum_ok: true,
+        iterations_gbps: iters_out,
+        median_gbps,
+        max_gbps,
+        median_gb_s: ((median_gbps / 8.0) * 1000.0).round() / 1000.0,
+        max_gb_s: ((max_gbps / 8.0) * 1000.0).round() / 1000.0,
+        median_ms: iters_ms[iters_ms.len() / 2],
+        server_median_gbps: srv_gbps_list[srv_gbps_list.len() / 2],
+    }
+}
+
+pub fn run_rdma_bench_client_bytes(
+    peer_addr: &str,
+    bench_bytes: usize,
+    cfg: &RdmaConfig,
+) -> Result<RdmaBenchReceipt> {
+    let bytes = bench_bytes.max(64);
     let mut payload = vec![0u8; bytes];
     for (i, b) in payload.iter_mut().enumerate() {
         *b = ((i.wrapping_mul(131)) ^ (i >> 8) ^ 0x5a) as u8;
@@ -4097,6 +5332,166 @@ pub fn run_rdma_bench_client(
     let warmup_iters = 1usize;
     let timed_iters = 5usize;
     let total_iters = warmup_iters + timed_iters;
+
+    match cfg.backend {
+        RdmaBackend::AqcSoftRoce => {
+            let t_setup = Instant::now();
+            let mut stream = TcpStream::connect(peer_addr)
+                .with_context(|| format!("connecting aqc bench client to {peer_addr}"))?;
+            stream.set_nodelay(true)?;
+            let mut conn = connect_aqc_client(
+                &mut stream,
+                RLXRDMA1_MAGIC,
+                "bench",
+                "bench",
+                bytes,
+                total_iters,
+                cfg,
+            )?;
+            let qp_setup_ms = (t_setup.elapsed().as_secs_f64() * 1e3 * 1000.0).round() / 1000.0;
+            let (rtt_p50_us, rtt_p99_us) = measure_64b_pingpong_aqc_client(
+                &mut conn.link,
+                AQC_BENCH_PING_WARMUP,
+                AQC_BENCH_PING_TIMED,
+            )?;
+            let is_mac_tx = conn.link.is_mac();
+            let mut iters_gbps = Vec::with_capacity(timed_iters);
+            let mut iters_ms = Vec::with_capacity(timed_iters);
+            let mut srv_gbps_list = Vec::with_capacity(timed_iters);
+            let mut server_devs = vec![conn.remote_dev.clone()];
+            for iter in 0..total_iters {
+                let t0 = Instant::now();
+                if is_mac_tx {
+                    conn.link
+                        .send_frame(2, &payload)
+                        .map_err(|e| anyhow::anyhow!("aqc bench send_frame: {e}"))?;
+                } else {
+                    conn.link
+                        .send_bulk_stream(2, &payload)
+                        .map_err(|e| anyhow::anyhow!("aqc bench send_bulk_stream: {e}"))?;
+                }
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                let (devs, srv_gbps) =
+                    read_bench_ack(&mut stream, iter, bytes, expected_digest)?;
+                if !devs.is_empty() {
+                    server_devs = devs;
+                }
+                if iter >= warmup_iters {
+                    let gbps = (bytes as f64 * 8.0) / elapsed_s / 1e9;
+                    iters_gbps.push((gbps * 1000.0).round() / 1000.0);
+                    iters_ms.push((elapsed_s * 1000.0 * 1000.0).round() / 1000.0);
+                    srv_gbps_list.push(srv_gbps);
+                }
+            }
+            let receipt = build_bench_receipt(
+                "aqc-softroce",
+                vec![conn.local_dev],
+                server_devs,
+                "aqc-softroce".to_owned(),
+                if is_mac_tx {
+                    "aqc_mac_frame".to_owned()
+                } else {
+                    "aqc_linux_stream".to_owned()
+                },
+                1,
+                cfg.mtu as usize / 1024,
+                cfg.mtu as usize / 1024,
+                0,
+                qp_setup_ms,
+                rtt_p50_us,
+                rtt_p99_us,
+                1,
+                bytes,
+                warmup_iters,
+                timed_iters,
+                iters_gbps,
+                iters_ms,
+                srv_gbps_list,
+            );
+            println!("{}", serde_json::to_string_pretty(&receipt.to_json())?);
+            return Ok(receipt);
+        }
+        RdmaBackend::Tcp => {
+            let t_setup = Instant::now();
+            let mut stream = TcpStream::connect(peer_addr)
+                .with_context(|| format!("connecting TCP bench client to {peer_addr}"))?;
+            stream.set_nodelay(true)?;
+            let req = HandshakeReq {
+                op: "bench".to_owned(),
+                model: "bench".to_owned(),
+                meta_json: "{}".to_owned(),
+                total_bytes: bytes,
+                iters: total_iters,
+                qps_per_dev: 1,
+                uc_write: false,
+                slot_kb: 4,
+                rails: Vec::new(),
+                backend: "tcp".to_owned(),
+                aqc: None,
+            };
+            write_magic_value(&mut stream, &req.to_json())?;
+            let resp_val = read_magic_value(&mut stream, None)?;
+            let resp = HandshakeResp::from_json(&resp_val)?;
+            if !resp.ok {
+                bail!("TCP bench server rejected handshake: {}", resp.error);
+            }
+            sync_tcp_ready_client(&mut stream)?;
+            let qp_setup_ms = (t_setup.elapsed().as_secs_f64() * 1e3 * 1000.0).round() / 1000.0;
+            let (rtt_p50_us, rtt_p99_us) = measure_64b_pingpong_tcp_client(
+                &mut stream,
+                AQC_BENCH_PING_WARMUP,
+                AQC_BENCH_PING_TIMED,
+            )?;
+            let mut iters_gbps = Vec::with_capacity(timed_iters);
+            let mut iters_ms = Vec::with_capacity(timed_iters);
+            let mut srv_gbps_list = Vec::with_capacity(timed_iters);
+            let mut server_devs = Vec::new();
+            for iter in 0..total_iters {
+                let t0 = Instant::now();
+                stream.write_all(&payload)?;
+                stream.flush()?;
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                let (devs, srv_gbps) =
+                    read_bench_ack(&mut stream, iter, bytes, expected_digest)?;
+                server_devs = devs;
+                if iter >= warmup_iters {
+                    let gbps = (bytes as f64 * 8.0) / elapsed_s / 1e9;
+                    iters_gbps.push((gbps * 1000.0).round() / 1000.0);
+                    iters_ms.push((elapsed_s * 1000.0 * 1000.0).round() / 1000.0);
+                    srv_gbps_list.push(srv_gbps);
+                }
+            }
+            let receipt = build_bench_receipt(
+                "tcp",
+                if cfg.devices.is_empty() {
+                    vec!["tcp".to_owned()]
+                } else {
+                    cfg.devices.clone()
+                },
+                server_devs,
+                "tcp".to_owned(),
+                "tcp".to_owned(),
+                1,
+                0,
+                cfg.chunk_kb,
+                0,
+                qp_setup_ms,
+                rtt_p50_us,
+                rtt_p99_us,
+                1,
+                bytes,
+                warmup_iters,
+                timed_iters,
+                iters_gbps,
+                iters_ms,
+                srv_gbps_list,
+            );
+            println!("{}", serde_json::to_string_pretty(&receipt.to_json())?);
+            return Ok(receipt);
+        }
+        RdmaBackend::Auto | RdmaBackend::Verbs => {}
+    }
+
     let uc_mode_env = UcTransportMode::from_env();
     let uc_write = cfg.qp_mode == RdmaQpMode::Rc || uc_mode_env.resolve_uc_write();
     let slot_kb = env_uc_slot_kb();
@@ -4129,6 +5524,8 @@ pub fn run_rdma_bench_client(
         uc_write,
         slot_kb,
         rails: eps.iter().map(RdmaEndpoint::handshake_info).collect(),
+        backend: cfg.backend.as_str().to_owned(),
+        aqc: None,
     };
     write_magic_value(&mut stream, &req.to_json())?;
     let resp_val = read_magic_value(&mut stream, None)?;
@@ -4148,7 +5545,6 @@ pub fn run_rdma_bench_client(
     } else {
         (0.0, 0.0)
     };
-    let one_way_est_us = ((rtt_p50_us / 2.0) * 1000.0).round() / 1000.0;
 
     let resolved_mode = eps
         .first()
@@ -4181,7 +5577,6 @@ pub fn run_rdma_bench_client(
     let mut iters_ms = Vec::with_capacity(timed_iters);
     let mut srv_gbps_list = Vec::with_capacity(timed_iters);
     let mut server_devs = Vec::new();
-    let checksum_ok = true;
 
     for iter in 0..total_iters {
         let t0 = Instant::now();
@@ -4194,32 +5589,8 @@ pub fn run_rdma_bench_client(
             slot_bytes,
         )?;
         let elapsed_s = t0.elapsed().as_secs_f64();
-
-        let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf)?;
-        let ack_len = u32::from_le_bytes(len_buf) as usize;
-        let mut ack_buf = vec![0u8; ack_len];
-        stream.read_exact(&mut ack_buf)?;
-        let ack: Value = serde_json::from_slice(&ack_buf)?;
-        let ack_ok = ack.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        let ack_fnv = ack.get("fnv1a").and_then(Value::as_u64).unwrap_or(0);
-        let ack_bytes = ack.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
-        if !ack_ok || ack_fnv != expected_digest || ack_bytes != bytes {
-            bail!(
-                "RDMA bench checksum/size mismatch on iter {iter}: expected ({bytes}, 0x{expected_digest:016x}), got ({ack_bytes}, 0x{ack_fnv:016x})"
-            );
-        }
-        server_devs = ack
-            .get("devices")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let srv_gbps = ack.get("gbps").and_then(Value::as_f64).unwrap_or(0.0);
+        let (devs, srv_gbps) = read_bench_ack(&mut stream, iter, bytes, expected_digest)?;
+        server_devs = devs;
         if iter >= warmup_iters {
             let gbps = (bytes as f64 * 8.0) / elapsed_s / 1e9;
             iters_gbps.push((gbps * 1000.0).round() / 1000.0);
@@ -4228,49 +5599,31 @@ pub fn run_rdma_bench_client(
         }
     }
 
-    let mut sorted_gbps = iters_gbps.clone();
-    sorted_gbps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut sorted_ms = iters_ms.clone();
-    sorted_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut sorted_srv = srv_gbps_list.clone();
-    sorted_srv.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-    let median_gbps = sorted_gbps[sorted_gbps.len() / 2];
-    let max_gbps = *sorted_gbps.last().unwrap_or(&0.0);
-
-    let receipt = RdmaBenchReceipt {
-        transport: "rdma",
-        fallback_count: 0,
-        devices_client: if cfg.devices.is_empty() {
+    let receipt = build_bench_receipt(
+        "rdma",
+        if cfg.devices.is_empty() {
             vec!["auto".to_owned()]
         } else {
             cfg.devices.clone()
         },
-        devices_server: server_devs,
-        qp_mode: resolved_mode,
-        uc_mode: uc_mode_str.to_owned(),
+        server_devs,
+        resolved_mode,
+        uc_mode_str.to_owned(),
         qps_per_dev,
         slot_kb,
-        chunk_kb: cfg.chunk_kb,
+        cfg.chunk_kb,
         credit_kb,
-        persistent_qp: true,
         qp_setup_ms,
-        rtt_64b_p50_us: rtt_p50_us,
-        rtt_64b_p99_us: rtt_p99_us,
-        one_way_64b_est_p50_us: one_way_est_us,
-        rails: resolved_rails,
+        rtt_p50_us,
+        rtt_p99_us,
+        resolved_rails,
         bytes,
         warmup_iters,
         timed_iters,
-        checksum_ok,
-        iterations_gbps: iters_gbps,
-        median_gbps,
-        max_gbps,
-        median_gb_s: ((median_gbps / 8.0) * 1000.0).round() / 1000.0,
-        max_gb_s: ((max_gbps / 8.0) * 1000.0).round() / 1000.0,
-        median_ms: sorted_ms[sorted_ms.len() / 2],
-        server_median_gbps: sorted_srv[sorted_srv.len() / 2],
-    };
+        iters_gbps,
+        iters_ms,
+        srv_gbps_list,
+    );
     println!("{}", serde_json::to_string_pretty(&receipt.to_json())?);
     Ok(receipt)
 }
@@ -4812,6 +6165,8 @@ mod tests {
             qps_per_dev: 2,
             uc_write: false,
             slot_kb: 4,
+            backend: "auto".to_owned(),
+            aqc: None,
             rails: vec![HandshakeRail {
                 qpn: 2320,
                 lid: 4,
@@ -4843,6 +6198,7 @@ mod tests {
             gid_indices: vec![1],
             require_rdma: true,
             chunk_kb: 64,
+            ..Default::default()
         };
         let err = send_snapshot_rdma("127.0.0.1:1", "m", "{}", b"abc", &cfg);
         assert!(err.is_err());
@@ -4929,5 +6285,72 @@ mod tests {
         assert!(parsed_big.persistent_qp);
         assert!(parsed_big.qp_reused);
         assert!(!parsed_big.error.is_empty());
+    }
+
+    #[test]
+    fn aqc_and_draf_packed_roundtrips() {
+        assert_eq!(RdmaBackend::parse("aqc-softroce").unwrap(), RdmaBackend::AqcSoftRoce);
+        assert_eq!(RdmaBackend::parse("tcp").unwrap(), RdmaBackend::Tcp);
+
+        let coords = AqcHandshakeCoords {
+            platform: "macos".to_owned(),
+            device: "en0".to_owned(),
+            qpn: 0x16601,
+            psn: 0x4001,
+            mac: "a4:fc:14:0c:6e:55".to_owned(),
+            ip6: "fe80::8c:ee81:ea81:c64b".to_owned(),
+            gid_hex: "fe80000000000000008cee81ea81c64b".to_owned(),
+            mtu: 1024,
+        };
+        let req = HandshakeReq {
+            op: "bench".to_owned(),
+            model: "bench".to_owned(),
+            meta_json: "{}".to_owned(),
+            total_bytes: 65536,
+            iters: 6,
+            qps_per_dev: 1,
+            uc_write: false,
+            slot_kb: 4,
+            rails: Vec::new(),
+            backend: "aqc-softroce".to_owned(),
+            aqc: Some(coords.clone()),
+        };
+        let decoded_req = HandshakeReq::from_json(&req.to_json()).unwrap();
+        assert_eq!(decoded_req, req);
+
+        let resp = HandshakeResp {
+            ok: true,
+            error: String::new(),
+            rails: Vec::new(),
+            backend: "aqc-softroce".to_owned(),
+            aqc: Some(coords),
+        };
+        let decoded_resp = HandshakeResp::from_json(&resp.to_json()).unwrap();
+        assert_eq!(decoded_resp, resp);
+
+        let packed_req =
+            pack_draf_req_bytes(DRAF_OP_PROPOSE, DRAF_FLAG_HAS_NOTIFY, 42, 7, 5, b"ctrl", b"pay")
+                .unwrap();
+        let (hdr, ctrl, pay) = unpack_draf_req_bytes(&packed_req).unwrap();
+        assert_eq!(hdr.op, DRAF_OP_PROPOSE);
+        assert_eq!(hdr.arg0, 42);
+        assert_eq!((hdr.arg1, hdr.arg2), (7, 5));
+        assert_eq!(ctrl, b"ctrl");
+        assert_eq!(pay, b"pay");
+
+        let rep = DrafRpcReply {
+            status: 0,
+            count: 2,
+            n_past: 99,
+            worker_inject_us: 120,
+            worker_draft_us: 340,
+        };
+        let mut tok_bytes = Vec::new();
+        tok_bytes.extend_from_slice(&123u32.to_le_bytes());
+        tok_bytes.extend_from_slice(&456u32.to_le_bytes());
+        let packed_rep = pack_draf_reply_bytes(&rep, &tok_bytes);
+        let (dec_rep, dec_toks) = unpack_draf_reply_bytes(&packed_rep, DRAF_OP_PROPOSE).unwrap();
+        assert_eq!(dec_rep, rep);
+        assert_eq!(dec_toks, vec![123, 456]);
     }
 }

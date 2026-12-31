@@ -14,6 +14,7 @@
 //! ```
 
 mod adapters;
+mod aqc_softroce;
 mod load;
 mod push;
 mod rdma;
@@ -83,17 +84,22 @@ Per-engine flags apply to the preceding `--engine` until the next `--engine`:
   --session-push-port PORT
                       Enable direct peer-to-peer session push (POST /v1/internal/session/push)
                       and persistent binary RLXRDMA1/RLXSNAP1/RLXSNAP2 receiver on PORT.
+  --rdma-backend auto|verbs|aqc-softroce|tcp
+                      RDMA transport backend (default auto: verbs).
   --rdma-device CSV   Comma-separated libibverbs/librdma device name(s) (or RLX_RDMA_DEVICE).
   --rdma-qp-type auto|rc|uc
                       RDMA Queue Pair mode (default auto: uc on TB4, rc on RoCEv2).
   --rdma-gid-index CSV
-                      RDMA GID table index (default 1 on macOS, 2 on Linux).
+                      RDMA GID table index (default auto-discover on aqc-softroce, 1/2 on verbs).
+  --rdma-mtu 1024|2048|4096
+                      RoCEv2 payload MTU in bytes for aqc-softroce (default 1024).
   --require-rdma      Fail closed if RDMA push fails; forbid non-RDMA push targets.
   --rdma-bench-server HOST:PORT
                       Start standalone raw RDMA streaming benchmark server (no model needed).
   --rdma-bench-client HOST:PORT
                       Run standalone raw RDMA streaming benchmark client and print JSON.
   --rdma-bench-mb N   MiB transferred per RDMA benchmark iteration (default 256).
+  --rdma-bench-kb N   KiB transferred per RDMA benchmark iteration (overrides --rdma-bench-mb).
   --dflash-worker HOST:PORT
                       Start standalone minimal-activation RLXDRAF1 DFlash2 worker server.
   --tp-world N        Tensor-parallel world size (default 1).
@@ -123,6 +129,7 @@ struct ParsedCli {
     rdma_bench_server: Option<String>,
     rdma_bench_client: Option<String>,
     rdma_bench_mb: usize,
+    rdma_bench_kb: Option<usize>,
     dflash_worker: Option<String>,
     tp: tp::TpConfig,
     tp_allreduce_bench: bool,
@@ -139,6 +146,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
     let mut rdma_bench_server: Option<String> = None;
     let mut rdma_bench_client: Option<String> = None;
     let mut rdma_bench_mb: usize = 256;
+    let mut rdma_bench_kb: Option<usize> = None;
     let mut dflash_worker: Option<String> = None;
     let mut tp_cfg = tp::TpConfig::default();
     let mut tp_allreduce_bench = false;
@@ -491,6 +499,14 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                 }
                 session_push_port = Some(p);
             }
+            "--rdma-backend" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--rdma-backend requires auto|verbs|aqc-softroce|tcp"))?;
+                rdma_cfg.backend = aqc_softroce::RdmaBackend::parse(raw)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
             "--rdma-device" => {
                 i += 1;
                 let raw = args
@@ -513,9 +529,22 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                     .get(i)
                     .ok_or_else(|| anyhow::anyhow!("--rdma-gid-index requires N"))?;
                 rdma_cfg.gid_indices = rdma::parse_gid_csv(raw)?;
+                rdma_cfg.explicit_gid = true;
                 if let Some(&gid) = rdma_cfg.gid_indices.first() {
                     tp_cfg.rdma_gid_index = gid as u32;
                 }
+            }
+            "--rdma-mtu" => {
+                i += 1;
+                let mtu: u32 = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--rdma-mtu requires 1024|2048|4096"))?
+                    .parse()
+                    .context("--rdma-mtu")?;
+                if !matches!(mtu, 1024 | 2048 | 4096) {
+                    bail!("--rdma-mtu must be 1024, 2048, or 4096 (got {mtu})");
+                }
+                rdma_cfg.mtu = mtu;
             }
             "--require-rdma" => {
                 rdma_cfg.require_rdma = true;
@@ -547,6 +576,18 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
                     bail!("--rdma-bench-mb must be >= 1");
                 }
                 rdma_bench_mb = mb;
+            }
+            "--rdma-bench-kb" => {
+                i += 1;
+                let kb: usize = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("--rdma-bench-kb requires N"))?
+                    .parse()
+                    .context("--rdma-bench-kb")?;
+                if kb == 0 {
+                    bail!("--rdma-bench-kb must be >= 1");
+                }
+                rdma_bench_kb = Some(kb);
             }
             "--dflash-worker" => {
                 i += 1;
@@ -647,6 +688,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCli> {
         rdma_bench_server,
         rdma_bench_client,
         rdma_bench_mb,
+        rdma_bench_kb,
         dflash_worker,
         tp: tp_cfg,
         tp_allreduce_bench,
@@ -675,7 +717,11 @@ async fn async_main() -> Result<()> {
         return rdma::run_rdma_bench_server(bind_addr, &cli.rdma);
     }
     if let Some(peer_addr) = cli.rdma_bench_client.as_deref() {
-        let _ = rdma::run_rdma_bench_client(peer_addr, cli.rdma_bench_mb, &cli.rdma)?;
+        let bytes = cli
+            .rdma_bench_kb
+            .map(|kb| kb * 1024)
+            .unwrap_or_else(|| cli.rdma_bench_mb * 1024 * 1024);
+        let _ = rdma::run_rdma_bench_client_bytes(peer_addr, bytes, &cli.rdma)?;
         return Ok(());
     }
     if let Some(bind_addr) = cli.dflash_worker.as_deref() {
