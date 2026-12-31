@@ -215,6 +215,7 @@ fn test_batched_decode_hd256_icb_parity_metal() {
         let mut wr = weights(&c);
         let mut ropts = RunnerOptions::new(Device::Cpu);
         ropts.cap = cap;
+        ropts.scan = Some(rlx_qwen4exp::decode::ScanState::Portable);
         Qwen4ExpRunner::from_source(c.clone(), &mut WeightMapSource(&mut wr), ropts)
             .expect("build hd256 CPU reference")
             .with_ple_rows(Box::new(table(&c)))
@@ -291,6 +292,7 @@ fn test_batched_decode_gdn128_icb_parity_metal() {
         let mut wr = weights(&c);
         let mut ropts = RunnerOptions::new(Device::Cpu);
         ropts.cap = cap;
+        ropts.scan = Some(rlx_qwen4exp::decode::ScanState::Portable);
         Qwen4ExpRunner::from_source(c.clone(), &mut WeightMapSource(&mut wr), ropts)
             .expect("build gdn128 CPU reference")
             .with_ple_rows(Box::new(table(&c)))
@@ -392,6 +394,7 @@ fn run_batched_prefill_parity(
         let mut wr = weights(&c);
         let mut ropts = RunnerOptions::new(Device::Cpu);
         ropts.cap = cap;
+        ropts.scan = Some(rlx_qwen4exp::decode::ScanState::Portable);
         Qwen4ExpRunner::from_source(c.clone(), &mut WeightMapSource(&mut wr), ropts)
             .expect("build CPU reference")
             .with_ple_rows(Box::new(table(&c)))
@@ -472,4 +475,167 @@ fn test_batched_prefill_gdn128_hd256_parity_metal() {
     c.indexer_head_dim = 256;
     c.indexer_budget = 2048;
     run_batched_prefill_parity(c, Device::Metal, false, 96, 1e-3);
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn test_batched_verify_gdn128_hd256_parity_metal() {
+    use rlx_qwen4exp::batched::Qwen4BatchedVerifyRunner;
+
+    let mut c = cfg();
+    c.ssm_state_size = 128;
+    c.ssm_inner_size = 128 * c.ssm_time_step_rank;
+    c.head_dim = 256;
+    c.rope_dim_count = 64;
+    c.rope_dim_sections = vec![16, 16, 0, 0];
+    c.indexer_head_dim = 256;
+    c.indexer_budget = 2048;
+
+    let max_batch = 4usize;
+    let block_k = 4usize;
+    let cap = 64usize;
+    let tap_layers = [1usize, c.num_hidden_layers];
+    let vocab = c.vocab_size;
+    let tol = 1e-3f32;
+
+    let mut w_ver = weights(&c);
+    let mut verifier = Qwen4BatchedVerifyRunner::from_sources(
+        c.clone(),
+        &mut WeightMapSource(&mut w_ver),
+        max_batch,
+        block_k,
+        cap,
+        &tap_layers,
+        false,
+        false,
+        Device::Metal,
+    )
+    .expect("build Qwen4BatchedVerifyRunner")
+    .with_ple_rows(Box::new(table(&c)));
+
+    // Single-sequence Metal verifier as tap + logit oracle.
+    let make_ref_ver = || {
+        let mut wr = weights(&c);
+        Qwen4BatchedVerifyRunner::from_sources(
+            c.clone(),
+            &mut WeightMapSource(&mut wr),
+            1,
+            block_k,
+            cap,
+            &tap_layers,
+            false,
+            false,
+            Device::Metal,
+        )
+        .expect("build single-seq verify oracle")
+        .with_ple_rows(Box::new(table(&c)))
+    };
+
+    // 3 active sequences (leaving slot 3 completely idle) with staggered prompt lengths.
+    let prompts: Vec<(u64, Vec<u32>)> = vec![
+        (10, vec![1, 4, 7, 2, 9]),
+        (20, vec![3, 8, 5]),
+        (30, vec![6, 2, 11, 14, 1, 17, 4]),
+    ];
+
+    let mut ref_cpu: HashMap<u64, Qwen4ExpRunner> = HashMap::new();
+    let mut ref_ver: HashMap<u64, Qwen4BatchedVerifyRunner> = HashMap::new();
+    for (id, p) in &prompts {
+        let mut w_cpu = weights(&c);
+        let mut ropts = RunnerOptions::new(Device::Cpu);
+        ropts.cap = cap;
+        ropts.scan = Some(rlx_qwen4exp::decode::ScanState::Portable);
+        let mut r = Qwen4ExpRunner::from_source(c.clone(), &mut WeightMapSource(&mut w_cpu), ropts)
+            .expect("build CPU ref")
+            .with_ple_rows(Box::new(table(&c)));
+        let _ = r.prefill_logits(p).expect("cpu ref prefill");
+        let snap = r.export_session().expect("export session");
+        verifier
+            .seed_slot_from_snapshot(*id, &snap)
+            .expect("seed batched verify slot");
+        let mut rv = make_ref_ver();
+        rv.seed_slot_from_snapshot(*id, &snap)
+            .expect("seed oracle verify slot");
+        ref_cpu.insert(*id, r);
+        ref_ver.insert(*id, rv);
+    }
+
+    // 3 speculative verify rounds with differing per-slot accepted lengths (`keep`):
+    // round 0: [0, 2, 3], round 1: [2, 0, 1], round 2: [3, 1, 2]
+    let rounds: Vec<Vec<(u64, Vec<u32>, usize)>> = vec![
+        vec![
+            (10, vec![5, 12, 13, 14], 0),
+            (20, vec![9, 10, 11, 12], 2),
+            (30, vec![3, 4, 5, 6], 3),
+        ],
+        vec![
+            (10, vec![15, 16, 17, 18], 2),
+            (20, vec![13, 14, 15], 0),
+            (30, vec![7, 8, 9, 10], 1),
+        ],
+        vec![
+            (10, vec![19, 20, 21, 22], 3),
+            (20, vec![16, 17, 18, 19], 1),
+            (30, vec![11, 12, 13], 2),
+        ],
+    ];
+
+    for (ri, r) in rounds.iter().enumerate() {
+        let items: Vec<(u64, &[u32])> = r
+            .iter()
+            .map(|(id, toks, _)| (*id, toks.as_slice()))
+            .collect();
+        let commits: Vec<(u64, usize)> = r.iter().map(|(id, _, keep)| (*id, *keep)).collect();
+        let got: HashMap<u64, _> = verifier
+            .verify_step_slots(&items)
+            .expect("batched verify step")
+            .into_iter()
+            .collect();
+
+        for (id, toks, keep) in r {
+            let rv = ref_ver.get_mut(id).unwrap();
+            let want_v = rv
+                .verify_step_slots(&[(*id, toks.as_slice())])
+                .expect("oracle verify step")
+                .pop()
+                .unwrap()
+                .1;
+            let gv = &got[id];
+            assert_eq!(gv.real, toks.len());
+            assert_logits_close(
+                &format!("verify_vs_oracle round={ri} seq={id}"),
+                &gv.logits_or_toks,
+                &want_v.logits_or_toks,
+                tol,
+            );
+            let tap_err = gv
+                .taps
+                .iter()
+                .zip(&want_v.taps)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                tap_err <= tol,
+                "verify taps mismatch round={ri} seq={id}: max_abs={tap_err:.3e}"
+            );
+            rv.commit_verify_slots(&[(*id, *keep)])
+                .expect("oracle commit");
+
+            // Check committed prefix logits against sequential CPU decode_logits.
+            let cpu_r = ref_cpu.get_mut(id).unwrap();
+            for t in 0..(*keep + 1) {
+                let cpu_logits = cpu_r.decode_logits(toks[t]).expect("cpu decode");
+                let row = &gv.logits_or_toks[t * vocab..(t + 1) * vocab];
+                assert_logits_close(
+                    &format!("verify_vs_cpu round={ri} seq={id} t={t}"),
+                    row,
+                    &cpu_logits,
+                    tol,
+                );
+            }
+        }
+        verifier
+            .commit_verify_slots(&commits)
+            .expect("batched verify commit");
+    }
 }

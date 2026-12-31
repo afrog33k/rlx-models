@@ -32,12 +32,13 @@ use rlx_runtime::{CompiledGraph, Device};
 
 use crate::attention::KvQuantMode;
 use crate::common::{
-    act, grouped_rms_norm_with, linear, rms_gamma, scalar, sigmoid, unit_rms_norm,
+    OP_CARRIED_CONV1D_RING, OP_GDN_LAZY, act, ensure_qwen4_fused_ops_registered,
+    grouped_rms_norm_with, linear, rms_gamma, scalar, sigmoid, unit_rms_norm,
 };
 use crate::config::{LayerKind, PleHash, Qwen4ExpConfig};
 use crate::decode::{
-    ATTN_MASK_INPUT, DecodeNames, LAST_ROW_INPUT, PAD_MASK_INPUT, ScanState, attn_cache_input,
-    gdn_state_input, ple_state_input,
+    ATTN_MASK_INPUT, DecodeNames, GDN_CONV_RING_SLOTS, GDN_RING_CTRL_INPUT, GDN_SCAN_RING_SLOTS,
+    LAST_ROW_INPUT, PAD_MASK_INPUT, ScanState, attn_cache_input, gdn_state_input, ple_state_input,
 };
 use crate::flow::{EMBED_KEY, ROPE_COS_INPUT, ROPE_SIN_INPUT};
 use crate::gdn::GdnDims;
@@ -97,6 +98,34 @@ pub struct BatchedPrefillLayout {
     /// Per GDN layer `scan_out_idx` (`[batch, nv, state, state]`).
     pub gdn_scan_out_indices: Vec<usize>,
     /// Per PLE layer `padded_conv_out_idx` (`[batch, ple_hist + chunk, hc_dim]`).
+    pub ple_conv_padded_out_indices: Vec<usize>,
+}
+
+/// Output indices (1-based for side outputs; `outputs[0]` is `[1, B*K, vocab]` logits
+/// or `[1, B*K]` argmax token IDs) and per-slot element widths for
+/// [`build_qwen4exp_batched_verify_flow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchedVerifyLayout {
+    pub max_batch: usize,
+    pub block_k: usize,
+    pub cap: usize,
+    pub vocab: usize,
+    pub num_heads: usize,
+    pub kv_w: usize,
+    pub gdn_conv_ring_slots: usize,
+    pub gdn_scan_ring_slots: usize,
+    pub gdn_conv_dim: usize,
+    pub gdn_ring_stride: usize,
+    pub gdn_scan_slot: usize,
+    pub ple_hist: usize,
+    pub hc_dim: usize,
+    pub tap_layers: Vec<usize>,
+    pub tap_width: usize,
+    pub argmax_logits: bool,
+    pub taps_out_index: Option<usize>,
+    /// Per attention layer `(k_out_idx, v_out_idx)` (`[B, K, kv_w]`).
+    pub kv_out_indices: Vec<(usize, usize)>,
+    /// Per PLE layer `padded_conv_out_idx` (`[B, ple_hist + K, hc_dim]`).
     pub ple_conv_padded_out_indices: Vec<usize>,
 }
 
@@ -1218,6 +1247,1153 @@ pub fn build_qwen4exp_batched_prefill_flow(
         built.with_extra_hir_outputs(extra)
     };
     Ok((built, layout))
+}
+
+/// Build a fused batched speculative-verify graph (`B = max_batch`, `seq = block_k`)
+/// using the batched `qwen4_gdn_lazy_ring_fused3` kernel for O(1) per-slot GDN
+/// commit/rollback, 4D `MaskKind::Bias` `[B, nh, K, cap + K]` attention masks,
+/// and optional residual tap capture (`tap_layers`, matching `decode.rs` conventions).
+#[allow(clippy::too_many_arguments)]
+pub fn build_qwen4exp_batched_verify_flow(
+    cfg: &Qwen4ExpConfig,
+    weights: &mut dyn WeightSource,
+    max_batch: usize,
+    block_k: usize,
+    cap: usize,
+    tap_layers: &[usize],
+    host_embed: bool,
+    argmax_logits: bool,
+) -> Result<(BuiltModel, BatchedVerifyLayout)> {
+    cfg.validate()?;
+    if max_batch == 0 {
+        bail!("qwen4exp batched verify: max_batch must be >= 1");
+    }
+    if block_k == 0 || block_k > 8 {
+        bail!("qwen4exp batched verify: block_k={block_k} must be in 1..=8");
+    }
+    if cap == 0 || !cfg.qsa_is_dense(cap + block_k) {
+        bail!(
+            "qwen4exp batched verify: cap={cap} + block_k={block_k} exceeds dense QSA budget ({})",
+            cfg.indexer_budget
+        );
+    }
+    if cfg.with_mtp {
+        bail!("qwen4exp batched verify: MTP is not supported");
+    }
+    for &tl in tap_layers {
+        if tl > cfg.num_hidden_layers {
+            bail!(
+                "qwen4exp batched verify: tap layer {tl} > num_hidden_layers {}",
+                cfg.num_hidden_layers
+            );
+        }
+    }
+
+    ensure_qwen4_fused_ops_registered();
+
+    let f = DType::F32;
+    let total = max_batch * block_k;
+    let bi = max_batch as i64;
+    let ki = block_k as i64;
+    let ti = total as i64;
+    let hidden = cfg.hidden_size;
+    let rope_width = table_width(cfg);
+    let hc = HcDims::from_config(cfg, total);
+    let gdn = GdnDims::from_config(cfg, total);
+    let moe = MoeDims::from_config(cfg, total);
+    let ple = PleDims::from_config(cfg, total);
+    let nh = cfg.num_attention_heads;
+    let nkv = cfg.num_key_value_heads;
+    let hd = cfg.head_dim;
+    let q_dim = nh * hd;
+    let kv_w = nkv * hd;
+    let (nk, nv, n) = (gdn.n_k_heads, gdn.n_v_heads, gdn.state);
+    let (key_dim, value_dim, conv_dim) = (gdn.key_dim(), gdn.value_dim(), gdn.conv_dim());
+    let gdn_conv_ring_slots = GDN_CONV_RING_SLOTS;
+    let gdn_scan_ring_slots = GDN_SCAN_RING_SLOTS;
+    let gdn_ring_stride = 2 * nv * n + nv;
+    let gdn_scan_slot = nv * n * n;
+    let ple_hist = cfg.ple_conv_state_len();
+    let hc_dim = cfg.hc_dim();
+    let tap_layers_vec = tap_layers.to_vec();
+    let tap_width = tap_layers_vec.len() * hidden;
+
+    let mut kv_out_indices = Vec::new();
+    let mut ple_conv_padded_out_indices = Vec::new();
+    let mut next_out_idx = 1usize; // 0 is logits/argmax
+    for i in 0..cfg.num_hidden_layers {
+        if cfg.ple_layer_index(i).is_some() {
+            ple_conv_padded_out_indices.push(next_out_idx);
+            next_out_idx += 1;
+        }
+        if matches!(cfg.layer_kind(i), LayerKind::Indexed) {
+            kv_out_indices.push((next_out_idx, next_out_idx + 1));
+            next_out_idx += 2;
+        }
+    }
+    let taps_out_index = if tap_layers_vec.is_empty() {
+        None
+    } else {
+        Some(next_out_idx)
+    };
+
+    let layout = BatchedVerifyLayout {
+        max_batch,
+        block_k,
+        cap,
+        vocab: cfg.vocab_size,
+        num_heads: nh,
+        kv_w,
+        gdn_conv_ring_slots,
+        gdn_scan_ring_slots,
+        gdn_conv_dim: conv_dim,
+        gdn_ring_stride,
+        gdn_scan_slot,
+        ple_hist,
+        hc_dim,
+        tap_layers: tap_layers_vec.clone(),
+        tap_width,
+        argmax_logits,
+        taps_out_index,
+        kv_out_indices,
+        ple_conv_padded_out_indices,
+    };
+
+    let mut flow = ModelFlow::new("qwen4exp_batched_verify")
+        .with_profile(CompileProfile::llama32_decode())
+        .input("input_ids", Shape::new(&[1, total], f))
+        .input(ROPE_COS_INPUT, Shape::new(&[total, rope_width], f))
+        .input(ROPE_SIN_INPUT, Shape::new(&[total, rope_width], f))
+        .input(PAD_MASK_INPUT, Shape::new(&[max_batch, block_k], f))
+        .input(
+            ATTN_MASK_INPUT,
+            Shape::new(&[max_batch, nh, block_k, cap + block_k], f),
+        )
+        .input(GDN_RING_CTRL_INPUT, Shape::new(&[max_batch * 5], f));
+
+    for idx in 0..cfg.ple_layers.len() {
+        flow = flow.input(
+            ple_embed_input(idx),
+            Shape::new(&[total, cfg.ple_embed_dim()], f),
+        );
+    }
+    for i in 0..cfg.num_hidden_layers {
+        if cfg.ple_layer_index(i).is_some() {
+            flow = flow.input(
+                ple_state_input(i),
+                Shape::new(&[max_batch, ple_hist, hc_dim], f),
+            );
+        }
+        match cfg.layer_kind(i) {
+            LayerKind::Linear => {
+                flow = flow.input(
+                    gdn_state_input(i, "conv"),
+                    Shape::new(&[max_batch, gdn_conv_ring_slots, conv_dim], f),
+                );
+                flow = flow.input(
+                    gdn_state_input(i, "ring"),
+                    Shape::new(&[max_batch, gdn_scan_ring_slots, gdn_ring_stride], f),
+                );
+            }
+            LayerKind::Indexed => {
+                flow = flow.input(attn_cache_input(i, "k"), Shape::new(&[max_batch, cap, kv_w], f));
+                flow = flow.input(attn_cache_input(i, "v"), Shape::new(&[max_batch, cap, kv_w], f));
+            }
+        }
+    }
+    flow = if host_embed {
+        flow.embed_host(EMBED_KEY, hidden)
+    } else {
+        flow.embed(EMBED_KEY)
+    };
+
+    let kinds: Vec<LayerKind> = (0..cfg.num_hidden_layers)
+        .map(|i| cfg.layer_kind(i))
+        .collect();
+    let ple_idx: Vec<Option<usize>> = (0..cfg.num_hidden_layers)
+        .map(|i| cfg.ple_layer_index(i))
+        .collect();
+    let num_hidden_layers = cfg.num_hidden_layers;
+    let n_rot = cfg.rope_dim_count;
+    let rms_eps = cfg.rms_norm_eps;
+    let norm_offset = cfg.rms_norm_offset;
+    let gdn_conv_kernel = cfg.ssm_conv_kernel;
+    let gate_sigmoid = cfg.output_gate_sigmoid;
+    let vocab = cfg.vocab_size;
+
+    let side_out: std::sync::Arc<std::sync::Mutex<Vec<HirNodeId>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let side_sink = std::sync::Arc::clone(&side_out);
+
+    flow = flow.plugin_named("batched_verify", move |emit, prev| {
+        let embed = prev
+            .ok_or_else(|| anyhow!("batched verify flow needs embedding output"))?
+            .hir_id();
+        let cos = emit.flow_input(ROPE_COS_INPUT)?.hir_id();
+        let sin = emit.flow_input(ROPE_SIN_INPUT)?.hir_id();
+        let pad_mask = emit.flow_input(PAD_MASK_INPUT)?.hir_id();
+        let attn_mask = emit.flow_input(ATTN_MASK_INPUT)?.hir_id();
+        let gdn_ctrl = emit.flow_input(GDN_RING_CTRL_INPUT)?.hir_id();
+
+        let mut x = emit_hc_split(emit, embed, hc);
+        let mut captured_taps: Vec<Option<HirNodeId>> = vec![None; tap_layers_vec.len()];
+
+        for (i, kind) in kinds.iter().enumerate() {
+            let prefix = format!("blk.{i}");
+
+            if let Some(pi) = ple_idx[i] {
+                let emb = emit.flow_input(&ple_embed_input(pi))?.hir_id();
+                let st_ple = emit.flow_input(&ple_state_input(i))?.hir_id();
+                let (out, _next_ple, padded_ple) = emit_batched_ple_chunk(
+                    emit, &prefix, x, emb, ple, max_batch, block_k, st_ple, pad_mask,
+                )?;
+                x = out;
+                side_sink.lock().unwrap().push(padded_ple);
+            }
+
+            let gates = emit_hc_mix_with(emit, &format!("{prefix}.hc_attn"), x, hc, true, false)?;
+            for (t_idx, &tl) in tap_layers_vec.iter().enumerate() {
+                if tl == i {
+                    captured_taps[t_idx] = Some(gates.mixed);
+                }
+            }
+
+            let branch = match kind {
+                LayerKind::Linear => {
+                    let x2d = {
+                        let mut gb = HirMut::new(emit.hir());
+                        gb.reshape_(gates.mixed, vec![ti, hidden as i64])
+                    };
+                    let qkv = linear(emit, &format!("{prefix}.attn_qkv.weight"), x2d)?;
+                    let z = linear(emit, &format!("{prefix}.attn_gate.weight"), x2d)?;
+                    let merged_ba_key = format!("{prefix}.ssm_beta_alpha.weight");
+                    let (beta_pre, alpha) = if emit.weights.stored_dtype(&merged_ba_key).is_some() {
+                        let ba = linear(emit, &merged_ba_key, x2d)?;
+                        let mut gb = HirMut::new(emit.hir());
+                        (gb.narrow_(ba, 1, 0, nv), gb.narrow_(ba, 1, nv, nv))
+                    } else {
+                        (
+                            linear(emit, &format!("{prefix}.ssm_beta.weight"), x2d)?,
+                            linear(emit, &format!("{prefix}.ssm_alpha.weight"), x2d)?,
+                        )
+                    };
+                    let ssm_a = emit.load_param(&format!("{prefix}.ssm_a"), false)?;
+                    let dt_bias = emit.load_param(&format!("{prefix}.ssm_dt.bias"), false)?;
+                    let conv_w = emit.load_param(&format!("{prefix}.ssm_conv1d.weight"), false)?;
+
+                    let (gate_g, beta) = {
+                        let mut gb = HirMut::new(emit.hir());
+                        let biased = gb.add(alpha, dt_bias);
+                        let sp = act(&mut gb, Activation::Softplus, biased);
+                        let g = gb.mul(ssm_a, sp);
+                        let bt = sigmoid(&mut gb, beta_pre);
+                        let keep = gb.reshape_(pad_mask, vec![ti, 1]);
+                        let g = gb.mul(g, keep);
+                        let bt = gb.mul(bt, keep);
+                        (
+                            gb.reshape_(g, vec![bi, ki, nv as i64]),
+                            gb.reshape_(bt, vec![bi, ki, nv as i64]),
+                        )
+                    };
+
+                    let conv_ring = emit.flow_input(&gdn_state_input(i, "conv"))?.hir_id();
+                    let gdn_ring = emit.flow_input(&gdn_state_input(i, "ring"))?.hir_id();
+                    let st_scan = emit.synth_param(
+                        &gdn_state_input(i, "scan"),
+                        vec![0.0; max_batch * gdn_scan_slot],
+                        Shape::new(&[max_batch, nv, n, n], f),
+                    );
+
+                    let qkv_b = {
+                        let mut gb = HirMut::new(emit.hir());
+                        gb.reshape_(qkv, vec![bi, ki, conv_dim as i64])
+                    };
+                    let conv_raw = {
+                        let mut conv_attrs = Vec::with_capacity(24);
+                        for v in [
+                            block_k,
+                            conv_dim,
+                            gdn_conv_kernel,
+                            1usize,
+                            0usize,
+                            gdn_conv_ring_slots,
+                        ] {
+                            conv_attrs.extend_from_slice(&(v as u32).to_le_bytes());
+                        }
+                        let mut gb = HirMut::new(emit.hir());
+                        gb.add_node(
+                            Op::Custom {
+                                name: OP_CARRIED_CONV1D_RING.to_string(),
+                                num_inputs: 4,
+                                attrs: conv_attrs,
+                            },
+                            vec![qkv_b, conv_ring, conv_w, gdn_ctrl],
+                            Shape::new(&[max_batch, block_k, conv_dim], f),
+                        )
+                    };
+                    let (q4, k4, v4) = {
+                        let mut gb = HirMut::new(emit.hir());
+                        let silu = gb.silu(conv_raw);
+                        let q_part = gb.narrow_(silu, 2, 0, key_dim);
+                        let k_part = gb.narrow_(silu, 2, key_dim, key_dim);
+                        let v_part = gb.narrow_(silu, 2, 2 * key_dim, value_dim);
+                        (
+                            gb.reshape_(q_part, vec![bi, ki, nk as i64, n as i64]),
+                            gb.reshape_(k_part, vec![bi, ki, nk as i64, n as i64]),
+                            gb.reshape_(v_part, vec![bi, ki, nv as i64, n as i64]),
+                        )
+                    };
+
+                    let q_l2 = batched_l2_norm(emit, &format!("{prefix}.gdn.q_l2"), q4, n, rms_eps);
+                    let k_l2 = batched_l2_norm(emit, &format!("{prefix}.gdn.k_l2"), k4, n, rms_eps);
+                    let (q_rep, k_rep) = {
+                        let mut gb = HirMut::new(emit.hir());
+                        let factor = nv / nk;
+                        (
+                            tile_heads_axis2(&mut gb, q_l2, factor),
+                            tile_heads_axis2(&mut gb, k_l2, factor),
+                        )
+                    };
+
+                    let y_b = {
+                        let mut gdn_attrs = Vec::with_capacity(12);
+                        for v in [n, gdn_conv_ring_slots, gdn_scan_ring_slots] {
+                            gdn_attrs.extend_from_slice(&(v as u32).to_le_bytes());
+                        }
+                        let mut gb = HirMut::new(emit.hir());
+                        gb.add_node(
+                            Op::Custom {
+                                name: OP_GDN_LAZY.to_string(),
+                                num_inputs: 8,
+                                attrs: gdn_attrs,
+                            },
+                            vec![q_rep, k_rep, v4, gate_g, beta, st_scan, gdn_ring, gdn_ctrl],
+                            Shape::new(&[max_batch, block_k, nv, n], f),
+                        )
+                    };
+
+                    let ssm_norm = rms_gamma(emit, &format!("{prefix}.ssm_norm.weight"), n, false)?;
+                    let ssm_zb = emit.synth_zeros(&format!("{prefix}.ssm_norm.zb"), n);
+                    let flat = {
+                        let gate_kind = if gate_sigmoid {
+                            Activation::Sigmoid
+                        } else {
+                            Activation::Silu
+                        };
+                        let mut gb = HirMut::new(emit.hir());
+                        let y_seq = gb.reshape_(y_b, vec![1, ti, nv as i64, n as i64]);
+                        let normed = gb.rms_norm(y_seq, ssm_norm, ssm_zb, rms_eps);
+                        let z4 = gb.reshape_(z, vec![1, ti, nv as i64, n as i64]);
+                        let g = act(&mut gb, gate_kind, z4);
+                        let gated = gb.mul(normed, g);
+                        gb.reshape_(gated, vec![ti, value_dim as i64])
+                    };
+                    let out = linear(emit, &format!("{prefix}.ssm_out.weight"), flat)?;
+                    let mut gb = HirMut::new(emit.hir());
+                    gb.reshape_(out, vec![1, ti, hidden as i64])
+                }
+                LayerKind::Indexed => {
+                    let x2d = {
+                        let mut gb = HirMut::new(emit.hir());
+                        gb.reshape_(gates.mixed, vec![ti, hidden as i64])
+                    };
+                    let q_gate = linear(emit, &format!("{prefix}.attn_q.weight"), x2d)?;
+                    let k_proj = linear(emit, &format!("{prefix}.attn_k.weight"), x2d)?;
+                    let v_proj = linear(emit, &format!("{prefix}.attn_v.weight"), x2d)?;
+
+                    let (q_packed, gate_packed, k_packed, v_packed) = {
+                        let mut gb = HirMut::new(emit.hir());
+                        let qg = gb.reshape_(q_gate, vec![1, ti, nh as i64, 2 * hd as i64]);
+                        let q = gb.narrow_(qg, 3, 0, hd);
+                        let g = gb.narrow_(qg, 3, hd, hd);
+                        (
+                            gb.reshape_(q, vec![1, ti, q_dim as i64]),
+                            gb.reshape_(g, vec![1, ti, q_dim as i64]),
+                            gb.reshape_(k_proj, vec![1, ti, kv_w as i64]),
+                            gb.reshape_(v_proj, vec![1, ti, kv_w as i64]),
+                        )
+                    };
+
+                    let q_normed = batched_per_head_rms(
+                        emit,
+                        &format!("{prefix}.attn_q_norm"),
+                        q_packed,
+                        total,
+                        nh,
+                        hd,
+                        rms_eps,
+                        norm_offset,
+                    )?;
+                    let k_normed = batched_per_head_rms(
+                        emit,
+                        &format!("{prefix}.attn_k_norm"),
+                        k_packed,
+                        total,
+                        nkv,
+                        hd,
+                        rms_eps,
+                        norm_offset,
+                    )?;
+
+                    let st_k = emit.flow_input(&attn_cache_input(i, "k"))?.hir_id();
+                    let st_v = emit.flow_input(&attn_cache_input(i, "v"))?.hir_id();
+
+                    let (y, k_b, v_b) = {
+                        let mut gb = HirMut::new(emit.hir());
+                        let q_rot = gb.rope_n(q_normed, cos, sin, hd, n_rot);
+                        let k_rot = gb.rope_n(k_normed, cos, sin, hd, n_rot);
+                        let q_b = gb.reshape_(q_rot, vec![bi, ki, q_dim as i64]);
+                        let k_b = gb.reshape_(k_rot, vec![bi, ki, kv_w as i64]);
+                        let v_b = gb.reshape_(v_packed, vec![bi, ki, kv_w as i64]);
+                        let k_seq = gb.concat_(vec![st_k, k_b], 1); // [B, cap + K, kv_w]
+                        let v_seq = gb.concat_(vec![st_v, v_b], 1);
+                        let factor = nh / nkv.max(1);
+                        let (k_full, v_full) = if nkv > 1 || factor <= 1 {
+                            (k_seq, v_seq)
+                        } else {
+                            (
+                                repeat_kv_axis2(&mut gb, k_seq, nkv, hd, factor),
+                                repeat_kv_axis2(&mut gb, v_seq, nkv, hd, factor),
+                            )
+                        };
+                        let y_b = gb.add_node(
+                            Op::Attention {
+                                num_heads: nh,
+                                head_dim: hd,
+                                v_head_dim: None,
+                                mask_kind: MaskKind::Bias,
+                                score_scale: None,
+                                attn_logit_softcap: None,
+                            },
+                            vec![q_b, k_full, v_full, attn_mask],
+                            Shape::new(&[max_batch, block_k, q_dim], f),
+                        );
+                        (y_b, k_b, v_b)
+                    };
+
+                    {
+                        let mut sink = side_sink.lock().unwrap();
+                        sink.push(k_b);
+                        sink.push(v_b);
+                    }
+
+                    let gated2d = {
+                        let mut gb = HirMut::new(emit.hir());
+                        let y_seq = gb.reshape_(y, vec![1, ti, q_dim as i64]);
+                        let g = sigmoid(&mut gb, gate_packed);
+                        let gated = gb.mul(y_seq, g);
+                        gb.reshape_(gated, vec![ti, q_dim as i64])
+                    };
+                    let out = linear(emit, &format!("{prefix}.attn_output.weight"), gated2d)?;
+                    let mut gb = HirMut::new(emit.hir());
+                    gb.reshape_(out, vec![1, ti, hidden as i64])
+                }
+            };
+
+            let x_mid = emit_hc_combine_with(emit, branch, x, gates, hc, false);
+
+            let gates = emit_hc_mix_with(emit, &format!("{prefix}.hc_ffn"), x_mid, hc, true, false)?;
+            let branch = emit_moe_with(emit, &prefix, gates.mixed, moe, false)?;
+            x = emit_hc_combine_with(emit, branch, x_mid, gates, hc, false);
+        }
+
+        let gates = emit_hc_mix_with(emit, "output_hc", x, hc, false, false)?;
+        for (t_idx, &tl) in tap_layers_vec.iter().enumerate() {
+            if tl == num_hidden_layers {
+                captured_taps[t_idx] = Some(gates.mixed);
+            }
+        }
+        let x2d = {
+            let mut gb = HirMut::new(emit.hir());
+            gb.reshape_(gates.mixed, vec![ti, hidden as i64])
+        };
+        let logits2d = linear(emit, "output.weight", x2d)?;
+        let out_shape = if argmax_logits {
+            Shape::new(&[1, total], f)
+        } else {
+            Shape::new(&[1, total, vocab], f)
+        };
+        let head = {
+            let mut gb = HirMut::new(emit.hir());
+            if argmax_logits {
+                let top1 = gb.add_node(Op::TopK { k: 1 }, vec![logits2d], Shape::new(&[total, 1], f));
+                gb.reshape_(top1, vec![1, ti])
+            } else {
+                gb.reshape_(logits2d, vec![1, ti, vocab as i64])
+            }
+        };
+        if !tap_layers_vec.is_empty() {
+            let nodes: Vec<HirNodeId> = captured_taps
+                .into_iter()
+                .map(|n| n.expect("validated tap layer"))
+                .collect();
+            let mut gb = HirMut::new(emit.hir());
+            let taps = if nodes.len() == 1 {
+                nodes[0]
+            } else {
+                gb.concat_(nodes, 2)
+            };
+            side_sink.lock().unwrap().push(taps);
+        }
+        Ok(Some(emit.wrap(head, out_shape)))
+    });
+
+    let built = flow.output("logits").build_with(weights, None)?;
+    let extra = side_out.lock().unwrap().split_off(0);
+    let built = if extra.is_empty() {
+        built
+    } else {
+        built.with_extra_hir_outputs(extra)
+    };
+    Ok((built, layout))
+}
+
+/// Output of one slot from [`Qwen4BatchedVerifyRunner::verify_step_slots`].
+#[derive(Debug, Clone)]
+pub struct BatchedVerifyOut {
+    /// Length `real * vocab` when `!argmax_logits`, else `real` token IDs as `f32`.
+    pub logits_or_toks: Vec<f32>,
+    /// Length `real * tap_width` when `tap_layers` is non-empty, else empty.
+    pub taps: Vec<f32>,
+    pub real: usize,
+}
+
+#[derive(Clone)]
+struct VerifySlotState {
+    seq_id: u64,
+    pos: usize,
+    mrope_pos: usize,
+    ngram_history: Vec<u32>,
+    gdn_conv_write: usize,
+    gdn_state_base: usize,
+    gdn_unflushed: usize,
+    pending_toks: Vec<u32>,
+}
+
+/// Fused batched speculative-verify runner (`B = max_batch`, `seq = block_k`)
+/// backed by GPU-resident KV/PLE handles and batched lazy GDN rings.
+pub struct Qwen4BatchedVerifyRunner {
+    cfg: Qwen4ExpConfig,
+    verify: CompiledGraph,
+    layout: BatchedVerifyLayout,
+    names: DecodeNames,
+    embed_host: Option<std::sync::Arc<Vec<f32>>>,
+    ple: Option<Box<dyn PleRowSource + Send>>,
+    ple_modules: Vec<usize>,
+    ple_hashes: Vec<PleHash>,
+    max_ngram: usize,
+    slots: Vec<Option<VerifySlotState>>,
+    ids_buf: Vec<f32>,
+    emb_buf: Vec<f32>,
+    cos_buf: Vec<f32>,
+    sin_buf: Vec<f32>,
+    pad_buf: Vec<f32>,
+    mask_buf: Vec<f32>,
+    ctrl_buf: Vec<f32>,
+    ple_bufs: Vec<Vec<f32>>,
+}
+
+impl Qwen4BatchedVerifyRunner {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_sources(
+        cfg: Qwen4ExpConfig,
+        verify_weights: &mut dyn WeightSource,
+        max_batch: usize,
+        block_k: usize,
+        cap: usize,
+        tap_layers: &[usize],
+        host_embed: bool,
+        argmax_logits: bool,
+        device: Device,
+    ) -> Result<Self> {
+        let (built, layout) = build_qwen4exp_batched_verify_flow(
+            &cfg,
+            verify_weights,
+            max_batch,
+            block_k,
+            cap,
+            tap_layers,
+            host_embed,
+            argmax_logits,
+        )?;
+        let mut verify = compile_built(built, device)?;
+        let names = DecodeNames::new(&cfg);
+        if device != Device::Metal {
+            bail!("qwen4exp batched verify: lazy GDN ring currently requires Device::Metal");
+        }
+        for ai in 0..names.attn.len() {
+            if !verify.bind_gpu_handle_zeroed(&names.attn[ai][0])
+                || !verify.bind_gpu_handle_zeroed(&names.attn[ai][1])
+            {
+                bail!("qwen4exp batched verify: bind_gpu_handle_zeroed failed on attn {ai}");
+            }
+        }
+        for gi in 0..names.gdn.len() {
+            if !verify.bind_gpu_handle_zeroed(&names.gdn[gi][0])
+                || !verify.bind_gpu_handle_zeroed(&names.gdn_ring[gi])
+            {
+                bail!("qwen4exp batched verify: bind_gpu_handle_zeroed failed on gdn {gi}");
+            }
+        }
+        for pi in 0..names.ple.len() {
+            if !verify.bind_gpu_handle_zeroed(&names.ple[pi]) {
+                bail!("qwen4exp batched verify: bind_gpu_handle_zeroed failed on ple {pi}");
+            }
+        }
+        let ple_modules: Vec<usize> = (0..cfg.num_hidden_layers)
+            .filter_map(|l| cfg.ple_layer_index(l))
+            .collect();
+        let ple_hashes: Vec<PleHash> = ple_modules
+            .iter()
+            .map(|&pi| PleHash::derive(&cfg, pi))
+            .collect();
+        let max_ngram = ple_hashes.iter().map(|h| h.ngram_size).max().unwrap_or(1);
+        let total = max_batch * block_k;
+        let rope_w = table_width(&cfg);
+        let ple_bufs = (0..ple_modules.len())
+            .map(|_| vec![0.0f32; total * cfg.ple_embed_dim()])
+            .collect();
+        Ok(Self {
+            embed_host: None,
+            ple: None,
+            ple_modules,
+            ple_hashes,
+            max_ngram,
+            slots: vec![None; max_batch],
+            ids_buf: vec![0.0f32; total],
+            emb_buf: if host_embed {
+                vec![0.0f32; total * cfg.hidden_size]
+            } else {
+                Vec::new()
+            },
+            cos_buf: vec![0.0f32; total * rope_w],
+            sin_buf: vec![0.0f32; total * rope_w],
+            pad_buf: vec![0.0f32; total],
+            mask_buf: vec![-1.0e9f32; max_batch * cfg.num_attention_heads * block_k * (cap + block_k)],
+            ctrl_buf: vec![0.0f32; max_batch * 5],
+            ple_bufs,
+            cfg,
+            verify,
+            layout,
+            names,
+        })
+    }
+
+    pub fn with_embed_host(mut self, embed_host: std::sync::Arc<Vec<f32>>) -> Self {
+        self.embed_host = Some(embed_host);
+        self
+    }
+
+    pub fn with_ple_rows(mut self, rows: Box<dyn PleRowSource + Send>) -> Self {
+        self.ple = Some(rows);
+        self
+    }
+
+    pub fn layout(&self) -> &BatchedVerifyLayout {
+        &self.layout
+    }
+
+    fn find_slot(&self, seq_id: u64) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|st| st.seq_id == seq_id))
+    }
+
+    /// Initialize an empty (or existing) slot directly from zeroed state so
+    /// callers can drive prompt chunks or synthetic verify rounds directly.
+    pub fn reset_slot(&mut self, seq_id: u64) -> Result<usize> {
+        let b = if let Some(existing) = self.find_slot(seq_id) {
+            existing
+        } else {
+            self.slots
+                .iter()
+                .position(Option::is_none)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "qwen4exp batched verify: all {} slots are occupied",
+                        self.layout.max_batch
+                    )
+                })?
+        };
+        let hist = self.cfg.ssm_conv_kernel - 1;
+        let b_max = self.layout.max_batch;
+        let conv_slot = self.layout.gdn_conv_ring_slots * self.layout.gdn_conv_dim;
+        let ring_slot = self.layout.gdn_scan_ring_slots * self.layout.gdn_ring_stride;
+        let scan_slot = self.layout.gdn_scan_slot;
+        let ple_slot = self.layout.ple_hist * self.layout.hc_dim;
+        let attn_slot = self.layout.cap * self.layout.kv_w;
+        let n_attn = self.names.attn.len();
+        let n_gdn = self.names.gdn.len();
+        let n_ple = self.names.ple.len();
+
+        let z_scan = vec![0.0f32; scan_slot];
+        for gi in 0..n_gdn {
+            if !self.verify.set_param_range(
+                &self.names.gdn[gi][1],
+                b * scan_slot * 4,
+                f32_slice_as_bytes(&z_scan),
+            ) {
+                bail!("qwen4exp batched verify: reset_slot failed on gdn scan {gi} slot {b}");
+            }
+        }
+        let mut items: Vec<(&str, usize)> = Vec::with_capacity(n_attn * 2 + n_gdn * 2 + n_ple);
+        for ai in 0..n_attn {
+            items.push((&self.names.attn[ai][0], b_max * attn_slot));
+            items.push((&self.names.attn[ai][1], b_max * attn_slot));
+        }
+        for gi in 0..n_gdn {
+            items.push((&self.names.gdn[gi][0], b_max * conv_slot));
+            items.push((&self.names.gdn_ring[gi], b_max * ring_slot));
+        }
+        for pi in 0..n_ple {
+            items.push((&self.names.ple[pi], b_max * ple_slot));
+        }
+        let ok = self.verify.write_gpu_handles_f32_in_place(
+            &items,
+            &[],
+            &mut |slices: &mut [&mut [f32]]| {
+                let mut idx = 0;
+                for _ in 0..n_attn {
+                    slices[idx][b * attn_slot..(b + 1) * attn_slot].fill(0.0);
+                    idx += 1;
+                    slices[idx][b * attn_slot..(b + 1) * attn_slot].fill(0.0);
+                    idx += 1;
+                }
+                for _ in 0..n_gdn {
+                    slices[idx][b * conv_slot..(b + 1) * conv_slot].fill(0.0);
+                    idx += 1;
+                    slices[idx][b * ring_slot..(b + 1) * ring_slot].fill(0.0);
+                    idx += 1;
+                }
+                for _ in 0..n_ple {
+                    slices[idx][b * ple_slot..(b + 1) * ple_slot].fill(0.0);
+                    idx += 1;
+                }
+            },
+        );
+        if !ok {
+            bail!("qwen4exp batched verify: reset_slot write_gpu_handles failed for slot {b}");
+        }
+        self.slots[b] = Some(VerifySlotState {
+            seq_id,
+            pos: 0,
+            mrope_pos: 0,
+            ngram_history: Vec::new(),
+            gdn_conv_write: hist,
+            gdn_state_base: 0,
+            gdn_unflushed: 0,
+            pending_toks: Vec::new(),
+        });
+        Ok(b)
+    }
+
+    /// Seed a slot from a prefill `SessionSnapshot` (same schema as `Qwen4BatchedRunner::seed_slot`).
+    pub fn seed_slot_from_snapshot(
+        &mut self,
+        seq_id: u64,
+        snap: &rlx_runtime::lm::SessionSnapshot,
+    ) -> Result<usize> {
+        let b = self.reset_slot(seq_id)?;
+        let pos = snap.tokens.len();
+        if pos > self.layout.cap {
+            bail!(
+                "qwen4exp batched verify: snapshot len {pos} exceeds cap {}",
+                self.layout.cap
+            );
+        }
+        let extra = snap
+            .extra
+            .as_ref()
+            .ok_or_else(|| anyhow!("qwen4exp batched verify: snapshot missing extra state"))?;
+        let tensor_map: std::collections::HashMap<&str, &[f32]> = extra
+            .tensors
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        let b_max = self.layout.max_batch;
+        let kv_w = self.layout.kv_w;
+        let kv_span = pos * kv_w;
+        let attn_slot = self.layout.cap * kv_w;
+        let gdn_hist = self.cfg.ssm_conv_kernel - 1;
+        let conv_dim = self.layout.gdn_conv_dim;
+        let conv_slot = self.layout.gdn_conv_ring_slots * conv_dim;
+        let scan_slot = self.layout.gdn_scan_slot;
+        let ple_slot = self.layout.ple_hist * self.layout.hc_dim;
+        let n_attn = self.names.attn.len();
+        let n_gdn = self.names.gdn.len();
+        let n_ple = self.names.ple.len();
+
+        let mut gdn_conv_packed: Vec<Vec<f32>> = Vec::with_capacity(n_gdn);
+        for gi in 0..n_gdn {
+            let conv_key = format!("gdn.{gi}.conv");
+            let scan_key = format!("gdn.{gi}.scan");
+            let linear = tensor_map
+                .get(conv_key.as_str())
+                .copied()
+                .ok_or_else(|| anyhow!("qwen4exp batched verify: missing {conv_key}"))?;
+            let packed = crate::dflash::pack_gdn_conv_to_ring(linear, conv_dim, gdn_hist)
+                .ok_or_else(|| anyhow!("qwen4exp batched verify: invalid {conv_key} len"))?;
+            gdn_conv_packed.push(packed);
+            let scan = tensor_map
+                .get(scan_key.as_str())
+                .copied()
+                .ok_or_else(|| anyhow!("qwen4exp batched verify: missing {scan_key}"))?;
+            if !self.verify.set_param_range(
+                &self.names.gdn[gi][1],
+                b * scan_slot * 4,
+                f32_slice_as_bytes(scan),
+            ) {
+                bail!("qwen4exp batched verify: seed_slot failed on gdn scan {gi} slot {b}");
+            }
+        }
+        let ple_srcs: Vec<&[f32]> = (0..n_ple)
+            .map(|pi| {
+                let key = format!("ple.{pi}.conv");
+                tensor_map
+                    .get(key.as_str())
+                    .copied()
+                    .ok_or_else(|| anyhow!("qwen4exp batched verify: missing {key}"))
+            })
+            .collect::<Result<_>>()?;
+
+        let mut items: Vec<(&str, usize)> = Vec::with_capacity(n_attn * 2 + n_gdn + n_ple);
+        for ai in 0..n_attn {
+            items.push((&self.names.attn[ai][0], b_max * attn_slot));
+            items.push((&self.names.attn[ai][1], b_max * attn_slot));
+        }
+        for gi in 0..n_gdn {
+            items.push((&self.names.gdn[gi][0], b_max * conv_slot));
+        }
+        for pi in 0..n_ple {
+            items.push((&self.names.ple[pi], b_max * ple_slot));
+        }
+        let ok = self.verify.write_gpu_handles_f32_in_place(
+            &items,
+            &[],
+            &mut |slices: &mut [&mut [f32]]| {
+                let mut idx = 0;
+                for ai in 0..n_attn {
+                    let off = b * attn_slot;
+                    slices[idx][off..off + kv_span]
+                        .copy_from_slice(&snap.kv.layers_k[ai][..kv_span]);
+                    idx += 1;
+                    slices[idx][off..off + kv_span]
+                        .copy_from_slice(&snap.kv.layers_v[ai][..kv_span]);
+                    idx += 1;
+                }
+                for packed in &gdn_conv_packed {
+                    let off = b * conv_slot;
+                    slices[idx][off..off + conv_slot].copy_from_slice(packed);
+                    idx += 1;
+                }
+                for src in &ple_srcs {
+                    let off = b * ple_slot;
+                    slices[idx][off..off + ple_slot].copy_from_slice(src);
+                    idx += 1;
+                }
+            },
+        );
+        if !ok {
+            bail!("qwen4exp batched verify: seed_slot write_gpu_handles failed for slot {b}");
+        }
+        let mrope_pos = extra
+            .scalars
+            .iter()
+            .find(|(k, _)| k == "mrope_pos")
+            .map(|(_, v)| *v as usize)
+            .unwrap_or(pos);
+        let ngram_history = extra
+            .u32_vecs
+            .iter()
+            .find(|(k, _)| k == "ple.history")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        self.slots[b] = Some(VerifySlotState {
+            seq_id,
+            pos,
+            mrope_pos,
+            ngram_history,
+            gdn_conv_write: gdn_hist,
+            gdn_state_base: 0,
+            gdn_unflushed: 0,
+            pending_toks: Vec::new(),
+        });
+        Ok(b)
+    }
+
+    /// Run one fused speculative-verify forward over up to `max_batch` active slots.
+    /// Each slot provides `1..=block_k` tokens (`[anchor, draft...]`).
+    /// Call [`Self::commit_verify_slots`] with per-slot `keep` counts before the next round.
+    pub fn verify_step_slots(
+        &mut self,
+        items: &[(u64, &[u32])],
+    ) -> Result<Vec<(u64, BatchedVerifyOut)>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let b_max = self.layout.max_batch;
+        let k_max = self.layout.block_k;
+        let cap = self.layout.cap;
+        let nh = self.layout.num_heads;
+        let kv_len = cap + k_max;
+        let rope_w = table_width(&self.cfg);
+        let hidden = self.cfg.hidden_size;
+        let vocab = self.layout.vocab;
+        let ple_emb_dim = self.cfg.ple_embed_dim();
+        let flush_at = self
+            .layout
+            .gdn_scan_ring_slots
+            .saturating_sub(k_max * 2)
+            .max(1);
+
+        self.ids_buf.fill(0.0);
+        if !self.emb_buf.is_empty() {
+            self.emb_buf.fill(0.0);
+        }
+        self.cos_buf.fill(0.0);
+        self.sin_buf.fill(0.0);
+        self.pad_buf.fill(0.0);
+        self.mask_buf.fill(-1.0e9);
+        for b in 0..b_max {
+            for h in 0..nh {
+                for qi in 0..k_max {
+                    let row = ((b * nh + h) * k_max + qi) * kv_len;
+                    self.mask_buf[row + cap + qi] = 0.0;
+                }
+            }
+            let (st_base, cw) = match &self.slots[b] {
+                Some(st) => (st.gdn_state_base, st.gdn_conv_write),
+                None => (0, self.cfg.ssm_conv_kernel - 1),
+            };
+            self.ctrl_buf[b * 5] = st_base as f32;
+            self.ctrl_buf[b * 5 + 1] = 0.0;
+            self.ctrl_buf[b * 5 + 2] = st_base as f32;
+            self.ctrl_buf[b * 5 + 3] = 0.0;
+            self.ctrl_buf[b * 5 + 4] = cw as f32;
+        }
+        for pb in &mut self.ple_bufs {
+            pb.fill(0.0);
+        }
+
+        let mut active: Vec<(usize, u64, usize, Option<usize>)> = Vec::with_capacity(items.len());
+        let mut seen = vec![false; b_max];
+        for &(seq_id, toks) in items {
+            let b = self
+                .find_slot(seq_id)
+                .ok_or_else(|| anyhow!("qwen4exp batched verify: unknown seq {seq_id}"))?;
+            if seen[b] {
+                bail!("qwen4exp batched verify: duplicate entry for seq {seq_id}");
+            }
+            seen[b] = true;
+            if toks.is_empty() || toks.len() > k_max {
+                bail!(
+                    "qwen4exp batched verify: slot {seq_id} token count {} outside 1..={k_max}",
+                    toks.len()
+                );
+            }
+            let st = self.slots[b].as_ref().expect("slot exists");
+            if st.pos + toks.len() > cap {
+                bail!(
+                    "qwen4exp batched verify: seq {seq_id} pos {} + {} exceeds cap {cap}",
+                    st.pos,
+                    toks.len()
+                );
+            }
+            let real = toks.len();
+            let pos = st.pos;
+            let mpos = st.mrope_pos;
+            let tok_base = b * k_max;
+            for (t, &tok) in toks.iter().enumerate() {
+                self.ids_buf[tok_base + t] = tok as f32;
+                let (c, s) = mrope_row(&self.cfg, text_section_pos(mpos + t), rope_w);
+                let r_off = (tok_base + t) * rope_w;
+                self.cos_buf[r_off..r_off + rope_w].copy_from_slice(&c);
+                self.sin_buf[r_off..r_off + rope_w].copy_from_slice(&s);
+                self.pad_buf[tok_base + t] = 1.0;
+            }
+            if !self.emb_buf.is_empty() {
+                let emb_table = self.embed_host.as_deref().ok_or_else(|| {
+                    anyhow!("qwen4exp batched verify: host_embed enabled without table")
+                })?;
+                let rows = host_embeds_for(Some(emb_table), vocab, hidden, toks)
+                    .expect("table is Some");
+                self.emb_buf[tok_base * hidden..(tok_base + real) * hidden].copy_from_slice(&rows);
+            }
+            for h in 0..nh {
+                for qi in 0..real {
+                    let row = ((b * nh + h) * k_max + qi) * kv_len;
+                    self.mask_buf[row..row + pos].fill(0.0);
+                    self.mask_buf[row + cap..row + cap + qi + 1].fill(0.0);
+                }
+            }
+            if !self.ple_modules.is_empty() {
+                let hd_ple = self.cfg.ple_head_dim;
+                let history = st.ngram_history.clone();
+                let ple_src = self.ple.as_deref_mut().ok_or_else(|| {
+                    anyhow!("qwen4exp batched verify: PLE row source not attached")
+                })?;
+                for (mi, hash) in self.ple_hashes.iter().enumerate() {
+                    let emb = ngram_embeddings_batch(hash, toks, &history, hd_ple, ple_src)?;
+                    let off = tok_base * ple_emb_dim;
+                    self.ple_bufs[mi][off..off + real * ple_emb_dim].copy_from_slice(&emb);
+                }
+            }
+            let replay_start = st.gdn_state_base;
+            let replay_count = st.gdn_unflushed;
+            let write_start = (st.gdn_state_base + st.gdn_unflushed) % self.layout.gdn_scan_ring_slots;
+            let flush = usize::from(st.gdn_unflushed >= flush_at);
+            self.ctrl_buf[b * 5] = replay_start as f32;
+            self.ctrl_buf[b * 5 + 1] = replay_count as f32;
+            self.ctrl_buf[b * 5 + 2] = write_start as f32;
+            self.ctrl_buf[b * 5 + 3] = flush as f32;
+            self.ctrl_buf[b * 5 + 4] = st.gdn_conv_write as f32;
+            let new_base = (flush != 0).then_some(write_start);
+            active.push((b, seq_id, real, new_base));
+            self.slots[b].as_mut().unwrap().pending_toks = toks.to_vec();
+        }
+
+        let ple_names: Vec<String> = (0..self.ple_modules.len())
+            .map(ple_embed_input)
+            .collect();
+        let mut inputs: Vec<(&str, &[f32])> = Vec::with_capacity(6 + ple_names.len());
+        inputs.push(("input_ids", &self.ids_buf));
+        if !self.emb_buf.is_empty() {
+            inputs.push(("inputs_embeds", &self.emb_buf));
+        }
+        inputs.push((ROPE_COS_INPUT, &self.cos_buf));
+        inputs.push((ROPE_SIN_INPUT, &self.sin_buf));
+        inputs.push((PAD_MASK_INPUT, &self.pad_buf));
+        inputs.push((ATTN_MASK_INPUT, &self.mask_buf));
+        inputs.push((GDN_RING_CTRL_INPUT, &self.ctrl_buf));
+        for (mi, name) in ple_names.iter().enumerate() {
+            inputs.push((name.as_str(), &self.ple_bufs[mi]));
+        }
+
+        let want_outs: Vec<usize> = match self.layout.taps_out_index {
+            Some(ti) => vec![0, ti],
+            None => vec![0],
+        };
+        let outs = self.verify.run_read_outputs(&inputs, Some(&want_outs));
+        if outs.len() != want_outs.len() {
+            bail!(
+                "qwen4exp batched verify: expected {} outputs, got {}",
+                want_outs.len(),
+                outs.len()
+            );
+        }
+        let head_out = &outs[0];
+        let taps_out = self.layout.taps_out_index.map(|_| &outs[1]);
+        let row_w = if self.layout.argmax_logits { 1 } else { vocab };
+        let tap_w = self.layout.tap_width;
+
+        let mut results = Vec::with_capacity(active.len());
+        for (b, seq_id, real, new_base) in active {
+            if let Some(nb) = new_base {
+                let st = self.slots[b].as_mut().unwrap();
+                st.gdn_state_base = nb;
+                st.gdn_unflushed = 0;
+            }
+            let h_off = b * k_max * row_w;
+            let logits_or_toks = head_out[h_off..h_off + real * row_w].to_vec();
+            let taps = match taps_out {
+                Some(t) => {
+                    let t_off = b * k_max * tap_w;
+                    t[t_off..t_off + real * tap_w].to_vec()
+                }
+                None => Vec::new(),
+            };
+            results.push((
+                seq_id,
+                BatchedVerifyOut {
+                    logits_or_toks,
+                    taps,
+                    real,
+                },
+            ));
+        }
+        Ok(results)
+    }
+
+    /// Commit `keep + 1` tokens (anchor + `keep` accepted draft tokens) per slot
+    /// from the most recent [`Self::verify_step_slots`] call, copying KV & PLE
+    /// slices device-to-device and advancing each slot's lazy GDN ring cursors.
+    pub fn commit_verify_slots(&mut self, commits: &[(u64, usize)]) -> Result<()> {
+        let k_max = self.layout.block_k;
+        let kv_w = self.layout.kv_w;
+        let attn_slot = self.layout.cap * kv_w;
+        let ple_hist = self.layout.ple_hist;
+        let hc_dim = self.layout.hc_dim;
+        let ple_slot = ple_hist * hc_dim;
+        let keep_hist = self.max_ngram.saturating_sub(1);
+
+        for &(seq_id, keep) in commits {
+            let b = self
+                .find_slot(seq_id)
+                .ok_or_else(|| anyhow!("qwen4exp batched verify: unknown commit seq {seq_id}"))?;
+            let (pos, commit, pending) = {
+                let st = self.slots[b].as_ref().unwrap();
+                let commit = keep + 1;
+                if commit > st.pending_toks.len() {
+                    bail!(
+                        "qwen4exp batched verify: commit={commit} exceeds pending {} for seq {seq_id}",
+                        st.pending_toks.len()
+                    );
+                }
+                (st.pos, commit, st.pending_toks[..commit].to_vec())
+            };
+            for (ai, &(k_out, v_out)) in self.layout.kv_out_indices.iter().enumerate() {
+                let src_off = b * k_max * kv_w;
+                let dst_off = b * attn_slot + pos * kv_w;
+                let len = commit * kv_w;
+                if !self
+                    .verify
+                    .copy_output_to_handle(&self.names.attn[ai][0], k_out, src_off, dst_off, len)
+                    || !self
+                        .verify
+                        .copy_output_to_handle(&self.names.attn[ai][1], v_out, src_off, dst_off, len)
+                {
+                    bail!(
+                        "qwen4exp batched verify: copy_output_to_handle failed on attn {ai} slot {b}"
+                    );
+                }
+            }
+            for (pi, &p_out) in self.layout.ple_conv_padded_out_indices.iter().enumerate() {
+                let src_off = (b * (ple_hist + k_max) + commit) * hc_dim;
+                let dst_off = b * ple_slot;
+                if !self.verify.copy_output_to_handle(
+                    &self.names.ple[pi],
+                    p_out,
+                    src_off,
+                    dst_off,
+                    ple_slot,
+                ) {
+                    bail!(
+                        "qwen4exp batched verify: copy_output_to_handle failed on ple {pi} slot {b}"
+                    );
+                }
+            }
+            let st = self.slots[b].as_mut().unwrap();
+            st.pos += commit;
+            st.mrope_pos += commit;
+            st.gdn_conv_write = (st.gdn_conv_write + commit) % self.layout.gdn_conv_ring_slots;
+            st.gdn_unflushed += commit;
+            if keep_hist > 0 {
+                st.ngram_history.extend_from_slice(&pending);
+                if st.ngram_history.len() > keep_hist {
+                    let drop_n = st.ngram_history.len() - keep_hist;
+                    st.ngram_history.drain(..drop_n);
+                }
+            }
+            st.pending_toks.clear();
+        }
+        Ok(())
+    }
+
+    pub fn release_slot(&mut self, seq_id: u64) {
+        if let Some(b) = self.find_slot(seq_id) {
+            self.slots[b] = None;
+        }
+    }
 }
 
 #[derive(Clone)]

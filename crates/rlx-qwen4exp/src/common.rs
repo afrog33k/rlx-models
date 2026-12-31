@@ -155,11 +155,7 @@ impl OpExtension for Qwen4CustomOpIr {
                 let pad_rows = if (flags & 8) != 0 { hist + seq } else { 0 };
                 Shape::new(&[1, seq + next_rows + pad_rows, channels], DType::F32)
             }
-            Qwen4CustomOpKind::CarriedConv1dRing => {
-                let seq = read_u32_le(attrs, 0).unwrap_or(1) as usize;
-                let channels = read_u32_le(attrs, 4).unwrap_or(1) as usize;
-                Shape::new(&[1, seq, channels], DType::F32)
-            }
+            Qwen4CustomOpKind::CarriedConv1dRing => inputs[0].clone(),
             Qwen4CustomOpKind::GdnLazy => inputs[0].clone(),
             Qwen4CustomOpKind::GdnPrep | Qwen4CustomOpKind::GdnPrepMasked => {
                 let s = read_u32_le(attrs, 0).unwrap_or(1) as usize;
