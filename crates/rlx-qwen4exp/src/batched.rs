@@ -2189,6 +2189,14 @@ impl Qwen4BatchedVerifyRunner {
         &mut self,
         items: &[(u64, &[u32])],
     ) -> Result<Vec<(u64, BatchedVerifyOut)>> {
+        self.verify_step_slots_with_ple(items, None)
+    }
+
+    pub(crate) fn verify_step_slots_with_ple(
+        &mut self,
+        items: &[(u64, &[u32])],
+        mut external_ple: Option<&mut (dyn PleRowSource + Send)>,
+    ) -> Result<Vec<(u64, BatchedVerifyOut)>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -2290,9 +2298,12 @@ impl Qwen4BatchedVerifyRunner {
             if !self.ple_modules.is_empty() {
                 let hd_ple = self.cfg.ple_head_dim;
                 let history = st.ngram_history.clone();
-                let ple_src = self.ple.as_deref_mut().ok_or_else(|| {
-                    anyhow!("qwen4exp batched verify: PLE row source not attached")
-                })?;
+                let ple_src: &mut (dyn PleRowSource + Send) = match external_ple.as_deref_mut() {
+                    Some(p) => p,
+                    None => self.ple.as_deref_mut().ok_or_else(|| {
+                        anyhow!("qwen4exp batched verify: PLE row source not attached")
+                    })?,
+                };
                 for (mi, hash) in self.ple_hashes.iter().enumerate() {
                     let emb = ngram_embeddings_batch(hash, toks, &history, hd_ple, ple_src)?;
                     let off = tok_base * ple_emb_dim;
@@ -2732,6 +2743,7 @@ impl Qwen4BatchedDflashRunner {
         let mut raw_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
         let mut shared_loader = SharedPackedLoader::new(raw_loader.as_mut());
 
+        let t0 = std::time::Instant::now();
         let embed_host = if opts.host_embed {
             let (emb, shape) = shared_loader.take(EMBED_KEY)?;
             if shape != [cfg.vocab_size, cfg.hidden_size] {
@@ -2741,7 +2753,12 @@ impl Qwen4BatchedDflashRunner {
         } else {
             None
         };
+        eprintln!(
+            "[qwen4exp-batched-dflash] embed_host {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
 
+        let t0 = std::time::Instant::now();
         let mut prefill = Qwen4ExpRunner::open_prefill_shared(
             cfg.clone(),
             &pre_opts,
@@ -2752,9 +2769,23 @@ impl Qwen4BatchedDflashRunner {
         if let Some(ref emb) = embed_host {
             prefill.set_embed_host(Some(emb.as_ref().clone()));
         }
-        Qwen4ExpRunner::attach_ple_rows(&mut prefill, gguf, &opts)?;
+        eprintln!(
+            "[qwen4exp-batched-dflash] prefill {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
 
-        let batched_prefill = if max_batch >= 2 && opts.prefill_chunk >= 128 {
+        let t0 = std::time::Instant::now();
+        Qwen4ExpRunner::attach_ple_rows(&mut prefill, gguf, &opts)?;
+        eprintln!(
+            "[qwen4exp-batched-dflash] ple {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
+
+        let t0 = std::time::Instant::now();
+        let batched_prefill = if rlx_ir::env::flag("RLX_BATCHED_DFLASH_BP")
+            && max_batch >= 2
+            && opts.prefill_chunk >= 128
+        {
             let bp_batch = max_batch.min(4);
             let bp_chunk = 128usize;
             let (bp_built, bp_layout) =
@@ -2775,7 +2806,13 @@ impl Qwen4BatchedDflashRunner {
         } else {
             None
         };
+        eprintln!(
+            "[qwen4exp-batched-dflash] batched_prefill {:.2}s (enabled={})",
+            t0.elapsed().as_secs_f64(),
+            batched_prefill.is_some()
+        );
 
+        let t0 = std::time::Instant::now();
         let (ver_built, ver_layout) =
             with_weight_source(&cfg, &mut shared_loader, opts.packed, |src| {
                 build_qwen4exp_batched_verify_flow(
@@ -2792,18 +2829,22 @@ impl Qwen4BatchedDflashRunner {
         let ver_graph = rlx_runtime::with_param_sharing_scope(&scope, || {
             compile_built(ver_built, opts.device)
         })?;
-        let ple_for_ver = Qwen4ExpRunner::open_ple_rows(&cfg, gguf, &opts)?;
         let mut verify = Qwen4BatchedVerifyRunner::from_compiled_parts(
             cfg.clone(),
             ver_graph,
             ver_layout,
             embed_host.clone(),
-            ple_for_ver,
+            None,
         )?;
         if !opts.host_embed {
             verify.emb_buf.clear();
         }
+        eprintln!(
+            "[qwen4exp-batched-dflash] verify {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
 
+        let t0 = std::time::Instant::now();
         let dflash_window = dflash_cfg.sliding_window;
         let drafter_opts = DrafterOptions {
             device: opts.device,
@@ -2830,6 +2871,10 @@ impl Qwen4BatchedDflashRunner {
         if let Some(ref emb) = embed_host {
             drafter.set_host_embed(std::sync::Arc::clone(emb));
         }
+        eprintln!(
+            "[qwen4exp-batched-dflash] drafter {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
 
         let bp_zero_scan = batched_prefill
             .as_ref()
@@ -3149,7 +3194,9 @@ impl Qwen4BatchedDflashRunner {
             .zip(verify_seqs.iter())
             .map(|(&(seq_id, _), seq)| (seq_id, seq.as_slice()))
             .collect();
-        let ver_outs = self.verify.verify_step_slots(&items)?;
+        let ver_outs = self
+            .verify
+            .verify_step_slots_with_ple(&items, self.prefill.ple_mut())?;
         let out_map: std::collections::HashMap<u64, BatchedVerifyOut> =
             ver_outs.into_iter().collect();
 
