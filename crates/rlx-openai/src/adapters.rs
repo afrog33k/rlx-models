@@ -859,22 +859,26 @@ pub mod qwen4exp {
                                     .unwrap_or(0);
                                 let prompt_len = req.prompt_ids.len();
                                 let history = req.prompt_ids.clone();
-                                active.insert(
-                                    sid,
-                                    BdSlotWork {
-                                        req,
-                                        prompt_len,
-                                        anchor: first_tok,
-                                        history,
-                                        emitted,
-                                        gen_text: String::new(),
-                                        completion: 0,
-                                        rounds: 0,
-                                        drafted: 0,
-                                        accepted: 0,
-                                        tx,
-                                    },
-                                );
+                                let mut slot = BdSlotWork {
+                                    req,
+                                    prompt_len,
+                                    anchor: first_tok,
+                                    history,
+                                    emitted,
+                                    gen_text: String::new(),
+                                    completion: 0,
+                                    rounds: 0,
+                                    drafted: 0,
+                                    accepted: 0,
+                                    tx,
+                                };
+                                if let Some(reason) =
+                                    emit_bd_token(&tokenizer, &eos_ids, &mut slot, first_tok)
+                                {
+                                    finish_bd_slot(&mut runner, sid, slot, reason);
+                                } else {
+                                    active.insert(sid, slot);
+                                }
                             }
                         }
                         Err(e) => {

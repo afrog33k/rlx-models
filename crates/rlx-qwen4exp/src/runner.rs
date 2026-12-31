@@ -1019,35 +1019,46 @@ impl Qwen4ExpRunner {
         Ok(me)
     }
 
+    pub(crate) fn open_ple_rows(
+        cfg: &Qwen4ExpConfig,
+        path: &Path,
+        opts: &RunnerOptions,
+    ) -> Result<Option<Box<dyn PleRowSource + Send>>> {
+        if cfg.ple_layers.is_empty() {
+            return Ok(None);
+        }
+        let hd = cfg.ple_head_dim;
+        let open_ple = |p: &Path| -> Result<Box<dyn PleRowSource + Send>> {
+            if opts.ple_ram_resident {
+                Ok(Box::new(RamPleRows::open(p, hd)?))
+            } else {
+                Ok(Box::new(GgufPleRows::open(p, hd)?))
+            }
+        };
+        match opts.ple_table.as_deref() {
+            Some(explicit) => Ok(Some(open_ple(explicit).with_context(|| {
+                format!("qwen4exp: opening the n-gram table at {explicit:?}")
+            })?)),
+            None => {
+                if let Ok(rows) = open_ple(path) {
+                    Ok(Some(rows))
+                } else if let Some(sibling) = discover_split_ple_shard(path, hd) {
+                    Ok(Some(open_ple(&sibling).with_context(|| {
+                        format!("qwen4exp: opening sibling n-gram shard {sibling:?}")
+                    })?))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
     pub(crate) fn attach_ple_rows(me: &mut Self, path: &Path, opts: &RunnerOptions) -> Result<()> {
         // The table is 11.5–28 GB and only n_heads rows are wanted per step,
         // so it is never a graph parameter — attach a lazy or RAM-resident
         // reader over it instead.
         if !me.ple_modules.is_empty() {
-            let hd = me.cfg.ple_head_dim;
-            let open_ple = |p: &Path| -> Result<Box<dyn PleRowSource + Send>> {
-                if opts.ple_ram_resident {
-                    Ok(Box::new(RamPleRows::open(p, hd)?))
-                } else {
-                    Ok(Box::new(GgufPleRows::open(p, hd)?))
-                }
-            };
-            match opts.ple_table.as_deref() {
-                Some(explicit) => {
-                    me.ple = Some(open_ple(explicit).with_context(|| {
-                        format!("qwen4exp: opening the n-gram table at {explicit:?}")
-                    })?);
-                }
-                None => {
-                    if let Ok(rows) = open_ple(path) {
-                        me.ple = Some(rows);
-                    } else if let Some(sibling) = discover_split_ple_shard(path, hd) {
-                        me.ple = Some(open_ple(&sibling).with_context(|| {
-                            format!("qwen4exp: opening sibling n-gram shard {sibling:?}")
-                        })?);
-                    }
-                }
-            }
+            me.ple = Self::open_ple_rows(&me.cfg, path, opts)?;
         }
         Ok(())
     }

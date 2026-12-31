@@ -2792,25 +2792,7 @@ impl Qwen4BatchedDflashRunner {
         let ver_graph = rlx_runtime::with_param_sharing_scope(&scope, || {
             compile_built(ver_built, opts.device)
         })?;
-        let ple_for_ver: Option<Box<dyn PleRowSource + Send>> =
-            if cfg.ple_layers.is_empty() {
-                None
-            } else {
-                let mut tmp = Qwen4ExpRunner::open_prefill_shared(
-                    cfg.clone(),
-                    &RunnerOptions {
-                        prefill_chunk: 1,
-                        tap_layers: Vec::new(),
-                        skip_lm_head: true,
-                        ..pre_opts.clone()
-                    },
-                    cap,
-                    &mut shared_loader,
-                    &scope,
-                )?;
-                let _ = Qwen4ExpRunner::attach_ple_rows(&mut tmp, gguf, &opts);
-                tmp.take_ple()
-            };
+        let ple_for_ver = Qwen4ExpRunner::open_ple_rows(&cfg, gguf, &opts)?;
         let mut verify = Qwen4BatchedVerifyRunner::from_compiled_parts(
             cfg.clone(),
             ver_graph,
@@ -3106,6 +3088,7 @@ impl Qwen4BatchedDflashRunner {
 
         for ri in singletons {
             let (seq_id, tokens) = reqs[ri];
+            self.prefill.reset()?;
             let logits = self.prefill.prefill_logits(tokens)?;
             let snap = self
                 .prefill
