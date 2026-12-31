@@ -6,7 +6,7 @@
 //! and `VerbsLib` in `rdma.rs`) so `rlx-models` builds cleanly standalone against
 //! `crates.io` `rlx-driver = "^0.2.20"` as well as patched `../rlx`.
 
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::net::Ipv6Addr;
 use std::path::Path;
@@ -415,14 +415,7 @@ impl AqcRoceClient {
             dst.as_mut_ptr().cast::<c_void>()
         };
         let rc = unsafe {
-            (g.lib.recv_msg)(
-                g.ctx,
-                expected_seq,
-                &mut out_tag,
-                ptr,
-                cap_u32,
-                timeout_ms,
-            )
+            (g.lib.recv_msg)(g.ctx, expected_seq, &mut out_tag, ptr, cap_u32, timeout_ms)
         };
         if rc >= 0 {
             Ok((rc as usize, out_tag))
@@ -673,14 +666,7 @@ impl IbvRocePeer {
             dst.as_mut_ptr().cast::<c_void>()
         };
         let rc = unsafe {
-            (g.lib.recv_msg)(
-                g.peer,
-                expected_seq,
-                &mut out_tag,
-                ptr,
-                cap_u32,
-                timeout_ms,
-            )
+            (g.lib.recv_msg)(g.peer, expected_seq, &mut out_tag, ptr, cap_u32, timeout_ms)
         };
         if rc >= 0 {
             Ok((rc as usize, out_tag))
@@ -865,7 +851,9 @@ pub fn discover_linux_rocev2_dev() -> Result<String, String> {
 pub fn prime_linux_ipv6_ndp(netdev: &str, peer_ip6: &str) -> Result<(), String> {
     let bare = peer_ip6.split('%').next().unwrap_or("").trim();
     if !bare.starts_with("fe80:") {
-        return Err(format!("expected link-local IPv6 for NDP prime, got {peer_ip6:?}"));
+        return Err(format!(
+            "expected link-local IPv6 for NDP prime, got {peer_ip6:?}"
+        ));
     }
     let out = Command::new("ping")
         .args(["-6", "-c", "2", "-W", "1", "-I", netdev, bare])
