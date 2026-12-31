@@ -60,6 +60,7 @@ members = [
     "crates/rlx-sam2",
     "crates/rlx-sam3",
     "crates/rlx-qwen3",
+    "crates/rlx-relay",
     "crates/rlx-hy-mt",
     "crates/rlx-translategemma",
     "crates/rlx-nllb",
@@ -400,6 +401,7 @@ rlx-sam = { path = "crates/rlx-sam", version = "0.2.20" }
 rlx-sam2 = { path = "crates/rlx-sam2", version = "0.2.20" }
 rlx-sam3 = { path = "crates/rlx-sam3", version = "0.2.20" }
 rlx-qwen3 = { path = "crates/rlx-qwen3", version = "0.2.20" }
+rlx-relay = { path = "crates/rlx-relay", version = "0.2.20" }
 rlx-hy-mt = { path = "crates/rlx-hy-mt", version = "0.2.20" }
 rlx-translategemma = { path = "crates/rlx-translategemma", version = "0.2.20" }
 rlx-nllb = { path = "crates/rlx-nllb", version = "0.2.20" }
