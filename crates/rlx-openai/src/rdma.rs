@@ -4183,6 +4183,8 @@ pub fn send_snapshot_rdma(
         uc_write,
         slot_kb,
         rails: eps.iter().map(RdmaEndpoint::handshake_info).collect(),
+        backend: cfg.backend.as_str().to_owned(),
+        aqc: None,
     };
     write_magic_value(&mut stream, &req.to_json())?;
 
@@ -6298,6 +6300,8 @@ mod tests {
             device: "en0".to_owned(),
             qpn: 0x16601,
             psn: 0x4001,
+            rkey: 0xdeadbeef,
+            vaddr: 0x1000_0000,
             mac: "a4:fc:14:0c:6e:55".to_owned(),
             ip6: "fe80::8c:ee81:ea81:c64b".to_owned(),
             gid_hex: "fe80000000000000008cee81ea81c64b".to_owned(),
