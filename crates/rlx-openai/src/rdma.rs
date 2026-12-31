@@ -6089,6 +6089,7 @@ mod tests {
             gid_indices: vec![1, 2],
             require_rdma: true,
             chunk_kb: 64,
+            ..Default::default()
         };
         let specs = expand_rail_specs(&cfg, 2, 4);
         assert_eq!(
