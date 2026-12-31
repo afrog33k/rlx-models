@@ -329,6 +329,7 @@ impl Drop for AqcRoceInner {
 
 pub struct AqcRoceClient {
     inner: Mutex<AqcRoceInner>,
+    #[allow(dead_code)]
     lib_path: String,
 }
 
@@ -380,6 +381,7 @@ impl AqcRoceClient {
         })
     }
 
+    #[allow(dead_code)]
     pub fn lib_path(&self) -> &str {
         &self.lib_path
     }
@@ -580,6 +582,7 @@ impl Drop for IbvPeerInner {
 pub struct IbvRocePeer {
     inner: Mutex<IbvPeerInner>,
     info: IbvPeerInfo,
+    #[allow(dead_code)]
     lib_path: String,
 }
 
@@ -636,6 +639,7 @@ impl IbvRocePeer {
         &self.info
     }
 
+    #[allow(dead_code)]
     pub fn lib_path(&self) -> &str {
         &self.lib_path
     }
@@ -927,6 +931,7 @@ impl AqcRoceLink {
         matches!(self.endpoint, AqcEndpoint::Mac(_))
     }
 
+    #[allow(dead_code)]
     pub fn lib_path(&self) -> &str {
         match &self.endpoint {
             AqcEndpoint::Mac(c) => c.lib_path(),
