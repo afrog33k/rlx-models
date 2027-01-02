@@ -969,7 +969,7 @@ mod tests {
         look.push(&prefix);
         let m = look.find();
         let _ = ec.propose(&mut look, m, 8);
-        ec.observe(&look, false, 0, 0, false, prefix.len());
+        ec.observe(&look, false, 0, 0, false, 0);
 
         // Model writes renamed identifier + 4 resync tokens matching tail[0..4].
         let mut emitted = Vec::new();
@@ -1015,7 +1015,7 @@ mod tests {
         look.push(&start);
         let m = look.find();
         let _ = ec.propose(&mut look, m, 8);
-        ec.observe(&look, false, 0, 0, false, start.len());
+        ec.observe(&look, false, 0, 0, false, 0);
 
         // First insertion: anchor already written, model inserts `60` then resyncs on tail[0..4].
         let mut em = vec![inserted];
@@ -1052,7 +1052,7 @@ mod tests {
         look.push(&prefix);
         let m = look.find();
         let _ = ec.propose(&mut look, m, 8);
-        ec.observe(&look, false, 0, 0, false, prefix.len());
+        ec.observe(&look, false, 0, 0, false, 0);
 
         let em = [200u32, 201, 300, 301, 302, 303];
         look.push(&em);
