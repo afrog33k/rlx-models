@@ -195,7 +195,12 @@ impl OpExtension for Qwen4CustomOpIr {
                 let heads = read_u32_le(attrs, 0).unwrap_or(1) as usize;
                 let seq_q = read_u32_le(attrs, 8).unwrap_or(1) as usize;
                 let head_dim = read_u32_le(attrs, 12).unwrap_or(1) as usize;
-                Shape::new(&[1, seq_q, heads * head_dim], DType::F32)
+                let batch = if attrs.len() >= 48 {
+                    read_u32_le(attrs, 40).unwrap_or(1).max(1) as usize
+                } else {
+                    1
+                };
+                Shape::new(&[batch, seq_q, heads * head_dim], DType::F32)
             }
         }
     }
@@ -363,8 +368,8 @@ impl OpExtension for Qwen4CustomOpIr {
                 }
             }
             Qwen4CustomOpKind::KvQ8Attend => {
-                if attrs.len() != 40 {
-                    errs.push(format!("expected 40 attr bytes, got {}", attrs.len()));
+                if attrs.len() != 40 && attrs.len() != 48 {
+                    errs.push(format!("expected 40 or 48 attr bytes, got {}", attrs.len()));
                 }
             }
         }

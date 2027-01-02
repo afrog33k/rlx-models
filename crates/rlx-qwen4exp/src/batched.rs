@@ -32,7 +32,7 @@ use rlx_runtime::{CompiledGraph, Device};
 
 use crate::attention::KvQuantMode;
 use crate::common::{
-    OP_CARRIED_CONV1D_RING, OP_GDN_LAZY, act, ensure_qwen4_fused_ops_registered,
+    OP_CARRIED_CONV1D_RING, OP_GDN_LAZY, OP_KV_Q8_ATTEND, act, ensure_qwen4_fused_ops_registered,
     grouped_rms_norm_with, linear, rms_gamma, scalar, sigmoid, unit_rms_norm,
 };
 use crate::config::{LayerKind, PleHash, Qwen4ExpConfig};
@@ -107,6 +107,9 @@ pub struct BatchedPrefillLayout {
 /// Output indices (1-based for side outputs; `outputs[0]` is `[1, B*K, vocab]` logits
 /// or `[1, B*K]` argmax token IDs) and per-slot element widths for
 /// [`build_qwen4exp_batched_verify_flow`].
+/// Input name for per-slot attention control pairs `[pos_0, real_len]` (`[max_batch * 2]`).
+pub const ATTN_CTRL_INPUT: &str = "state.attn.ctrl";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchedVerifyLayout {
     pub max_batch: usize,
@@ -125,6 +128,7 @@ pub struct BatchedVerifyLayout {
     pub tap_layers: Vec<usize>,
     pub tap_width: usize,
     pub argmax_logits: bool,
+    pub use_kv_attend: bool,
     pub taps_out_index: Option<usize>,
     /// Per attention layer `(k_out_idx, v_out_idx)` (`[B, K, kv_w]`).
     pub kv_out_indices: Vec<(usize, usize)>,
@@ -1324,6 +1328,7 @@ pub fn build_qwen4exp_batched_verify_flow(
     tap_layers: &[usize],
     host_embed: bool,
     argmax_logits: bool,
+    use_kv_attend: bool,
 ) -> Result<(BuiltModel, BatchedVerifyLayout)> {
     cfg.validate()?;
     if max_batch == 0 {
@@ -1415,6 +1420,7 @@ pub fn build_qwen4exp_batched_verify_flow(
         tap_layers: tap_layers_vec.clone(),
         tap_width,
         argmax_logits,
+        use_kv_attend,
         taps_out_index,
         kv_out_indices,
         ple_conv_padded_out_indices,
@@ -1425,12 +1431,16 @@ pub fn build_qwen4exp_batched_verify_flow(
         .input("input_ids", Shape::new(&[1, total], f))
         .input(ROPE_COS_INPUT, Shape::new(&[total, rope_width], f))
         .input(ROPE_SIN_INPUT, Shape::new(&[total, rope_width], f))
-        .input(PAD_MASK_INPUT, Shape::new(&[max_batch, block_k], f))
-        .input(
+        .input(PAD_MASK_INPUT, Shape::new(&[max_batch, block_k], f));
+    flow = if use_kv_attend {
+        flow.input(ATTN_CTRL_INPUT, Shape::new(&[max_batch * 2], f))
+    } else {
+        flow.input(
             ATTN_MASK_INPUT,
             Shape::new(&[max_batch, nh, block_k, cap + block_k], f),
         )
-        .input(GDN_RING_CTRL_INPUT, Shape::new(&[max_batch * 5], f));
+    };
+    flow = flow.input(GDN_RING_CTRL_INPUT, Shape::new(&[max_batch * 5], f));
 
     for idx in 0..cfg.ple_layers.len() {
         flow = flow.input(
@@ -1493,7 +1503,13 @@ pub fn build_qwen4exp_batched_verify_flow(
         let cos = emit.flow_input(ROPE_COS_INPUT)?.hir_id();
         let sin = emit.flow_input(ROPE_SIN_INPUT)?.hir_id();
         let pad_mask = emit.flow_input(PAD_MASK_INPUT)?.hir_id();
-        let attn_mask = emit.flow_input(ATTN_MASK_INPUT)?.hir_id();
+        let attn_mask_or_ctrl = emit
+            .flow_input(if use_kv_attend {
+                ATTN_CTRL_INPUT
+            } else {
+                ATTN_MASK_INPUT
+            })?
+            .hir_id();
         let gdn_ctrl = emit.flow_input(GDN_RING_CTRL_INPUT)?.hir_id();
 
         let mut x = emit_hc_split(emit, embed, hc);
@@ -1706,29 +1722,55 @@ pub fn build_qwen4exp_batched_verify_flow(
                         let q_b = gb.reshape_(q_rot, vec![bi, ki, q_dim as i64]);
                         let k_b = gb.reshape_(k_rot, vec![bi, ki, kv_w as i64]);
                         let v_b = gb.reshape_(v_packed, vec![bi, ki, kv_w as i64]);
-                        let k_seq = gb.concat_(vec![st_k, k_b], 1); // [B, cap + K, kv_w]
-                        let v_seq = gb.concat_(vec![st_v, v_b], 1);
-                        let factor = nh / nkv.max(1);
-                        let (k_full, v_full) = if nkv > 1 || factor <= 1 {
-                            (k_seq, v_seq)
+                        let y_b = if use_kv_attend {
+                            let scale = 1.0_f32 / (hd as f32).sqrt();
+                            let mut a_attrs = Vec::with_capacity(48);
+                            a_attrs.extend_from_slice(&(nh as u32).to_le_bytes());
+                            a_attrs.extend_from_slice(&(nkv as u32).to_le_bytes());
+                            a_attrs.extend_from_slice(&(block_k as u32).to_le_bytes());
+                            a_attrs.extend_from_slice(&(hd as u32).to_le_bytes());
+                            a_attrs.extend_from_slice(&1u32.to_le_bytes());
+                            a_attrs.extend_from_slice(&1u32.to_le_bytes());
+                            a_attrs.extend_from_slice(&0u32.to_le_bytes());
+                            a_attrs.extend_from_slice(&0u32.to_le_bytes());
+                            a_attrs.extend_from_slice(&((cap + block_k) as u32).to_le_bytes());
+                            a_attrs.extend_from_slice(&scale.to_le_bytes());
+                            a_attrs.extend_from_slice(&(max_batch as u32).to_le_bytes());
+                            a_attrs.extend_from_slice(&(cap as u32).to_le_bytes());
+                            gb.add_node(
+                                Op::Custom {
+                                    name: OP_KV_Q8_ATTEND.to_string(),
+                                    num_inputs: 8,
+                                    attrs: a_attrs,
+                                },
+                                vec![q_b, st_k, st_v, k_b, v_b, q_b, q_b, attn_mask_or_ctrl],
+                                Shape::new(&[max_batch, block_k, q_dim], f),
+                            )
                         } else {
-                            (
-                                repeat_kv_axis2(&mut gb, k_seq, nkv, hd, factor),
-                                repeat_kv_axis2(&mut gb, v_seq, nkv, hd, factor),
+                            let k_seq = gb.concat_(vec![st_k, k_b], 1); // [B, cap + K, kv_w]
+                            let v_seq = gb.concat_(vec![st_v, v_b], 1);
+                            let factor = nh / nkv.max(1);
+                            let (k_full, v_full) = if nkv > 1 || factor <= 1 {
+                                (k_seq, v_seq)
+                            } else {
+                                (
+                                    repeat_kv_axis2(&mut gb, k_seq, nkv, hd, factor),
+                                    repeat_kv_axis2(&mut gb, v_seq, nkv, hd, factor),
+                                )
+                            };
+                            gb.add_node(
+                                Op::Attention {
+                                    num_heads: nh,
+                                    head_dim: hd,
+                                    v_head_dim: None,
+                                    mask_kind: MaskKind::Bias,
+                                    score_scale: None,
+                                    attn_logit_softcap: None,
+                                },
+                                vec![q_b, k_full, v_full, attn_mask_or_ctrl],
+                                Shape::new(&[max_batch, block_k, q_dim], f),
                             )
                         };
-                        let y_b = gb.add_node(
-                            Op::Attention {
-                                num_heads: nh,
-                                head_dim: hd,
-                                v_head_dim: None,
-                                mask_kind: MaskKind::Bias,
-                                score_scale: None,
-                                attn_logit_softcap: None,
-                            },
-                            vec![q_b, k_full, v_full, attn_mask],
-                            Shape::new(&[max_batch, block_k, q_dim], f),
-                        );
                         (y_b, k_b, v_b)
                     };
 
@@ -1850,6 +1892,7 @@ pub struct Qwen4BatchedVerifyRunner {
     sin_buf: Vec<f32>,
     pad_buf: Vec<f32>,
     mask_buf: Vec<f32>,
+    attn_ctrl_buf: Vec<f32>,
     ctrl_buf: Vec<f32>,
     ple_bufs: Vec<Vec<f32>>,
 }
@@ -1867,6 +1910,8 @@ impl Qwen4BatchedVerifyRunner {
         argmax_logits: bool,
         device: Device,
     ) -> Result<Self> {
+        let use_kv_attend = matches!(device, Device::Metal)
+            && !rlx_ir::env::flag("RLX_BATCHED_VERIFY_NO_KV_ATTEND");
         let (built, layout) = build_qwen4exp_batched_verify_flow(
             &cfg,
             verify_weights,
@@ -1876,6 +1921,7 @@ impl Qwen4BatchedVerifyRunner {
             tap_layers,
             host_embed,
             argmax_logits,
+            use_kv_attend,
         )?;
         let mut verify = compile_built(built, device)?;
         let names = DecodeNames::new(&cfg);
@@ -1930,7 +1976,16 @@ impl Qwen4BatchedVerifyRunner {
             cos_buf: vec![0.0f32; total * rope_w],
             sin_buf: vec![0.0f32; total * rope_w],
             pad_buf: vec![0.0f32; total],
-            mask_buf: vec![-1.0e9f32; max_batch * cfg.num_attention_heads * block_k * (cap + block_k)],
+            mask_buf: if layout.use_kv_attend {
+                Vec::new()
+            } else {
+                vec![-1.0e9f32; max_batch * cfg.num_attention_heads * block_k * (cap + block_k)]
+            },
+            attn_ctrl_buf: if layout.use_kv_attend {
+                vec![0.0f32; max_batch * 2]
+            } else {
+                Vec::new()
+            },
             ctrl_buf: vec![0.0f32; max_batch * 5],
             ple_bufs,
             cfg,
@@ -2222,12 +2277,18 @@ impl Qwen4BatchedVerifyRunner {
         self.cos_buf.fill(0.0);
         self.sin_buf.fill(0.0);
         self.pad_buf.fill(0.0);
-        self.mask_buf.fill(-1.0e9);
+        if self.layout.use_kv_attend {
+            self.attn_ctrl_buf.fill(0.0);
+        } else {
+            self.mask_buf.fill(-1.0e9);
+        }
         for b in 0..b_max {
-            for h in 0..nh {
-                for qi in 0..k_max {
-                    let row = ((b * nh + h) * k_max + qi) * kv_len;
-                    self.mask_buf[row + cap + qi] = 0.0;
+            if !self.layout.use_kv_attend {
+                for h in 0..nh {
+                    for qi in 0..k_max {
+                        let row = ((b * nh + h) * k_max + qi) * kv_len;
+                        self.mask_buf[row + cap + qi] = 0.0;
+                    }
                 }
             }
             let (st_base, cw) = match &self.slots[b] {
@@ -2288,11 +2349,16 @@ impl Qwen4BatchedVerifyRunner {
                     .expect("table is Some");
                 self.emb_buf[tok_base * hidden..(tok_base + real) * hidden].copy_from_slice(&rows);
             }
-            for h in 0..nh {
-                for qi in 0..real {
-                    let row = ((b * nh + h) * k_max + qi) * kv_len;
-                    self.mask_buf[row..row + pos].fill(0.0);
-                    self.mask_buf[row + cap..row + cap + qi + 1].fill(0.0);
+            if self.layout.use_kv_attend {
+                self.attn_ctrl_buf[b * 2] = pos as f32;
+                self.attn_ctrl_buf[b * 2 + 1] = real as f32;
+            } else {
+                for h in 0..nh {
+                    for qi in 0..real {
+                        let row = ((b * nh + h) * k_max + qi) * kv_len;
+                        self.mask_buf[row..row + pos].fill(0.0);
+                        self.mask_buf[row + cap..row + cap + qi + 1].fill(0.0);
+                    }
                 }
             }
             if !self.ple_modules.is_empty() {
@@ -2335,7 +2401,11 @@ impl Qwen4BatchedVerifyRunner {
         inputs.push((ROPE_COS_INPUT, &self.cos_buf));
         inputs.push((ROPE_SIN_INPUT, &self.sin_buf));
         inputs.push((PAD_MASK_INPUT, &self.pad_buf));
-        inputs.push((ATTN_MASK_INPUT, &self.mask_buf));
+        if self.layout.use_kv_attend {
+            inputs.push((ATTN_CTRL_INPUT, &self.attn_ctrl_buf));
+        } else {
+            inputs.push((ATTN_MASK_INPUT, &self.mask_buf));
+        }
         inputs.push((GDN_RING_CTRL_INPUT, &self.ctrl_buf));
         for (mi, name) in ple_names.iter().enumerate() {
             inputs.push((name.as_str(), &self.ple_bufs[mi]));
@@ -2630,7 +2700,16 @@ impl Qwen4BatchedVerifyRunner {
             cos_buf: vec![0.0f32; total * rope_w],
             sin_buf: vec![0.0f32; total * rope_w],
             pad_buf: vec![0.0f32; total],
-            mask_buf: vec![-1.0e9f32; max_batch * cfg.num_attention_heads * block_k * (cap + block_k)],
+            mask_buf: if layout.use_kv_attend {
+                Vec::new()
+            } else {
+                vec![-1.0e9f32; max_batch * cfg.num_attention_heads * block_k * (cap + block_k)]
+            },
+            attn_ctrl_buf: if layout.use_kv_attend {
+                vec![0.0f32; max_batch * 2]
+            } else {
+                Vec::new()
+            },
             ctrl_buf: vec![0.0f32; max_batch * 5],
             ple_bufs,
             cfg,
@@ -2828,6 +2907,8 @@ impl Qwen4BatchedDflashRunner {
         );
 
         let t0 = std::time::Instant::now();
+        let use_kv_attend = matches!(opts.device, Device::Metal)
+            && !rlx_ir::env::flag("RLX_BATCHED_VERIFY_NO_KV_ATTEND");
         let (ver_built, ver_layout) =
             with_weight_source(&cfg, &mut shared_loader, opts.packed, |src| {
                 build_qwen4exp_batched_verify_flow(
@@ -2839,6 +2920,7 @@ impl Qwen4BatchedDflashRunner {
                     &capture_layers,
                     opts.host_embed,
                     argmax_logits,
+                    use_kv_attend,
                 )
             })?;
         let ver_graph = rlx_runtime::with_param_sharing_scope(&scope, || {
