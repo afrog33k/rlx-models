@@ -77,8 +77,8 @@ use rlx_runtime::spec_decode::{AcceptDecision, SparseDist, speculative_accept_sp
 use rlx_runtime::{CompiledGraph, Device, Session};
 
 use crate::builder::{
-    DecoderOutputs, ShortlistPlan, build_decoder_graph_with_rocm_windowed,
-    build_enc_kv_inject_graph_with_rocm_opts,
+    DecoderOutputs, ShortlistPlan, build_decoder_graph_batched_rope,
+    build_decoder_graph_with_rocm_windowed, build_enc_kv_inject_graph_with_rocm_opts,
 };
 use crate::config::{DflashConfig, hf_to_dflash_name};
 use crate::selector::{
@@ -1982,6 +1982,503 @@ fn score_host_lattice(
         }
     }
     Ok(scores)
+}
+
+/// Single-graph batched DFlash2 drafter for concurrent speculative decoding.
+///
+/// Compiles ONE `inject` graph (`batch=1, chunk=cfg.block_size`), an optional
+/// wider `prefill_inject` (`chunk=64`), and ONE `decoder` graph
+/// (`batch=max_batch, past_seq=cap, rope_per_batch=true`) whose resident GPU
+/// KV handles hold `[max_batch, cap, kv_dim]` per layer. Every active slot
+/// sits at its own `n_past[slot]` and all neural proposals run in ONE GPU
+/// dispatch instead of `max_batch` sequential launches.
+pub struct BatchedDflashDrafter {
+    cfg: DflashConfig,
+    opts: DrafterOptions,
+    max_batch: usize,
+    cap: usize,
+    chunk: usize,
+    block: usize,
+    rolling_window: bool,
+    ring_cap: usize,
+    inject: CompiledGraph,
+    prefill_inject: Option<(usize, CompiledGraph)>,
+    decoder: CompiledGraph,
+    decoder_meta: DecoderOutputs,
+    kv_handle_names: Vec<String>,
+    host_embed: Option<std::sync::Arc<Vec<f32>>>,
+    host_selector_codebooks: (Vec<f32>, Vec<f32>),
+    mask_x: Vec<f32>,
+    mask_x_ready: bool,
+    inv_freq: Vec<f64>,
+    n_past: Vec<usize>,
+    verbatim: Vec<VerbatimLookup>,
+    inject_padded: Vec<f32>,
+    inject_cos: Vec<f32>,
+    inject_sin: Vec<f32>,
+    noise_embeds: Vec<f32>,
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
+    attn_mask: Vec<f32>,
+}
+
+impl BatchedDflashDrafter {
+    pub fn new(
+        cfg: DflashConfig,
+        max_batch: usize,
+        weights: &mut dyn WeightLoader,
+        opts: DrafterOptions,
+    ) -> Result<Self> {
+        if max_batch == 0 {
+            bail!("dflash batched: max_batch must be >= 1");
+        }
+        if !opts.host_embed {
+            bail!("dflash batched: requires DrafterOptions::host_embed = true");
+        }
+        if cfg.dflash2.is_none() {
+            bail!("dflash batched: currently requires a DFlash2 checkpoint (host selector)");
+        }
+        if cfg.block_size < 2 {
+            bail!("dflash batched: block_size {} < 2", cfg.block_size);
+        }
+        let rolling_window = cfg.sliding_window.is_some_and(|w| opts.max_context > w);
+        let ring_cap = cfg.sliding_window.filter(|_| rolling_window).unwrap_or(0);
+        if rolling_window && ring_cap == 0 {
+            bail!("dflash batched: sliding_window must be > 0 when rolling_window is active");
+        }
+        let cap = if rolling_window {
+            ring_cap
+        } else {
+            opts.max_context.max(1)
+        };
+        let mut w = ReplayLoader::new(weights);
+        let device = opts.device;
+        let chunk = cfg.block_size;
+        let block = cfg.block_size;
+        let rocm_fused = matches!(device, Device::Rocm | Device::Cuda)
+            && !rlx_ir::env::flag("RLX_DFLASH_ROCM_FUSED_DISABLE");
+
+        let mut inj_packed = HashMap::new();
+        let (ig, ip) = build_enc_kv_inject_graph_with_rocm_opts(
+            &cfg,
+            &mut w,
+            1,
+            chunk,
+            rocm_fused,
+            &mut inj_packed,
+        )?;
+        let mut inject = Session::new(device).compile(ig);
+        bind(&mut inject, ip, &inj_packed, &w, None)?;
+
+        let prefill_inject = if opts.max_context >= PREFILL_INJECT_CHUNK
+            && PREFILL_INJECT_CHUNK > chunk
+        {
+            let mut p_inj_packed = HashMap::new();
+            let (pg_inj, pp_inj) = build_enc_kv_inject_graph_with_rocm_opts(
+                &cfg,
+                &mut w,
+                1,
+                PREFILL_INJECT_CHUNK,
+                rocm_fused,
+                &mut p_inj_packed,
+            )?;
+            let mut p_inj = Session::new(device).compile(pg_inj);
+            bind(&mut p_inj, pp_inj, &p_inj_packed, &w, None)?;
+            Some((PREFILL_INJECT_CHUNK, p_inj))
+        } else {
+            None
+        };
+
+        let mut dec_packed = HashMap::new();
+        let (dg, dp, decoder_meta) = build_decoder_graph_batched_rope(
+            &cfg,
+            &mut w,
+            max_batch,
+            block,
+            cap,
+            true,
+            rocm_fused,
+            rolling_window,
+            &mut dec_packed,
+        )?;
+        if decoder_meta.host_selector.is_none() {
+            bail!("dflash batched: expected host_selector decoder outputs");
+        }
+        let mut decoder = Session::new(device).compile(dg);
+        bind(&mut decoder, dp, &dec_packed, &w, decoder_meta.shortlist)?;
+
+        let kv_handle_names: Vec<String> = (0..cfg.num_hidden_layers)
+            .flat_map(|i| [format!("past_k_{i}"), format!("past_v_{i}")])
+            .collect();
+        let all_res = matches!(device, Device::Rocm | Device::Cuda | Device::Metal)
+            && !rlx_ir::env::flag("RLX_DFLASH_NO_RESIDENT_KV")
+            && kv_handle_names
+                .iter()
+                .all(|n| decoder.prepare_resident_gpu_handle(n));
+        if !all_res {
+            bail!("dflash batched: requires resident GPU KV handles");
+        }
+
+        let (prev, _) = w
+            .take("selector_predecessor.weight")
+            .context("dflash batched: loading selector_predecessor.weight on host")?;
+        let (next, _) = w
+            .take("selector_successor.weight")
+            .context("dflash batched: loading selector_successor.weight on host")?;
+
+        let h = cfg.hidden_size;
+        let half_hd = cfg.head_dim / 2;
+        let inv_freq: Vec<f64> = (0..half_hd)
+            .map(|i| 1.0f64 / cfg.rope_theta.powf(2.0 * i as f64 / cfg.head_dim as f64))
+            .collect();
+        let max_inj_chunk = prefill_inject
+            .as_ref()
+            .map_or(chunk, |(p_chunk, _)| (*p_chunk).max(chunk));
+        let tap_dim = cfg.fused_input_dim();
+        let mask_rows_per_slot = if rolling_window { block } else { 1 };
+        let k_max = block.saturating_sub(1).min(15);
+
+        Ok(Self {
+            cfg,
+            opts,
+            max_batch,
+            cap,
+            chunk,
+            block,
+            rolling_window,
+            ring_cap,
+            inject,
+            prefill_inject,
+            decoder,
+            decoder_meta,
+            kv_handle_names,
+            host_embed: None,
+            host_selector_codebooks: (prev, next),
+            mask_x: vec![0.0f32; block.saturating_sub(1) * h],
+            mask_x_ready: false,
+            inv_freq,
+            n_past: vec![0usize; max_batch],
+            verbatim: (0..max_batch).map(|_| VerbatimLookup::new(k_max)).collect(),
+            inject_padded: vec![0.0f32; max_inj_chunk * tap_dim],
+            inject_cos: vec![0.0f32; max_inj_chunk * half_hd],
+            inject_sin: vec![0.0f32; max_inj_chunk * half_hd],
+            noise_embeds: vec![0.0f32; max_batch * block * h],
+            rope_cos: vec![0.0f32; max_batch * block * half_hd],
+            rope_sin: vec![0.0f32; max_batch * block * half_hd],
+            attn_mask: vec![0.0f32; max_batch * mask_rows_per_slot * (cap + block)],
+        })
+    }
+
+    pub fn set_host_embed(&mut self, table: std::sync::Arc<Vec<f32>>) {
+        let h = self.cfg.hidden_size;
+        self.mask_x_ready = false;
+        if let Some(mask_id) = self.cfg.mask_token_id {
+            let m_off = (mask_id as usize) * h;
+            if m_off + h <= table.len() {
+                let mask_row = &table[m_off..m_off + h];
+                for pos in 0..self.block.saturating_sub(1) {
+                    self.mask_x[pos * h..(pos + 1) * h].copy_from_slice(mask_row);
+                }
+                for s in 0..self.max_batch {
+                    let s_base = s * self.block * h;
+                    for pos in 1..self.block {
+                        self.noise_embeds[s_base + pos * h..s_base + (pos + 1) * h]
+                            .copy_from_slice(mask_row);
+                    }
+                }
+                self.mask_x_ready = true;
+            }
+        }
+        self.host_embed = Some(table);
+    }
+
+    pub fn reset_slot(&mut self, slot: usize) {
+        if slot < self.max_batch {
+            self.n_past[slot] = 0;
+            self.verbatim[slot].clear();
+        }
+    }
+
+    pub fn record_history(&mut self, slot: usize, tokens: &[u32]) {
+        if slot < self.max_batch {
+            self.verbatim[slot].push(tokens);
+        }
+    }
+
+    pub fn inject_slot(&mut self, slot: usize, taps: &[f32]) -> Result<()> {
+        if slot >= self.max_batch {
+            bail!("dflash batched: slot {slot} >= max_batch {}", self.max_batch);
+        }
+        let tap_dim = self.cfg.fused_input_dim();
+        if !taps.len().is_multiple_of(tap_dim) {
+            bail!(
+                "dflash batched: taps len {} not multiple of {tap_dim}",
+                taps.len()
+            );
+        }
+        let rows = taps.len() / tap_dim;
+        let kv_dim = self.cfg.kv_proj_dim();
+        let half_hd = self.cfg.head_dim / 2;
+        let mut cur_past = self.n_past[slot];
+        let keep_from = if self.rolling_window {
+            (cur_past + rows).saturating_sub(self.ring_cap)
+        } else {
+            0
+        };
+        let slot_base = slot * self.cap * kv_dim;
+        let mut start = 0usize;
+        while start < rows {
+            if self.rolling_window && cur_past < keep_from {
+                let skip = (keep_from - cur_past).min(rows - start);
+                start += skip;
+                cur_past += skip;
+                continue;
+            }
+            let (c_width, inj, n) = if rows - start >= PREFILL_INJECT_CHUNK
+                && let Some((p_chunk, p_inj)) = self.prefill_inject.as_mut()
+            {
+                (*p_chunk, p_inj, *p_chunk)
+            } else {
+                (self.chunk, &mut self.inject, (rows - start).min(self.chunk))
+            };
+            let pad_len = c_width * tap_dim;
+            let live_len = n * tap_dim;
+            self.inject_padded[..live_len]
+                .copy_from_slice(&taps[start * tap_dim..(start + n) * tap_dim]);
+            if live_len < pad_len {
+                self.inject_padded[live_len..pad_len].fill(0.0);
+            }
+            let rope_len = c_width * half_hd;
+            for row in 0..c_width {
+                let p_f = (cur_past + row) as f64;
+                let row_off = row * half_hd;
+                for (i, &inv) in self.inv_freq.iter().enumerate() {
+                    let a = p_f * inv;
+                    self.inject_cos[row_off + i] = a.cos() as f32;
+                    self.inject_sin[row_off + i] = a.sin() as f32;
+                }
+            }
+            inj.run_read_outputs(
+                &[
+                    ("dflash_taps", &self.inject_padded[..pad_len]),
+                    ("rope_cos", &self.inject_cos[..rope_len]),
+                    ("rope_sin", &self.inject_sin[..rope_len]),
+                ],
+                Some(&[]),
+            );
+            if self.rolling_window {
+                let r_start = keep_from.saturating_sub(cur_past);
+                let w_pos = cur_past + r_start;
+                let w_n = n - r_start;
+                let off = w_pos % self.ring_cap;
+                let first = w_n.min(self.ring_cap - off);
+                let second = w_n - first;
+                let mut items: Vec<(&str, usize, usize, usize, usize)> = Vec::with_capacity(
+                    self.kv_handle_names.len() * if second > 0 { 2 } else { 1 },
+                );
+                for (li, name) in self.kv_handle_names.iter().enumerate() {
+                    items.push((
+                        name.as_str(),
+                        slot_base + off * kv_dim,
+                        li,
+                        r_start * kv_dim,
+                        first * kv_dim,
+                    ));
+                    if second > 0 {
+                        items.push((
+                            name.as_str(),
+                            slot_base,
+                            li,
+                            (r_start + first) * kv_dim,
+                            second * kv_dim,
+                        ));
+                    }
+                }
+                if !self.decoder.copy_outputs_to_handles_from(inj, &items) {
+                    bail!("dflash batched: D2D copy inject -> rolling decoder KV failed");
+                }
+            } else if cur_past + n <= self.cap {
+                let span = n * kv_dim;
+                let items: Vec<(&str, usize, usize, usize, usize)> = self
+                    .kv_handle_names
+                    .iter()
+                    .enumerate()
+                    .map(|(li, name)| (name.as_str(), slot_base + cur_past * kv_dim, li, 0, span))
+                    .collect();
+                if !self.decoder.copy_outputs_to_handles_from(inj, &items) {
+                    bail!("dflash batched: D2D copy inject -> decoder KV failed");
+                }
+            }
+            cur_past += n;
+            start += n;
+        }
+        self.n_past[slot] = cur_past;
+        Ok(())
+    }
+
+    /// Draft blocks for all `(slot, anchor)` pairs in a single GPU forward pass
+    /// (verbatim hits bypass the GPU entirely).
+    pub fn propose_batch(&mut self, reqs: &[(usize, u32)]) -> Result<Vec<Vec<u32>>> {
+        let mut out_drafts: Vec<Vec<u32>> = vec![Vec::new(); reqs.len()];
+        let mut neural_idxs: Vec<usize> = Vec::with_capacity(reqs.len());
+        let verbatim_disabled = std::env::var("RLX_DFLASH_NO_VERBATIM")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+        let max_k = self.block.saturating_sub(1).min(15);
+
+        for (i, &(slot, anchor)) in reqs.iter().enumerate() {
+            if slot >= self.max_batch {
+                bail!("dflash batched: slot {slot} >= max_batch {}", self.max_batch);
+            }
+            if !verbatim_disabled && matches!(self.opts.sampling, SelectorSampling::Greedy)
+                && let Some(v_draft) = self.verbatim[slot].match_tokens(anchor, max_k)
+                && v_draft.len() >= self.opts.n_min
+            {
+                out_drafts[i] = v_draft;
+                continue;
+            }
+            neural_idxs.push(i);
+        }
+        if neural_idxs.is_empty() {
+            return Ok(out_drafts);
+        }
+        let table = self
+            .host_embed
+            .as_ref()
+            .context("dflash batched: requires set_host_embed() before propose_batch()")?;
+        if !self.mask_x_ready {
+            bail!("dflash batched: mask_x not initialized");
+        }
+        let h = self.cfg.hidden_size;
+        let half_hd = self.cfg.head_dim / 2;
+        let attn_len = self.cap + self.block;
+        let mask_rows_per_slot = if self.rolling_window { self.block } else { 1 };
+        let mask_slot_stride = mask_rows_per_slot * attn_len;
+
+        // Fill safe default masks for unused batch slots (prevent all-masked softmax NaNs).
+        if self.rolling_window {
+            self.attn_mask.fill(-1.0e30);
+            for s in 0..self.max_batch {
+                let s_off = s * mask_slot_stride;
+                for qi in 0..self.block {
+                    let row_off = s_off + qi * attn_len;
+                    self.attn_mask[row_off + self.cap..row_off + attn_len].fill(0.0);
+                }
+            }
+        } else {
+            self.attn_mask.fill(0.0);
+            for s in 0..self.max_batch {
+                let s_off = s * attn_len;
+                self.attn_mask[s_off + self.cap..s_off + attn_len].fill(1.0);
+            }
+        }
+
+        let w_opt = self.cfg.sliding_window;
+        for &ri in &neural_idxs {
+            let (slot, anchor) = reqs[ri];
+            let a_off = (anchor as usize) * h;
+            if a_off + h > table.len() {
+                bail!("dflash batched: anchor {anchor} out of host_embed bounds");
+            }
+            let s_ne = slot * self.block * h;
+            self.noise_embeds[s_ne..s_ne + h].copy_from_slice(&table[a_off..a_off + h]);
+
+            let np = self.n_past[slot];
+            let s_rope = slot * self.block * half_hd;
+            for row in 0..self.block {
+                let p_f = (np + row) as f64;
+                let r_off = s_rope + row * half_hd;
+                for (j, &inv) in self.inv_freq.iter().enumerate() {
+                    let a = p_f * inv;
+                    self.rope_cos[r_off + j] = a.cos() as f32;
+                    self.rope_sin[r_off + j] = a.sin() as f32;
+                }
+            }
+            if self.rolling_window {
+                let win = w_opt.expect("rolling_window requires sliding_window");
+                let cache_start = np.saturating_sub(self.cap);
+                let s_mask = slot * mask_slot_stride;
+                for qi in 0..self.block {
+                    let row_off = s_mask + qi * attn_len;
+                    let q_pos = np + qi;
+                    let win_start = (q_pos + 1).saturating_sub(win).max(cache_start);
+                    for k_pos in win_start..np {
+                        self.attn_mask[row_off + (k_pos % self.cap)] = 0.0;
+                    }
+                }
+            } else {
+                let s_mask = slot * attn_len;
+                let valid = np.min(self.cap);
+                self.attn_mask[s_mask..s_mask + valid].fill(1.0);
+            }
+        }
+
+        let (ci, ui, hi) = self
+            .decoder_meta
+            .host_selector
+            .expect("dflash batched: checked host_selector");
+        let mut read_idx = [ci, ui, hi];
+        read_idx.sort_unstable();
+        let pos_ci = read_idx.iter().position(|&x| x == ci).unwrap();
+        let pos_ui = read_idx.iter().position(|&x| x == ui).unwrap();
+        let pos_hi = read_idx.iter().position(|&x| x == hi).unwrap();
+        let inputs: [(&str, &[f32]); 4] = [
+            ("noise_embeds", &self.noise_embeds),
+            ("rope_cos", &self.rope_cos),
+            ("rope_sin", &self.rope_sin),
+            ("attn_mask", &self.attn_mask),
+        ];
+        let outs = self.decoder.run_read_outputs(&inputs, Some(&read_idx));
+        let d2 = self.cfg.dflash2.expect("dflash batched: checked dflash2");
+        let k = d2.selector_top_k;
+        let rank = d2.selector_rank;
+        let shortlist = self.decoder_meta.shortlist;
+        let (ref sel_prev, ref sel_next) = self.host_selector_codebooks;
+        let ck_stride = self.block * k;
+        let h_stride = self.block * rank;
+
+        for &ri in &neural_idxs {
+            let (slot, anchor) = reqs[ri];
+            let mut cand_ids: Vec<u32> = outs[pos_ci][slot * ck_stride..(slot + 1) * ck_stride]
+                .iter()
+                .map(|v| *v as u32)
+                .collect();
+            if let Some(sl) = shortlist {
+                for id in &mut cand_ids {
+                    *id = sl.remap_id(*id);
+                }
+            }
+            let unary = &outs[pos_ui][slot * ck_stride..(slot + 1) * ck_stride];
+            let hgate = &outs[pos_hi][slot * h_stride..(slot + 1) * h_stride];
+            let scores = score_host_lattice(
+                anchor,
+                self.block,
+                k,
+                rank,
+                &cand_ids,
+                unary,
+                hgate,
+                sel_prev,
+                sel_next,
+            )?;
+            let lattice = SelectorLattice {
+                batch: 1,
+                block: self.block,
+                top_k: k,
+                cand_ids,
+                scores,
+            };
+            let mut blocks = walk_lattice_with_min_conf(
+                &lattice,
+                self.opts.sampling,
+                self.opts.n_min,
+                self.opts.min_conf,
+                &mut Philox4x32::new(0),
+            );
+            out_drafts[ri] = blocks.remove(0).tokens;
+        }
+        Ok(out_drafts)
+    }
 }
 
 /// Drives a [`DflashDrafter`] against a [`DflashTarget`].

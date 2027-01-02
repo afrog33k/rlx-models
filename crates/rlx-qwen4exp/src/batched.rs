@@ -2647,10 +2647,15 @@ impl Qwen4BatchedVerifyRunner {
 /// - `prefill` (`chunk = opts.prefill_chunk`, with tap export)
 /// - optional `batched_prefill` (`B = max_batch.min(4), chunk = 128`, with tap export)
 /// - `verify` (`Qwen4BatchedVerifyRunner`, `B = max_batch, K = RLX_BATCHED_VERIFY_K`, default 4)
+enum DraftPool {
+    Shared(rlx_dflash::runner::BatchedDflashDrafter),
+    PerSlot(Vec<rlx_dflash::runner::DflashDrafter>),
+}
+
 /// Batched DFlash2 runner combining one `Qwen4ExpRunner` (prefill + taps),
 /// one `Qwen4BatchedVerifyRunner` (fused `B * K` verify + ring rollback),
-/// and `max_batch` GPU-resident `DflashDrafter` instances (single bucket,
-/// shared weights via `with_param_sharing_scope`, private per-slot KV handles).
+/// and either one shared `BatchedDflashDrafter` (`batch=max_batch`, default
+/// when `host_embed` + DFlash2) or `max_batch` per-slot `DflashDrafter`s.
 pub struct Qwen4BatchedDflashRunner {
     cfg: Qwen4ExpConfig,
     max_batch: usize,
@@ -2664,7 +2669,7 @@ pub struct Qwen4BatchedDflashRunner {
     batched_prefill: Option<(CompiledGraph, BatchedPrefillLayout)>,
     bp_zero_scan: Vec<f32>,
     verify: Qwen4BatchedVerifyRunner,
-    drafters: Vec<rlx_dflash::runner::DflashDrafter>,
+    drafters: DraftPool,
     ple_modules: Vec<usize>,
     ple_hashes: Vec<PleHash>,
     names: DecodeNames,
@@ -2870,33 +2875,52 @@ impl Qwen4BatchedDflashRunner {
             max_block_size: 0,
             ..Default::default()
         };
-        let drafters: Vec<DflashDrafter> = {
+        let use_shared_drafter = opts.host_embed
+            && dflash_cfg.dflash2.is_some()
+            && rlx_ir::env::var("RLX_BATCHED_DFLASH_SHARED").as_deref() != Some("0");
+        let drafters: DraftPool = {
             let target_loader = rlx_core::weight_loader::load_from_path(path_str(gguf)?)?;
             let draft_loader = rlx_core::weight_loader::load_from_path(path_str(&weights_path)?)?;
             let mut hf_loader = HfDflashLoader::new(draft_loader, Some(target_loader));
             let mut shared_hf = SharedPackedLoader::new(&mut hf_loader);
-            rlx_runtime::with_param_sharing_scope(&scope, || {
-                let mut list = Vec::with_capacity(max_batch);
-                for slot in 0..max_batch {
-                    let mut d = DflashDrafter::new(
+            if use_shared_drafter {
+                let mut shared_d = rlx_runtime::with_param_sharing_scope(&scope, || {
+                    rlx_dflash::runner::BatchedDflashDrafter::new(
                         dflash_cfg.clone(),
+                        max_batch,
                         &mut shared_hf,
                         drafter_opts.clone(),
                     )
-                    .with_context(|| {
-                        format!("qwen4exp batched dflash: building drafter for slot {slot}")
-                    })?;
-                    if let Some(ref emb) = embed_host {
-                        d.set_host_embed(std::sync::Arc::clone(emb));
-                    }
-                    list.push(d);
+                })?;
+                if let Some(ref emb) = embed_host {
+                    shared_d.set_host_embed(std::sync::Arc::clone(emb));
                 }
-                Ok::<_, anyhow::Error>(list)
-            })?
+                DraftPool::Shared(shared_d)
+            } else {
+                rlx_runtime::with_param_sharing_scope(&scope, || {
+                    let mut list = Vec::with_capacity(max_batch);
+                    for slot in 0..max_batch {
+                        let mut d = DflashDrafter::new(
+                            dflash_cfg.clone(),
+                            &mut shared_hf,
+                            drafter_opts.clone(),
+                        )
+                        .with_context(|| {
+                            format!("qwen4exp batched dflash: building drafter for slot {slot}")
+                        })?;
+                        if let Some(ref emb) = embed_host {
+                            d.set_host_embed(std::sync::Arc::clone(emb));
+                        }
+                        list.push(d);
+                    }
+                    Ok::<_, anyhow::Error>(DraftPool::PerSlot(list))
+                })?
+            }
         };
         let prof = rlx_ir::env::flag("RLX_BATCHED_DFLASH_PROF");
         eprintln!(
-            "[qwen4exp-batched-dflash] drafters({max_batch}, min_bucket={}) {:.2}s",
+            "[qwen4exp-batched-dflash] drafters({max_batch}, shared={}, min_bucket={}) {:.2}s",
+            matches!(drafters, DraftPool::Shared(_)),
             drafter_opts.min_bucket,
             t0.elapsed().as_secs_f64()
         );
@@ -2950,12 +2974,6 @@ impl Qwen4BatchedDflashRunner {
     }
 
     fn seed_drafter(&mut self, slot_idx: usize, tokens: &[u32], taps_all: &[f32]) -> Result<()> {
-        let drafter = self
-            .drafters
-            .get_mut(slot_idx)
-            .ok_or_else(|| anyhow!("qwen4exp batched dflash: invalid drafter slot {slot_idx}"))?;
-        drafter.reset();
-        drafter.record_history(tokens);
         let total_rows = if self.tap_width == 0 {
             0
         } else {
@@ -2965,9 +2983,25 @@ impl Qwen4BatchedDflashRunner {
             .dflash_window
             .map(|w| total_rows.min(w))
             .unwrap_or(total_rows);
-        if keep_rows > 0 {
-            let start = (total_rows - keep_rows) * self.tap_width;
-            drafter.inject(&taps_all[start..])?;
+        let start = (total_rows - keep_rows) * self.tap_width;
+        match &mut self.drafters {
+            DraftPool::Shared(d) => {
+                d.reset_slot(slot_idx);
+                d.record_history(slot_idx, tokens);
+                if keep_rows > 0 {
+                    d.inject_slot(slot_idx, &taps_all[start..])?;
+                }
+            }
+            DraftPool::PerSlot(list) => {
+                let drafter = list.get_mut(slot_idx).ok_or_else(|| {
+                    anyhow!("qwen4exp batched dflash: invalid drafter slot {slot_idx}")
+                })?;
+                drafter.reset();
+                drafter.record_history(tokens);
+                if keep_rows > 0 {
+                    drafter.inject(&taps_all[start..])?;
+                }
+            }
         }
         Ok(())
     }
@@ -3191,14 +3225,30 @@ impl Qwen4BatchedDflashRunner {
 
         let t_prop = self.prof.then(std::time::Instant::now);
         let mut slot_idxs: Vec<usize> = Vec::with_capacity(active.len());
-        let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(active.len());
-        let mut verify_seqs: Vec<Vec<u32>> = Vec::with_capacity(active.len());
+        let mut prop_reqs: Vec<(usize, u32)> = Vec::with_capacity(active.len());
         for &(seq_id, anchor) in active {
             let slot_idx = self
                 .verify
                 .find_slot(seq_id)
                 .ok_or_else(|| anyhow!("qwen4exp batched dflash: missing slot for {seq_id}"))?;
-            let (mut draft, _) = self.drafters[slot_idx].propose(anchor)?;
+            slot_idxs.push(slot_idx);
+            prop_reqs.push((slot_idx, anchor));
+        }
+        let raw_drafts: Vec<Vec<u32>> = match &mut self.drafters {
+            DraftPool::Shared(d) => d.propose_batch(&prop_reqs)?,
+            DraftPool::PerSlot(list) => {
+                let mut v = Vec::with_capacity(prop_reqs.len());
+                for &(slot_idx, anchor) in &prop_reqs {
+                    let (draft, _) = list[slot_idx].propose(anchor)?;
+                    v.push(draft);
+                }
+                v
+            }
+        };
+        let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(active.len());
+        let mut verify_seqs: Vec<Vec<u32>> = Vec::with_capacity(active.len());
+        for (idx, (&(_, anchor), mut draft)) in active.iter().zip(raw_drafts).enumerate() {
+            let slot_idx = slot_idxs[idx];
             let remaining = self.verify.slots[slot_idx]
                 .as_ref()
                 .map(|s| self.cap.saturating_sub(s.pos + 1))
@@ -3207,7 +3257,6 @@ impl Qwen4BatchedDflashRunner {
             let mut seq = Vec::with_capacity(1 + draft.len());
             seq.push(anchor);
             seq.extend_from_slice(&draft);
-            slot_idxs.push(slot_idx);
             drafts.push(draft);
             verify_seqs.push(seq);
         }
@@ -3270,9 +3319,19 @@ impl Qwen4BatchedDflashRunner {
         let commit_ms = t_commit.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
 
         let t_inj = self.prof.then(std::time::Instant::now);
-        for (slot_idx, taps, emitted) in inject_jobs {
-            self.drafters[slot_idx].record_history(&emitted);
-            self.drafters[slot_idx].inject(&taps)?;
+        match &mut self.drafters {
+            DraftPool::Shared(d) => {
+                for (slot_idx, taps, emitted) in inject_jobs {
+                    d.record_history(slot_idx, &emitted);
+                    d.inject_slot(slot_idx, &taps)?;
+                }
+            }
+            DraftPool::PerSlot(list) => {
+                for (slot_idx, taps, emitted) in inject_jobs {
+                    list[slot_idx].record_history(&emitted);
+                    list[slot_idx].inject(&taps)?;
+                }
+            }
         }
         let inject_ms = t_inj.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
         if let Some(t) = t_total {
@@ -3294,10 +3353,15 @@ impl Qwen4BatchedDflashRunner {
     pub fn release_slot(&mut self, seq_id: u64) {
         let slot = self.verify.find_slot(seq_id);
         self.verify.release_slot(seq_id);
-        if let Some(b) = slot
-            && let Some(d) = self.drafters.get_mut(b)
-        {
-            d.reset();
+        if let Some(b) = slot {
+            match &mut self.drafters {
+                DraftPool::Shared(d) => d.reset_slot(b),
+                DraftPool::PerSlot(list) => {
+                    if let Some(d) = list.get_mut(b) {
+                        d.reset();
+                    }
+                }
+            }
         }
     }
 }

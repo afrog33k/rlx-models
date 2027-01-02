@@ -751,6 +751,36 @@ pub fn build_decoder_graph_with_rocm_windowed(
     )
 }
 
+/// Like [`build_decoder_graph_with_rocm_windowed`], but gives `rope_cos` /
+/// `rope_sin` shape `[batch, block, head_dim/2]` so each slot in a batched
+/// drafter can sit at its own `n_past` position.
+#[allow(clippy::too_many_arguments)]
+pub fn build_decoder_graph_batched_rope(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    block: usize,
+    past_seq: usize,
+    host_embed: bool,
+    rocm_fused: bool,
+    rolling_window: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params, DecoderOutputs)> {
+    build_decoder_graph_with_rocm_flags_rope(
+        cfg,
+        weights,
+        batch,
+        block,
+        past_seq,
+        host_embed,
+        rocm_fused,
+        rocm_fused,
+        rolling_window,
+        true,
+        packed,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_decoder_graph_with_rocm_flags(
     cfg: &DflashConfig,
@@ -762,6 +792,35 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
     rocm_conv: bool,
     rocm_swiglu: bool,
     rolling_window: bool,
+    packed: &mut Packed,
+) -> Result<(Graph, Params, DecoderOutputs)> {
+    build_decoder_graph_with_rocm_flags_rope(
+        cfg,
+        weights,
+        batch,
+        block,
+        past_seq,
+        host_embed,
+        rocm_conv,
+        rocm_swiglu,
+        rolling_window,
+        false,
+        packed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_decoder_graph_with_rocm_flags_rope(
+    cfg: &DflashConfig,
+    weights: &mut dyn WeightLoader,
+    batch: usize,
+    block: usize,
+    past_seq: usize,
+    host_embed: bool,
+    rocm_conv: bool,
+    rocm_swiglu: bool,
+    rolling_window: bool,
+    rope_per_batch: bool,
     packed: &mut Packed,
 ) -> Result<(Graph, Params, DecoderOutputs)> {
     reject_d2t(weights)?;
@@ -783,8 +842,13 @@ pub(crate) fn build_decoder_graph_with_rocm_flags(
     let zero_h = zero_beta(&mut g, &mut params, "dflash.zero_beta.hidden", h);
     let zero_dh = zero_beta(&mut g, &mut params, "dflash.zero_beta.head_dim", dh);
 
-    let cos = g.input("rope_cos", Shape::new(&[block, half], f));
-    let sin = g.input("rope_sin", Shape::new(&[block, half], f));
+    let rope_shape = if rope_per_batch && batch > 1 {
+        Shape::new(&[batch, block, half], f)
+    } else {
+        Shape::new(&[block, half], f)
+    };
+    let cos = g.input("rope_cos", rope_shape.clone());
+    let sin = g.input("rope_sin", rope_shape);
     let attn_mask = g.input(
         "attn_mask",
         if rolling_window {
