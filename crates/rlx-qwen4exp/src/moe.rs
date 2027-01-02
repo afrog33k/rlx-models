@@ -231,6 +231,20 @@ pub fn emit_moe_with(
     d: MoeDims,
     fused_gpu_ops: bool,
 ) -> Result<HirNodeId> {
+    emit_moe_with_pad_mask(emit, prefix, hidden, d, fused_gpu_ops, None)
+}
+
+/// Like [`emit_moe_with`], optionally routing padded rows (`pad_mask == 0`)
+/// to sentinel expert `d.num_experts` with zero probability so grouped MoE
+/// kernels skip weight reads for inactive batch slots.
+pub fn emit_moe_with_pad_mask(
+    emit: &mut Emit<'_>,
+    prefix: &str,
+    hidden: HirNodeId,
+    d: MoeDims,
+    fused_gpu_ops: bool,
+    pad_mask: Option<HirNodeId>,
+) -> Result<HirNodeId> {
     ensure_group_limited_gate_registered();
     if fused_gpu_ops {
         ensure_qwen4_fused_ops_registered();
@@ -296,6 +310,26 @@ pub fn emit_moe_with(
     let (top_idx, top_probs) = emit_router_from_logits(&mut gb, logits, d);
 
     let prepared = banks.prepare(&mut gb);
+    let (top_idx, top_probs) = if let Some(pm) = pad_mask {
+        if !d.paged && (prepared.is_packed() || fused_gpu_ops) {
+            let pad_col = gb.reshape_(pm, vec![rows as i64, 1]);
+            let pad_2d = gb.expand_(pad_col, vec![rows as i64, d.top_k as i64]);
+            let one_s = const_f32_fill(&mut gb, &[1, 1], 1.0);
+            let one_2d = gb.expand_(one_s, vec![rows as i64, d.top_k as i64]);
+            let sent_s = const_f32_fill(&mut gb, &[1, 1], d.num_experts as f32);
+            let sent_2d = gb.expand_(sent_s, vec![rows as i64, d.top_k as i64]);
+            let inv_pad = gb.sub(one_2d, pad_2d);
+            let kept_idx = gb.mul(top_idx, pad_2d);
+            let sent_idx = gb.mul(inv_pad, sent_2d);
+            let masked_idx = gb.add(kept_idx, sent_idx);
+            let masked_probs = gb.mul(top_probs, pad_2d);
+            (masked_idx, masked_probs)
+        } else {
+            (top_idx, top_probs)
+        }
+    } else {
+        (top_idx, top_probs)
+    };
 
     enum RoutedOut {
         Summed(HirNodeId),

@@ -44,7 +44,7 @@ use crate::flow::{EMBED_KEY, ROPE_COS_INPUT, ROPE_SIN_INPUT};
 use crate::gdn::GdnDims;
 use crate::hc::{HcDims, emit_hc_combine_with, emit_hc_mix_with, emit_hc_split};
 use crate::merged::SplitMergedSource;
-use crate::moe::{MoeDims, emit_moe_with};
+use crate::moe::{MoeDims, emit_moe_with, emit_moe_with_pad_mask};
 use crate::ple::{PleDims, PleRowSource, ngram_embeddings_batch, ple_embed_input};
 use crate::rope::{mrope_row, table_width, text_section_pos};
 use crate::runner::{
@@ -1796,7 +1796,9 @@ pub fn build_qwen4exp_batched_verify_flow(
             let x_mid = emit_hc_combine_with(emit, branch, x, gates, hc, false);
 
             let gates = emit_hc_mix_with(emit, &format!("{prefix}.hc_ffn"), x_mid, hc, true, false)?;
-            let branch = emit_moe_with(emit, &prefix, gates.mixed, moe, false)?;
+            let moe_pad = (use_kv_attend && !rlx_ir::env::flag("RLX_BATCHED_VERIFY_NO_MOE_PAD_MASK"))
+                .then_some(pad_mask);
+            let branch = emit_moe_with_pad_mask(emit, &prefix, gates.mixed, moe, false, moe_pad)?;
             x = emit_hc_combine_with(emit, branch, x_mid, gates, hc, false);
         }
 
