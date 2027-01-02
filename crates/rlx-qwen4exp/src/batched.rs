@@ -2788,8 +2788,16 @@ impl Qwen4BatchedDflashRunner {
             && max_batch >= 2
             && opts.prefill_chunk >= 128
         {
-            let bp_batch = max_batch.min(4);
-            let bp_chunk = 128usize;
+            let bp_batch = rlx_ir::env::var("RLX_BATCHED_DFLASH_BP_BATCH")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 2)
+                .unwrap_or_else(|| max_batch.min(4))
+                .min(max_batch);
+            let bp_chunk = rlx_ir::env::var("RLX_BATCHED_DFLASH_BP_CHUNK")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 64)
+                .unwrap_or(128usize)
+                .min(opts.prefill_chunk);
             let (bp_built, bp_layout) =
                 with_weight_source(&cfg, &mut shared_loader, opts.packed, |src| {
                     build_qwen4exp_batched_prefill_flow_with_taps(
@@ -3423,8 +3431,16 @@ impl Qwen4BatchedRunner {
         };
 
         let batched_prefill = if max_batch >= 2 && opts.prefill_chunk >= 128 {
-            let bp_batch = max_batch.min(4);
-            let bp_chunk = 128usize;
+            let bp_batch = rlx_ir::env::var("RLX_BATCHED_DFLASH_BP_BATCH")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 2)
+                .unwrap_or_else(|| max_batch.min(4))
+                .min(max_batch);
+            let bp_chunk = rlx_ir::env::var("RLX_BATCHED_DFLASH_BP_CHUNK")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 64)
+                .unwrap_or(128usize)
+                .min(opts.prefill_chunk);
             let (bp_built, bp_layout) =
                 with_weight_source(&cfg, &mut shared_loader, opts.packed, |src| {
                     build_qwen4exp_batched_prefill_flow(

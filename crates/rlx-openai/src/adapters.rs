@@ -805,6 +805,24 @@ pub mod qwen4exp {
                     Ok(item) => pending.push_back(item),
                     Err(_) => break,
                 }
+                let coalesce_ms = std::env::var("RLX_BATCHED_PREFILL_COALESCE_MS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(10);
+                if coalesce_ms > 0 && pending.len() < max_batch {
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(coalesce_ms);
+                    while pending.len() < max_batch {
+                        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                        else {
+                            break;
+                        };
+                        match req_rx.recv_timeout(rem) {
+                            Ok(item) => pending.push_back(item),
+                            Err(_) => break,
+                        }
+                    }
+                }
             }
             while let Ok(item) = req_rx.try_recv() {
                 pending.push_back(item);
