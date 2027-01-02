@@ -614,13 +614,18 @@ fn bind(
     Ok(())
 }
 
-/// Rolling `k=15` prompt + committed-output suffix matcher (Ciru v6.0).
+/// Rolling `k=15` prompt + committed-output suffix matcher (Ciru v6.0),
+/// backed by O(1) hash-chained [`crate::edit_copy::PromptLookup`] and online
+/// edit-replacement learning [`crate::edit_copy::EditCopy`] (ported from
+/// HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Qwen4-35B-A3B, MIT License).
 #[derive(Debug, Clone)]
 pub struct VerbatimLookup {
     pub k_max: usize,
     pub min_match: usize,
     pub max_match: usize,
-    history: Vec<u32>,
+    lookup: crate::edit_copy::PromptLookup,
+    edit_copy: crate::edit_copy::EditCopy,
+    last_pushed_len: usize,
 }
 
 impl VerbatimLookup {
@@ -629,27 +634,33 @@ impl VerbatimLookup {
             k_max,
             min_match: 3,
             max_match: 8,
-            history: Vec::with_capacity(4096),
+            lookup: crate::edit_copy::PromptLookup::new(),
+            edit_copy: crate::edit_copy::EditCopy::new(),
+            last_pushed_len: 0,
         }
     }
 
     pub fn clear(&mut self) {
-        self.history.clear();
+        self.lookup.clear();
+        self.edit_copy.clear();
         self.min_match = 3;
+        self.last_pushed_len = 0;
     }
 
     pub fn push(&mut self, toks: &[u32]) {
-        self.history.extend_from_slice(toks);
+        self.lookup.push(toks);
+        self.last_pushed_len = toks.len();
     }
 
     pub fn history(&self) -> &[u32] {
-        &self.history
+        self.lookup.tokens()
     }
 
     pub fn set_history(&mut self, toks: &[u32]) {
-        self.history.clear();
-        self.history.extend_from_slice(toks);
+        self.lookup.set_history(toks);
+        self.edit_copy.clear();
         self.min_match = 3;
+        self.last_pushed_len = toks.len();
     }
 
     /// Adapt `min_match` upward on false-positive hits (`accepted < 2`) up to 5,
@@ -662,54 +673,69 @@ impl VerbatimLookup {
         }
     }
 
+    /// Update `EditCopy` state after committed tokens have been pushed.
+    pub fn observe_round(
+        &mut self,
+        drafted: bool,
+        offered: usize,
+        kept: usize,
+        rejected: bool,
+        emitted: usize,
+    ) {
+        if std::env::var("RLX_DFLASH_NO_EDIT_COPY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+        {
+            return;
+        }
+        self.edit_copy
+            .observe(&self.lookup, drafted, offered, kept, rejected, emitted);
+    }
+
+    #[inline]
+    pub fn last_pushed_len(&self) -> usize {
+        self.last_pushed_len
+    }
+
     /// Match the longest recent suffix `[min_match..=max_match]` ending at `anchor`
     /// earlier in `history` and return up to `k_max` continuation tokens.
     pub fn match_tokens(&self, anchor: u32, max_k: usize) -> Option<Vec<u32>> {
         let cap_k = max_k.min(self.k_max);
-        if cap_k == 0 || self.history.is_empty() {
+        if cap_k == 0 || self.lookup.tokens().is_empty() {
             return None;
         }
-        // Handle both callers that pushed `anchor` already and callers that did not.
-        let (end, need_anchor) = if self.history.last() == Some(&anchor) {
-            (self.history.len(), false)
-        } else {
-            (self.history.len() + 1, true)
-        };
-        let top_len = self.max_match.min(end.saturating_sub(1));
-        if top_len < self.min_match {
+        let m = self.lookup.find_with_anchor(anchor);
+        if m.length < self.min_match {
             return None;
         }
-        let hlen = self.history.len();
-        for mlen in (self.min_match..=top_len).rev() {
-            // Search backwards for the most recent earlier end index `pos` (>= mlen - 1, <= hlen - 2).
-            let max_pos = if need_anchor {
-                hlen.saturating_sub(1)
-            } else {
-                hlen.saturating_sub(2)
-            };
-            if max_pos + 1 < mlen {
-                continue;
-            }
-            for pos in (mlen - 1..=max_pos).rev() {
-                if self.history[pos] != anchor {
-                    continue;
-                }
-                let matched = if need_anchor {
-                    let s_start = hlen - (mlen - 1);
-                    let c_start = pos + 1 - mlen;
-                    self.history[c_start..pos] == self.history[s_start..hlen]
-                } else {
-                    let s_start = hlen - mlen;
-                    let c_start = pos + 1 - mlen;
-                    self.history[c_start..=pos] == self.history[s_start..hlen]
-                };
-                if matched && pos + 1 < hlen {
-                    let take = cap_k.min(hlen - (pos + 1));
-                    return Some(self.history[pos + 1..pos + 1 + take].to_vec());
-                }
-            }
+        let toks = self.lookup.proposal_tokens(&m, cap_k);
+        (!toks.is_empty()).then_some(toks)
+    }
+
+    /// Match with `EditCopy` enhancement (learns renames/edits across copy runs).
+    /// Set `RLX_DFLASH_NO_EDIT_COPY=1` to fall back to plain [`Self::match_tokens`].
+    pub fn match_tokens_edit(&mut self, anchor: u32, max_k: usize) -> Option<Vec<u32>> {
+        let cap_k = max_k.min(self.k_max);
+        if cap_k == 0 || self.lookup.tokens().is_empty() {
+            return None;
         }
-        None
+        let plain = self.lookup.find_with_anchor(anchor);
+        let edit_disabled = std::env::var("RLX_DFLASH_NO_EDIT_COPY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+        if edit_disabled {
+            if plain.length < self.min_match {
+                return None;
+            }
+            let toks = self.lookup.proposal_tokens(&plain, cap_k);
+            return (!toks.is_empty()).then_some(toks);
+        }
+        let enhanced = self.edit_copy.propose(&mut self.lookup, plain, cap_k);
+        if enhanced.length < self.min_match {
+            return None;
+        }
+        let toks = self.lookup.proposal_tokens(&enhanced, cap_k);
+        (!toks.is_empty()).then_some(toks)
     }
 }
 
@@ -1179,7 +1205,11 @@ impl DflashDrafter {
     }
 
     pub fn notify_accepted(&mut self, draft_len: usize, accepted: usize) {
-        if self.last_was_verbatim {
+        let was_verb = self.last_was_verbatim;
+        let emitted = self.verbatim.last_pushed_len();
+        self.verbatim
+            .observe_round(was_verb, draft_len, accepted, accepted < draft_len, emitted);
+        if was_verb {
             self.last_was_verbatim = false;
             self.verbatim.record_outcome(accepted);
             if accepted >= 2 {
@@ -1659,7 +1689,7 @@ impl DflashDrafter {
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
         if !verbatim_disabled && matches!(self.opts.sampling, SelectorSampling::Greedy) {
             let max_k = self.max_block.saturating_sub(1).min(15);
-            if let Some(v_draft) = self.verbatim.match_tokens(anchor, max_k)
+            if let Some(v_draft) = self.verbatim.match_tokens_edit(anchor, max_k)
                 && v_draft.len() >= self.opts.n_min
             {
                 self.last_was_verbatim = true;
@@ -2013,6 +2043,7 @@ pub struct BatchedDflashDrafter {
     inv_freq: Vec<f64>,
     n_past: Vec<usize>,
     verbatim: Vec<VerbatimLookup>,
+    last_was_verbatim: Vec<bool>,
     inject_padded: Vec<f32>,
     inject_cos: Vec<f32>,
     inject_sin: Vec<f32>,
@@ -2159,6 +2190,7 @@ impl BatchedDflashDrafter {
             inv_freq,
             n_past: vec![0usize; max_batch],
             verbatim: (0..max_batch).map(|_| VerbatimLookup::new(k_max)).collect(),
+            last_was_verbatim: vec![false; max_batch],
             inject_padded: vec![0.0f32; max_inj_chunk * tap_dim],
             inject_cos: vec![0.0f32; max_inj_chunk * half_hd],
             inject_sin: vec![0.0f32; max_inj_chunk * half_hd],
@@ -2196,12 +2228,38 @@ impl BatchedDflashDrafter {
         if slot < self.max_batch {
             self.n_past[slot] = 0;
             self.verbatim[slot].clear();
+            self.last_was_verbatim[slot] = false;
         }
     }
 
     pub fn record_history(&mut self, slot: usize, tokens: &[u32]) {
         if slot < self.max_batch {
             self.verbatim[slot].push(tokens);
+        }
+    }
+
+    /// Update `EditCopy` / adaptive `min_match` after `record_history(slot, &emitted)`.
+    pub fn notify_slot_accepted(
+        &mut self,
+        slot: usize,
+        draft_len: usize,
+        accepted: usize,
+        emitted: usize,
+    ) {
+        if slot >= self.max_batch {
+            return;
+        }
+        let was_verb = self.last_was_verbatim[slot];
+        self.last_was_verbatim[slot] = false;
+        self.verbatim[slot].observe_round(
+            was_verb,
+            draft_len,
+            accepted,
+            accepted < draft_len,
+            emitted,
+        );
+        if was_verb {
+            self.verbatim[slot].record_outcome(accepted);
         }
     }
 
@@ -2330,10 +2388,12 @@ impl BatchedDflashDrafter {
             if slot >= self.max_batch {
                 bail!("dflash batched: slot {slot} >= max_batch {}", self.max_batch);
             }
+            self.last_was_verbatim[slot] = false;
             if !verbatim_disabled && matches!(self.opts.sampling, SelectorSampling::Greedy)
-                && let Some(v_draft) = self.verbatim[slot].match_tokens(anchor, max_k)
+                && let Some(v_draft) = self.verbatim[slot].match_tokens_edit(anchor, max_k)
                 && v_draft.len() >= self.opts.n_min
             {
+                self.last_was_verbatim[slot] = true;
                 out_drafts[i] = v_draft;
                 continue;
             }

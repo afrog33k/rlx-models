@@ -90,6 +90,7 @@
 pub mod builder;
 pub mod config;
 pub mod conv;
+pub mod edit_copy;
 pub mod runner;
 pub mod selector;
 pub mod speculate;

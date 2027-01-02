@@ -3059,14 +3059,26 @@ impl Qwen4BatchedDflashRunner {
             let ple_slot = ple_hist * hc_dim;
             let kv_w = self.verify.layout.kv_w;
 
+            // kJointSpread = 4 guard (ported from HelgeMagnusKeck/Nibbler-Kernel-Nvidia-Qwen4-35B-A3B,
+            // engine/batch.cpp, MIT License): group prompts of similar length so short prompts do not
+            // pay extreme padding overhead alongside long prompts.
+            const K_JOINT_SPREAD: usize = 4;
+            eligible.sort_by_key(|&ri| reqs[ri].1.len());
             let mut off = 0usize;
             while off < eligible.len() {
-                let rem = eligible.len() - off;
-                if rem == 1 {
-                    singletons.push(eligible[off]);
-                    break;
+                let min_len = reqs[eligible[off]].1.len().max(1);
+                let mut k = 1usize;
+                while k < bp_batch
+                    && off + k < eligible.len()
+                    && reqs[eligible[off + k]].1.len() <= min_len.saturating_mul(K_JOINT_SPREAD)
+                {
+                    k += 1;
                 }
-                let k = rem.min(bp_batch);
+                if k == 1 {
+                    singletons.push(eligible[off]);
+                    off += 1;
+                    continue;
+                }
                 let batch_idxs = &eligible[off..off + k];
                 off += k;
 
@@ -3277,7 +3289,8 @@ impl Qwen4BatchedDflashRunner {
 
         let mut commits: Vec<(u64, usize)> = Vec::with_capacity(active.len());
         let mut out_rows: Vec<(u64, Vec<u32>, usize, usize)> = Vec::with_capacity(active.len());
-        let mut inject_jobs: Vec<(usize, Vec<f32>, Vec<u32>)> = Vec::with_capacity(active.len());
+        let mut inject_jobs: Vec<(usize, Vec<f32>, Vec<u32>, usize, usize)> =
+            Vec::with_capacity(active.len());
         let mut total_accepted = 0usize;
 
         for (idx, &(seq_id, _)) in active.iter().enumerate() {
@@ -3309,7 +3322,7 @@ impl Qwen4BatchedDflashRunner {
             if tap_w > 0 {
                 let taps = vo.taps[..commit * tap_w].to_vec();
                 let committed_seq = verify_seqs[idx][..commit].to_vec();
-                inject_jobs.push((slot_idx, taps, committed_seq));
+                inject_jobs.push((slot_idx, taps, committed_seq, draft.len(), accepted));
             }
             out_rows.push((seq_id, emitted, draft.len(), accepted));
         }
@@ -3321,14 +3334,17 @@ impl Qwen4BatchedDflashRunner {
         let t_inj = self.prof.then(std::time::Instant::now);
         match &mut self.drafters {
             DraftPool::Shared(d) => {
-                for (slot_idx, taps, emitted) in inject_jobs {
+                for (slot_idx, taps, emitted, draft_len, accepted) in inject_jobs {
+                    let em_len = emitted.len();
                     d.record_history(slot_idx, &emitted);
+                    d.notify_slot_accepted(slot_idx, draft_len, accepted, em_len);
                     d.inject_slot(slot_idx, &taps)?;
                 }
             }
             DraftPool::PerSlot(list) => {
-                for (slot_idx, taps, emitted) in inject_jobs {
+                for (slot_idx, taps, emitted, draft_len, accepted) in inject_jobs {
                     list[slot_idx].record_history(&emitted);
+                    list[slot_idx].notify_accepted(draft_len, accepted);
                     list[slot_idx].inject(&taps)?;
                 }
             }
