@@ -985,6 +985,7 @@ mod tests {
         cont.extend_from_slice(&tail[4..]);
         cont.extend_from_slice(&[900, 901, 902, 903]);
         look.push(&cont);
+        ec.observe(&look, false, 0, 0, false, cont.len());
         let m2 = look.find();
         let prop = ec.propose(&mut look, m2, 8);
         let draft = look.proposal_tokens(&prop, 6);
@@ -1026,6 +1027,7 @@ mod tests {
 
         // Before second occurrence (hits == 0), insertion must NOT be carried on next anchor.
         look.push(&[74, 75, 80, 81, 82, 83, anchor]);
+        ec.observe(&look, false, 0, 0, false, 7);
         let m2 = look.find();
         let p2 = ec.propose(&mut look, m2, 4);
         assert_eq!(look.proposal_tokens(&p2, 4), vec![90, 91, 92, 93]);
@@ -1061,6 +1063,7 @@ mod tests {
 
         // Propose the rename at the second [100, 101], then reject it on the first token (kept=0).
         look.push(&[900, 901, 902, 903]);
+        ec.observe(&look, false, 0, 0, false, 4);
         let m2 = look.find();
         let p2 = ec.propose(&mut look, m2, 4);
         assert!(p2.built);
