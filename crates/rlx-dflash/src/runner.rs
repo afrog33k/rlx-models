@@ -2374,6 +2374,152 @@ impl BatchedDflashDrafter {
         Ok(())
     }
 
+    /// Inject target taps for multiple distinct slots in a single GPU forward pass
+    /// when total rows fit in `self.chunk` or `self.prefill_inject`.
+    pub fn inject_batch(&mut self, jobs: &[(usize, &[f32])]) -> Result<()> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        if jobs.len() == 1 {
+            return self.inject_slot(jobs[0].0, jobs[0].1);
+        }
+        let tap_dim = self.cfg.fused_input_dim();
+        let mut seen = vec![false; self.max_batch];
+        let mut dup = false;
+        let mut total_rows = 0usize;
+        let mut over_ring = false;
+        for &(slot, taps) in jobs {
+            if slot >= self.max_batch {
+                bail!("dflash batched: slot {slot} >= max_batch {}", self.max_batch);
+            }
+            if !taps.len().is_multiple_of(tap_dim) {
+                bail!(
+                    "dflash batched: taps len {} not multiple of {tap_dim}",
+                    taps.len()
+                );
+            }
+            if seen[slot] {
+                dup = true;
+            }
+            seen[slot] = true;
+            let rows_i = taps.len() / tap_dim;
+            if self.rolling_window && rows_i > self.ring_cap {
+                over_ring = true;
+            }
+            total_rows += rows_i;
+        }
+        if total_rows == 0 {
+            return Ok(());
+        }
+        let (c_width, use_prefill) = if !dup && !over_ring && total_rows <= self.chunk {
+            (self.chunk, false)
+        } else if !dup
+            && !over_ring
+            && let Some((p_chunk, _)) = self.prefill_inject.as_ref()
+            && total_rows <= *p_chunk
+        {
+            (*p_chunk, true)
+        } else {
+            for &(slot, taps) in jobs {
+                self.inject_slot(slot, taps)?;
+            }
+            return Ok(());
+        };
+
+        let kv_dim = self.cfg.kv_proj_dim();
+        let half_hd = self.cfg.head_dim / 2;
+        let mut packed_jobs: Vec<(usize, usize, usize)> = Vec::with_capacity(jobs.len());
+        let mut cursor = 0usize;
+        for &(slot, taps) in jobs {
+            let rows_i = taps.len() / tap_dim;
+            if rows_i == 0 {
+                continue;
+            }
+            self.inject_padded[cursor * tap_dim..(cursor + rows_i) * tap_dim]
+                .copy_from_slice(taps);
+            let base_past = self.n_past[slot];
+            for local_row in 0..rows_i {
+                let p_f = (base_past + local_row) as f64;
+                let row_off = (cursor + local_row) * half_hd;
+                for (i, &inv) in self.inv_freq.iter().enumerate() {
+                    let a = p_f * inv;
+                    self.inject_cos[row_off + i] = a.cos() as f32;
+                    self.inject_sin[row_off + i] = a.sin() as f32;
+                }
+            }
+            packed_jobs.push((slot, cursor, rows_i));
+            cursor += rows_i;
+        }
+        let pad_len = c_width * tap_dim;
+        let live_len = cursor * tap_dim;
+        if live_len < pad_len {
+            self.inject_padded[live_len..pad_len].fill(0.0);
+        }
+        let rope_len = c_width * half_hd;
+        let live_rope = cursor * half_hd;
+        if live_rope < rope_len {
+            self.inject_cos[live_rope..rope_len].fill(0.0);
+            self.inject_sin[live_rope..rope_len].fill(0.0);
+        }
+
+        let inj = if use_prefill {
+            &mut self.prefill_inject.as_mut().unwrap().1
+        } else {
+            &mut self.inject
+        };
+        inj.run_read_outputs(
+            &[
+                ("dflash_taps", &self.inject_padded[..pad_len]),
+                ("rope_cos", &self.inject_cos[..rope_len]),
+                ("rope_sin", &self.inject_sin[..rope_len]),
+            ],
+            Some(&[]),
+        );
+
+        let mut items: Vec<(&str, usize, usize, usize, usize)> =
+            Vec::with_capacity(self.kv_handle_names.len() * packed_jobs.len() * 2);
+        for &(slot, r_start_out, rows_i) in &packed_jobs {
+            let cur_past = self.n_past[slot];
+            let slot_base = slot * self.cap * kv_dim;
+            if self.rolling_window {
+                let off = cur_past % self.ring_cap;
+                let first = rows_i.min(self.ring_cap - off);
+                let second = rows_i - first;
+                for (li, name) in self.kv_handle_names.iter().enumerate() {
+                    items.push((
+                        name.as_str(),
+                        slot_base + off * kv_dim,
+                        li,
+                        r_start_out * kv_dim,
+                        first * kv_dim,
+                    ));
+                    if second > 0 {
+                        items.push((
+                            name.as_str(),
+                            slot_base,
+                            li,
+                            (r_start_out + first) * kv_dim,
+                            second * kv_dim,
+                        ));
+                    }
+                }
+            } else if cur_past + rows_i <= self.cap {
+                let span = rows_i * kv_dim;
+                let src_off = r_start_out * kv_dim;
+                for (li, name) in self.kv_handle_names.iter().enumerate() {
+                    items.push((name.as_str(), slot_base + cur_past * kv_dim, li, src_off, span));
+                }
+            }
+        }
+        if !items.is_empty() && !self.decoder.copy_outputs_to_handles_from(inj, &items) {
+            bail!("dflash batched: D2D copy inject_batch -> decoder KV failed");
+        }
+        for &(slot, _, rows_i) in &packed_jobs {
+            self.n_past[slot] += rows_i;
+        }
+        Ok(())
+    }
+
     /// Draft blocks for all `(slot, anchor)` pairs in a single GPU forward pass
     /// (verbatim hits bypass the GPU entirely).
     pub fn propose_batch(&mut self, reqs: &[(usize, u32)]) -> Result<Vec<Vec<u32>>> {

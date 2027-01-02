@@ -3418,12 +3418,16 @@ impl Qwen4BatchedDflashRunner {
         let t_inj = self.prof.then(std::time::Instant::now);
         match &mut self.drafters {
             DraftPool::Shared(d) => {
-                for (slot_idx, taps, emitted, draft_len, accepted) in inject_jobs {
+                for (slot_idx, _, emitted, draft_len, accepted) in &inject_jobs {
                     let em_len = emitted.len();
-                    d.record_history(slot_idx, &emitted);
-                    d.notify_slot_accepted(slot_idx, draft_len, accepted, em_len);
-                    d.inject_slot(slot_idx, &taps)?;
+                    d.record_history(*slot_idx, emitted);
+                    d.notify_slot_accepted(*slot_idx, *draft_len, *accepted, em_len);
                 }
+                let batch_taps: Vec<(usize, &[f32])> = inject_jobs
+                    .iter()
+                    .map(|(slot_idx, taps, _, _, _)| (*slot_idx, taps.as_slice()))
+                    .collect();
+                d.inject_batch(&batch_taps)?;
             }
             DraftPool::PerSlot(list) => {
                 for (slot_idx, taps, emitted, draft_len, accepted) in inject_jobs {
